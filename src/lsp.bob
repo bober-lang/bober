@@ -513,11 +513,8 @@ class Server implements Checked {
 		}
 		const [before, after] = [src.slice(0, to), src.slice(to, src.length)]
 		const dotted = from > 0 && src[from - 1] == dot
-		const tries = [`${before}_()${after}`]
-		if (dotted) {
-			// the name made a call does not parse where a call cannot be, as this.k_() = v: made _ alone
-			tries.push(`${src.slice(0, from)}_${after}`)
-		}
+		// the name made a call does not parse where a call cannot be, as this.k_() = v or in a type: made _ alone
+		const tries = [`${before}_()${after}`, `${src.slice(0, from)}_${after}`]
 		const open = brackets(src, at)
 		if (open != null && open[0].some(b => src[b] == dollar)) {
 			// in a template's ${ not yet closed, as while it is typed: closed, and the template too if it is not
@@ -537,7 +534,13 @@ class Server implements Checked {
 			s = first
 		}
 		if (!dotted) {
-			return s.inScope(path, from, src.slice(from, to))
+			const chain: Node[] = []
+			for (const n of s.decls.get(path) ?? []) {
+				if (down(n, from, chain)) {
+					break
+				}
+			}
+			return s.inScope(path, from, src.slice(from, to), inType(chain))
 		}
 		const host = s.decls.get(path)?.find(n => n.kind == "class" && start(n).pos <= from && from <= stop(n))
 		const space = s.place(o)
@@ -594,10 +597,11 @@ class Server implements Checked {
 
 	/// The names in scope at byte at in path, as completion items: the keywords, the basic types', the prelude's, those
 	/// path declares at its top level and those its declarations declare before at, each name's innermost; and if a
-	/// name is being typed, those other modules export that it matches, each with the edit that imports it.
-	private inScope(path: string, at: i32, typed: string): string[] {
+	/// name is being typed, those other modules export that it matches, each with the edit that imports it. Where a
+	/// type is written, only the names of types, and of null and namespaces.
+	private inScope(path: string, at: i32, typed: string, types = false): string[] {
 		const items = new HashMap[string, string]()
-		for (const k of values[Keyword]()) {
+		for (const k of values[Keyword]().filter(k => !types || k == "null")) {
 			items.set(k, item(k, role("keyword"), null, "language"))
 		}
 		for (const t of basics) {
@@ -605,17 +609,17 @@ class Server implements Checked {
 		}
 		const exports = this.exports(path)
 		for (const e of exports) {
-			if (builtin(e[0]) && prelude.includes(e[1])) {
+			if (builtin(e[0]) && prelude.includes(e[1]) && (!types || typing(e[2]))) {
 				items.set(e[1], this.exported(e, "language"))
 			}
 		}
 		const src = this.open.get(path) ?? ""
-		for (const [n, t] of (this.tops.get(path) ?? [])) {
+		for (const [n, t] of (this.tops.get(path) ?? []).filter(t => !types || typing(kinds[declares(t[0])[1][0]]))) {
 			items.set(text(src, t), item(text(src, t), declares(n)[1], t.type, "module"))
 		}
 		for (const n of this.decls.get(path) ?? []) {
 			this.declarations(n, (t, r, top) => {
-				if (kinds[r[0]] != "property" && kinds[r[0]] != "method") {
+				if (kinds[r[0]] != "property" && kinds[r[0]] != "method" && (!types || typing(kinds[r[0]]))) {
 					items.set(text(src, t), item(text(src, t), r, t.type, if (top) "module" else "local"))
 				}
 			}, at)
@@ -624,6 +628,7 @@ class Server implements Checked {
 			if (!items.has(e[1])
 				&& !builtin(e[0])
 				&& e[0] != path
+				&& (!types || typing(e[2]))
 				&& matches(e[1], typed)) {
 				const f = this.importing(path, e[0], e[1])
 				items.set(e[1],
@@ -961,6 +966,46 @@ function modulesUsed(n: Node, bundled: HashMap[i32, string], used: HashMap[strin
 	for (const p of n.parts ?? []) {
 		modulesUsed(p, bundled, used)
 	}
+}
+
+/// Whether a name of a kind of kinds, or of an export, can name a type or begin one, as a namespace does.
+function typing(kind: string): bool {
+	return ["namespace", "type", "class", "interface", "typeParameter"].includes(kind)
+}
+
+/// Adds to chain n and those of its parts down to the token at byte at, outermost first: whether it has one there.
+function down(n: Node, at: i32, chain: Node[]): bool {
+	chain.push(n)
+	if (n.kind == "token" && n.t.loc.pos <= at && at <= n.t.loc.end()) {
+		return true
+	}
+	for (const p of n.parts ?? []) {
+		if (down(p, at, chain)) {
+			return true
+		}
+	}
+	chain.pop()
+	return false
+}
+
+/// Whether the token chain leads to, outermost first, is in a type: that of a declaration, param, catch, prop of a
+/// class or object type, function or arrow, after its colon; an alias's after =; one as converts to; or one a class
+/// implements, an interface or type param extends.
+function inType(chain: Node[]): bool {
+	for (const i of 0 ... chain.length - 2) {
+		const [a, next] = [chain[i], chain[i + 1]]
+		const colon = ["var", "param", "catch", "function", "method", "arrow"].includes(a.kind)
+			|| a.kind == "prop" && (i == 0 || chain[i - 1].kind != "object") // not an object's, whose value follows it
+		const k = a.parts!.indexOf(next)
+		const listed = a.parts!.slice(0, k).some(p => isTok(p, "implements") || isTok(p, "extends"))
+		if (colon && after(a, ":") == next
+			|| a.kind == "type" && after(a, "=") == next
+			|| a.kind == "binary" && a.t.kind == "as" && a.parts![1] == next
+			|| (a.kind == "class" || a.kind == "typeParam") && listed && next.kind != "members") {
+			return true
+		}
+	}
+	return false
 }
 
 /// Whether typed matches name, as an editor filters completion items: the same first letter, and the others in order,
