@@ -20,6 +20,7 @@ function opened(src: string, bundled = stdBundle()): [Server, Sent] {
 	const s = new Server([], sent)
 	s.bundle = bundled
 	s.serve(`{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///t.bob","text":${quoted(src)}}}}`)
+	s.settle() // as serving does once nothing more came in
 	return [s, sent]
 }
 
@@ -221,6 +222,58 @@ test "definition, references and rename of a local and a member" {
 	assert renamed(opened(`export const [${z}, b] = [1, 2]`), 0, 14) == "null"
 }
 
+test "document highlights mark the uses of a name in its module" {
+	const n = [at(13, 7, 8), at(14, 17, 18), at(17, 8, 9)]
+	assert ask(opened(lookups), "textDocument/documentHighlight", 14, 17)
+		== `[${n.map(r => `{"range":${r}}`).join(",")}]`
+}
+
+test "signature help tells what a call or new calls and the param of the argument at, also while typing it" {
+	const src = "/// Adds.\nfunction add(a: i32, b: i32): i32 { return a + b }\n"
+		+ "class P {\n\tconstructor(k: i32, ...ns: i32[]) {}\n}\nconst x = add(1, add(2, 3))\nconst p = new P(1, 2, 3)\n"
+		+ "const s = \"add(1, 2\"\nfunction f(a: bool) {\n\tif (a) {}\n}"
+	const s = opened(src)
+	const add = (param: i32) => `{"signatures":[{"label":"function add(a: i32, b: i32): i32",`
+		+ `"documentation":{"kind":"markdown","value":"Adds."},"parameters":[{"label":[13,19]},{"label":[21,27]}]}],`
+		+ `"activeSignature":0,"activeParameter":${param}}`
+	assert ask(s, "textDocument/signatureHelp", 5, 14) == add(0)
+	assert ask(s, "textDocument/signatureHelp", 5, 16) == add(1)
+	assert ask(s, "textDocument/signatureHelp", 5, 24) == add(1) // the inner add's
+	assert ask(s, "textDocument/signatureHelp", 6, 22)
+		== `{"signatures":[{"label":"constructor(k: i32, ...ns: i32[])",`
+			+ `"parameters":[{"label":[12,18]},{"label":[20,32]}]}],`
+			+ `"activeSignature":0,"activeParameter":1}` // the rest's, of each argument after k
+	assert ask(s, "textDocument/signatureHelp", 7, 15) == "null" // in a string
+	assert ask(s, "textDocument/signatureHelp", 9, 5) == "null" // in an if's parens
+	assert ask(s, "textDocument/signatureHelp", 8, 11) == "null" // in the params of the function declared
+	const t = opened("function add(a: i32, b: i32): i32 { return a + b }\nconst s = `(${add(1, 2)}, ${3})`")
+	assert ask(t, "textDocument/signatureHelp", 1, 20).slice(0, 13) == `{"signatures"`
+	assert ask(t, "textDocument/signatureHelp", 1, 12) == "null" // in a template's text, though after a (
+	assert ask(t, "textDocument/signatureHelp", 1, 29) == "null" // in the next ${ }, of no call
+	const typing = opened("/// Adds.\nfunction add(a: i32, b: i32): i32 { return a + b }\nconst y = add(1, ")
+	assert ask(typing, "textDocument/signatureHelp", 2, 17) == add(1)
+}
+
+test "prepare rename gives the name's range, else why it cannot be renamed" {
+	const z = "zq" + "w"
+	const s = opened(`function ${z}() {}\nconst r = ${z}()\nclass C { k = 1 }\nconst n = new C().k`)
+	assert ask(s, "textDocument/prepareRename", 1, 11) == `{"range":${at(1, 10, 13)},"placeholder":"${z}"}`
+	s[0].serve(`{"id":1,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"file:///t.bob"},`
+		+ `"position":{"line":3,"character":18}}}`)
+	const r = s[1].bodies.pop()!
+	assert r.slice(indexOf(r, "\"error\":"), r.length)
+		== `"error":{"code":-32803,"message":"A member cannot be renamed, as other modules may use it"}}`
+}
+
+test "workspace symbols are the top-level names that match the query, of the modules the open files reach" {
+	const s = opened("import { indexOf } from \"std/algo\"\nfunction indent() {}\nconst other = 1")
+	s[0].serve(`{"id":1,"method":"workspace/symbol","params":{"query":"indx"}}`)
+	const r = s[1].bodies.pop()!
+	const parts = split(r, "\"name\":")
+	const names = parts.slice(1, parts.length).map(n => n.slice(0, indexOf(n, ",")))
+	assert names.includes("\"indexOf\"") && !names.includes("\"indent\"") && !names.includes("\"other\"")
+}
+
 test "rename of a shorthand field's variable keeps the field" {
 	assert renamed(opened("function h(y: i32) { return { y } }"), 0, 11)
 		== `{"changes":{"file:///t.bob":[{"range":${at(0, 11, 12)},"newText":"g"},{"range":${at(0, 30, 31)},"newText":"y: g"}]}}`
@@ -283,6 +336,40 @@ test "completion after a dot in a class offers its private members, not the cons
 	const broken = "class P {\n\tm() {\n\t\tconst a = )\n\t}\n\tn(): i32 { return 1 }\n}\nconst k = new P()."
 	assert completed(broken, 6, 18, ["m", "n"]) == "m n"
 	assert completed("function f(s: string) {\n\tconst t = s.", 1, 13, ["length", "f"]) == "length"
+	const assigned = "class B {\n\tvalue = 1\n\tconstructor(v: i32) { this.value = v }\n}"
+	assert completed(assigned, 2, 28, ["value", "v", "B", "if"]) == "value" // only members, as the name is assigned to
+	assert completed("const k = 1\nconst n = k.", 1, 12, ["k", "n", "if"]) == "" // after a dot, none but members
+}
+
+test "completion in a template's ${ }, also one not yet closed" {
+	const p = "class P { name = \"\" }\nfunction f(p: P, count: i32) {\n\tconst s = `a ${p."
+	assert completed(p + "}`\n}", 2, 18, ["name", "count"]) == "name"
+	assert completed(p + "\n}", 2, 18, ["name", "count"]) == "name" // as while it is typed
+	assert completed(p + "}` and ${co\n}", 2, 28, ["count", "p", "if"]) == "count p if"
+}
+
+test "completion where a type is written offers only types, also the type params in scope" {
+	const want = ["Point", "Shape", "T", "i32", "null", "f", "p", "if", "count", "HashMap", "hash"]
+	const decls = "class Point { x = 0 }\ninterface Shape { area(): f64 }\nconst count = 1\n"
+	assert completed(decls + "function f[T](p: T, q: Po) {}", 3, 24, want) == "Point Shape T i32 null"
+	assert completed(decls + "function f[T](p: T): Po {}", 3, 22, want) == "Point Shape T i32 null"
+	assert completed(decls + "const s: Sh = new Point()", 3, 11, want) == "Point Shape i32 null"
+	assert completed(decls + "class C implements Sh {}", 3, 21, want) == "Point Shape i32 null"
+	assert completed(decls + "const n = count as i3", 3, 21, want) == "Point Shape i32 null"
+	assert completed(decls + "const o = { a: co }", 3, 17, want) == "Point Shape i32 null if count" // a value
+	assert completed(decls + "function f(m: Ha) {}", 3, 16, ["HashMap", "hash"]) == "HashMap" // imports a type alone
+}
+
+test "completion offers the keywords, and snippets where a statement begins" {
+	const body = "function f(xs: i32[]): i32 {\n\tfor (const x of xs) {\n\t\tcont\n\t}\n\tret\n}"
+	assert completed(body, 2, 6, ["continue", "break", "return", "for", "for of", "if else", "try catch"])
+		== "continue break return for for of if else try catch"
+	assert completed("const k = 1 + r", 0, 15, ["return", "for of", "if else"]) == "return" // a keyword, no statement
+	assert completed("function f(a: f) {}", 0, 15, ["for of", "function"]) == "" // in a type
+	const r = ask(opened("function f() {\n\tfo\n}"), "textDocument/completion", 1, 3)
+	const item = r.slice(indexOf(r, "{\"label\":\"for of\""), r.length)
+	assert item.slice(0, indexOf(item, "}") + 1)
+		== `{"label":"for of","kind":15,"sortText":"2","filterText":"for","labelDetails":{"description":"snippet"}`
 }
 
 test "completion of a name another module exports imports it" {
@@ -305,6 +392,8 @@ test "completion ranks a local first, then a name the module declares or imports
 	const src = "import { lf } from \"std/ascii\"\nconst k = 1\nfunction f(a: i32) {\n\tconst b = 2\n\ti\n}"
 	assert ranked(src, 4, 2, ["b", "a", "k", "f", "lf", "if", "as", "print", "i32", "isDigit"]) == "0 0 1 1 1 2 2 2 2 3"
 	assert completed("const s = \"\"\nconst n = s.", 1, 12, ["length", "if", "return"]) == "length"
+	// another module's export only if what is typed matches it, not by its first letter alone
+	assert completed("const k = isDg", 0, 14, ["isDigit", "isHexDigit", "isSpace"]) == "isDigit isHexDigit"
 }
 
 test "completion in a destructuring pattern, which a call is not, leaves the server up" {
@@ -323,6 +412,18 @@ test "an import not used is greyed out, and organizing the imports, also its fix
 	assert fixes(src, 0, 10) == organizing && fixes(src, 2, 10) == ""
 	assert fixes(src, 2, 10, "source.organizeImports") == organizing
 	assert fixes("import { lf } from \"std/ascii\"\nconst k = lf", 1, 10, "source.organizeImports") == ""
+}
+
+test "an import of all a module's names, none of which is used, is greyed out and organizing the imports drops it" {
+	const src = "import * from \"std/ascii\"\nimport * from \"std/math\"\nconst feed = lf"
+	const s = opened(src)
+	const published = s[1].bodies.pop()!
+	assert published.slice(indexOf(published, "\"diagnostics\":"), published.length)
+		== `"diagnostics":[{"range":${at(1, 0, 24)},"severity":4,"tags":[1],"source":"bober",`
+			+ `"message":"import * from \\"std/math\\" is not used"}]}}`
+	assert fixes(src, 2, 10, "source.organizeImports") == `"Organize imports" 0:0 "import * from \\"std/ascii\\""`
+	// kept while the file has errors, as a name it uses may not be told then
+	assert fixes(src + "\nconst j = nope", 2, 10, "source.organizeImports") == ""
 }
 
 test "an import added goes where organizing the imports sorts it" {

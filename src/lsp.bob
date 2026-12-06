@@ -3,7 +3,8 @@
 //! does.
 
 import { endsWith, indexOf, stableSort, startsWith } from "../std/algo"
-import { dot, lf } from "../std/ascii"
+import { apostrophe, backslash, backtick, comma, dollar, dot, isDigit, lbrace, lbracket, lf, lparen, quote, rbrace,
+	rbracket, rparen, slash, space as blank, star, tab } from "../std/ascii"
 import { fromCString } from "../std/c"
 import { HashMap } from "../std/collections/hashmap"
 import { Rest, Unknown, decode, quoted } from "../std/encoding/json"
@@ -12,6 +13,7 @@ import { dir, join, stem } from "../std/fs/path"
 import { Writer, stdin, stdout } from "../std/io"
 import { min } from "../std/math"
 import { lower, parseInt, split, trim } from "../std/string"
+import { monotonic } from "../std/time"
 import { ParseError, values } from "../std/types"
 import { escape, unescape } from "../std/url"
 import * as decl from "./bc/decl"
@@ -21,7 +23,7 @@ import { signature } from "./bc/source"
 import { Access, Binding, Checked, Fix, Node, Origin, TypeError, after, check, child, handsOnFailed, has, isTok,
 	operands, patternNames, prelude, reached, show, sourceOf, start, stop, tellsNames } from "./check"
 import { CompileError } from "./error"
-import { format, organized } from "./format"
+import { Drops, format, organized } from "./format"
 import { Keyword, Loc, SyntaxError, Tok, isIdentChar } from "./lex"
 import { Lift, compilerId, stdBundle } from "./lift"
 import { Parser } from "./parse"
@@ -46,7 +48,12 @@ const capabilities = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true
 	+ `{"legend":{"tokenTypes":[${kinds.map(quoted).join(",")}],"tokenModifiers":[${modifiers.map(quoted).join(",")}]},`
 	+ `"full":true},"completionProvider":{"triggerCharacters":["."]},`
 	+ `"codeActionProvider":{"codeActionKinds":["quickfix","source.organizeImports"]},"referencesProvider":true,`
-	+ `"renameProvider":true,"documentSymbolProvider":true,"inlayHintProvider":true}}`
+	+ `"renameProvider":{"prepareProvider":true},"documentSymbolProvider":true,"inlayHintProvider":true,`
+	+ `"documentHighlightProvider":true,"workspaceSymbolProvider":true,`
+	+ `"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]}}}`
+
+/// How long, in ns, the edits to the open files are checked after if nothing more comes in.
+const settling: i64 = 50_000_000
 
 /// Serves the messages on stdin until exit or its end, checking with the C headers of includes.
 export function serve(includes: string[]) {
@@ -67,6 +74,11 @@ export function serve(includes: string[]) {
 					buf = buf.slice(head + 4 + n, buf.length)
 					continue
 				}
+			}
+			if (buf.length == 0 && !stdin.ready(monotonic() + settling)) {
+				// once all that came in is served, not amid a message, and nothing more comes for a while: so the edits
+				// of a burst of typing, or that came in while one was checked, are checked once
+				s.settle()
 			}
 			const c = stdin.read(1 << 16)
 			if (c == null) {
@@ -105,6 +117,7 @@ class Params {
 	position = new Pos()
 	range = new Range()
 	newName = ""
+	query = ""
 	contentChanges: Doc[] = []
 	rest: Unknown[] @Rest = []
 }
@@ -123,8 +136,13 @@ class Server implements Checked {
 	/// The top-level names of each module checked, each with its declaration.
 	private tops = new HashMap[string, [Node, Node][]]()
 	private errors: TypeError[] = []
+	/// Whether the open files changed since the last check.
+	private stale = false
 	/// The parse of each module checked, which holds its doc comments.
 	private parsers = new HashMap[string, Parser]()
+	/// Of each module checked once asked, the names its declarations declare, by the byte each starts at: the token,
+	/// the top-level declaration around it and the construct in that declaring it, the outermost.
+	private declared = new HashMap[string, HashMap[i32, [Tok, Node, Node][]]]()
 	/// The bundle's modules (src/lift.bob), which have no source, and what the last check linked of them.
 	bundle = stdBundle()
 	private lift = new Lift()
@@ -175,19 +193,23 @@ class Server implements Checked {
 		}
 		const path = this.path(p.textDocument.uri)
 		const at = offset(this.open.get(path) ?? "", p.position)
+		if (id != "" && m.method != "initialize" && m.method != "shutdown") {
+			this.settle()
+		}
 		let result = "null"
 		switch (m.method) {
 			case "initialize": result = capabilities
 			case "exit": return false
 			case "textDocument/didOpen":
 				this.open.set(path, p.textDocument.text)
+				this.paths = this.paths.filter(q => q != path)
 				this.paths.push(path)
-				this.check()
+				this.stale = true
 			case "textDocument/didChange":
 				for (const c of p.contentChanges) {
 					this.open.set(path, c.text) // each the whole text, as the capabilities ask
 				}
-				this.check()
+				this.stale = true
 			case "textDocument/didClose":
 				this.open.delete(path)
 				this.paths = this.paths.filter(q => q != path)
@@ -211,32 +233,57 @@ class Server implements Checked {
 			case "textDocument/references":
 				const d = this.place(this.named(path, at))
 				if (d != null) {
-					result = `[${this.uses(d, this.modules).map(u => this.location(u[0], u[1])).join(",")}]`
+					const us = this.uses(d, this.modules)
+					// by module and place, as the modules are checked in no set order
+					stableSort(us, (a, b) => a[0] < b[0] || a[0] == b[0] && a[1].pos < b[1].pos)
+					result = `[${us.map(u => this.location(u[0], u[1])).join(",")}]`
+				}
+			case "textDocument/prepareRename":
+				const why = this.unrenamable(path, at)
+				const u = this.named(path, at)
+				if (why == "") {
+					const src = this.open.get(path) ?? ""
+					result = `{"range":${range(src, u!.t.loc)},"placeholder":${quoted(text(src, u!))}}`
+				} else if (u != null) {
+					// an error, which the editor shows, rather than no result, which it tells as nothing to rename
+					this.send(`{"jsonrpc":"2.0","id":${id},"error":{"code":-32803,"message":${quoted(why)}}}`)
+					return true
 				}
 			case "textDocument/rename":
-				// one used only in its module, which is checked, and its tests, which are not: a local, else a top-level
-				// name not exported that no test names; not a member, as a shorthand field names a variable too
-				const u = this.named(path, at)
-				const d = source(this.place(u))
-				const w = if (d == null || d[0] != path) null else this.declaration(d)
-				const src = this.open.get(path) ?? ""
-				const name = if (u == null) "" else text(src, u!)
-				const r = if (w == null) null else this.meaning(u!)
-				const isTop = w != null && w[0] == w[1]
-				if (r != null
-					&& kinds[r[0]] != "property"
-					&& kinds[r[0]] != "method"
-					&& (!isTop || !has(w![0], "export") && !tested(name))) {
+				if (this.unrenamable(path, at) == "") {
+					const u = this.named(path, at)!
+					const d = source(this.place(u))!
+					const src = this.open.get(path) ?? ""
+					const name = text(src, u)
 					// a shorthand field keeps its key
 					const edit = (u: [string, Loc, bool]) => `{"range":${range(src, u[1])},`
 						+ `"newText":${quoted((if (u[2]) name + ": " else "") + p.newName)}}`
-					const edits = this.uses(d!, [path]).map(edit)
+					const edits = this.uses(d, [path]).map(edit)
 					result = `{"changes":{${quoted(this.uri(path))}:[${edits.join(",")}]}}`
 				}
+			case "textDocument/documentHighlight":
+				const d = this.place(this.named(path, at))
+				if (d != null) {
+					const src = this.open.get(path) ?? ""
+					result = `[${this.uses(d, [path]).map(u => `{"range":${range(src, u[1])}}`).join(",")}]`
+				}
+			case "textDocument/signatureHelp": result = this.signature(path, at) ?? "null"
 			case "textDocument/documentSymbol":
 				const ts = (this.tops.get(path) ?? [])
 				stableSort(ts, (a, b) => a[1].t.loc.pos < b[1].t.loc.pos)
 				result = `[${ts.map(t => this.symbol(path, t)).join(",")}]`
+			case "workspace/symbol":
+				// the top-level names of the modules the open files reach, as the last check found them
+				const found: string[] = []
+				for (const m of this.modules) {
+					const src = this.srcs.get(m) ?? ""
+					for (const t of this.tops.get(m) ?? []) {
+						if (found.length < 200 && (p.query == "" || matches(text(src, t[1]), p.query))) {
+							found.push(this.symbol(m, t))
+						}
+					}
+				}
+				result = `[${found.join(",")}]`
 			case "textDocument/completion": result = `[${this.complete(path, at).join(",")}]`
 			case "textDocument/codeAction":
 				const src = this.open.get(path) ?? ""
@@ -253,13 +300,37 @@ class Server implements Checked {
 			case "textDocument/formatting":
 				const src = this.open.get(path) ?? ""
 				try {
-					result = `[{"range":${range(src, Loc.at(0, src.length))},"newText":${quoted(format(src))}}]`
+					const formatted = format(src, this.drops(path))
+					result = `[{"range":${range(src, Loc.at(0, src.length))},"newText":${quoted(formatted)}}]`
 				} catch (e: SyntaxError) {}
 		}
 		if (id != "") {
 			this.send(`{"jsonrpc":"2.0","id":${id},"result":${result}}`)
 		}
 		return true
+	}
+
+	/// Why the name at byte at in path cannot be renamed, else "". Only one used in its module alone, which is checked,
+	/// and its tests, which are not, can: a local, else a top-level name not exported that no test names; not a member,
+	/// as a shorthand field names a variable too.
+	private unrenamable(path: string, at: i32): string {
+		const u = this.named(path, at)
+		const d = source(this.place(u))
+		if (u == null || d == null) {
+			return "Nothing declared in a module here to rename"
+		}
+		const w = if (d[0] != path) null else this.declaration(d)
+		const r = if (w == null) null else this.meaning(u!)
+		if (w == null || r == null) {
+			return "Only a name declared in this file can be renamed"
+		} else if (kinds[r[0]] == "property" || kinds[r[0]] == "method") {
+			return "A member cannot be renamed, as other modules may use it"
+		} else if (w[0] == w[1] && has(w[0], "export")) {
+			return "An exported name cannot be renamed, as other modules may use it"
+		} else if (w[0] == w[1] && tested(text(this.open.get(path) ?? "", u!))) {
+			return "A name a test may use cannot be renamed"
+		}
+		return ""
 	}
 
 	/// The names of the params call or new c passes its arguments to, up to a rest or a pattern, as what it calls declares
@@ -323,10 +394,61 @@ class Server implements Checked {
 		if (p == null) {
 			return null
 		}
+		let ds = this.declared.get(p[0])
+		if (ds == null) {
+			ds = new HashMap[i32, [Tok, Node, Node][]]()
+			for (const top of this.decls.get(p[0]) ?? []) {
+				declaring(top, top, ds!)
+			}
+			this.declared.set(p[0], ds!)
+		}
 		const at = p[1]
-		const top = this.decls.get(p[0])?.find(n => start(n).pos <= at.loc.pos && at.loc.pos < stop(n))
-		const v = if (top == null) null else declaring(top!, at)
-		return if (v == null) null else [top!, v!]
+		const d = ds!.get(at.loc.pos)?.find(d => d[0] == at)
+		return if (d == null) null else [d[1], d[2]]
+	}
+
+	/// Which of path's imports of all a module's names, as `import * from "m"`, import none it uses, as the last check
+	/// told: none if path has errors, as then a name it uses may not have been told.
+	private drops(path: string): Drops {
+		if (this.errors.some(e => e.path == path && !e.warning)) {
+			return m => false
+		}
+		const modules = new HashMap[string, string]() // the module of each such import, by its spec
+		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind == "import" && isTok(n.parts![0], "*"))) {
+			const spec = n.parts!.find(p => isTok(p, "string"))!
+			const m = spec.ref
+			const d = if (m instanceof Binding) m.declared else null
+			if (d instanceof string) {
+				const s = sourceOf(this.open.get(path) ?? "", spec)
+				modules.set(s.slice(1, s.length - 1), d)
+			}
+		}
+		if (modules.size == 0) {
+			return m => false
+		}
+		const bundled = new HashMap[i32, string]() // the module of each decl of the bundle
+		const q = this.lift.prog
+		for (const m of q.modules) {
+			for (const d of m.decls) {
+				bundled.set(d, m.path)
+			}
+		}
+		const used = new HashMap[string, bool]() // the modules of the names path uses
+		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind != "import")) {
+			modulesUsed(n, bundled, used)
+		}
+		return m => {
+			const at = modules.get(m)
+			return at != null && !used.has(at!)
+		}
+	}
+
+	/// Checks the open files and publishes their errors, if they changed since the last check.
+	settle() throws IoError {
+		if (this.stale) {
+			this.stale = false
+			this.check()
+		}
 	}
 
 	/// Checks the open files and publishes their errors and the imports they don't use, if it is to.
@@ -336,6 +458,7 @@ class Server implements Checked {
 		this.decls = new HashMap[string, Node[]]()
 		this.tops = new HashMap[string, [Node, Node][]]()
 		this.parsers = new HashMap[string, Parser]()
+		this.declared = new HashMap[string, HashMap[i32, [Tok, Node, Node][]]]()
 		this.lift = new Lift()
 		this.lift.bundle = this.bundle
 		this.errors = check(this.paths, this.includes, q => this.open.get(q), this, this.lift)
@@ -347,7 +470,7 @@ class Server implements Checked {
 					ds.push(`{"range":${range(src, e.loc)},"severity":${if (e.warning) 2 else 1},"source":"bober","message":${quoted(e.msg)}}`)
 				}
 			}
-			const o = organized(src)
+			const o = organized(src, this.drops(path))
 			for (const l of if (o == null) [] else o[2]) {
 				const msg = quoted(`${src.slice(l.pos, l.end())} is not used`)
 				ds.push(`{"range":${range(src, l)},"severity":4,"tags":[1],"source":"bober","message":${msg}}`)
@@ -374,10 +497,11 @@ class Server implements Checked {
 		return null
 	}
 
-	/// What may be written at byte at in path, as completion items: after a dot, the members of what is before it, else
-	/// the names in scope there. They are found by a server of its own, that checks the open files with the name being
-	/// typed made a call, as a name or none after a dot is a statement the parser takes for an error; in a type it still
-	/// is one, which leaves out the construct it is in.
+	/// What may be written at byte at in path, as completion items: after a dot, the members of what is before it, if
+	/// known, else none; else the names in scope there. They are found by a server of its own, that checks the open
+	/// files with the name being typed made a call, as a name or none after a dot is a statement the parser takes for an
+	/// error; in a type it still is one, which leaves out the construct it is in. After a dot where a call cannot be, as
+	/// what is assigned to, the name is made _ instead.
 	private complete(path: string, at: i32): string[] throws IoError {
 		const src = this.open.get(path) ?? ""
 		let [from, to] = [at, at]
@@ -387,30 +511,105 @@ class Server implements Checked {
 		while (to < src.length && isIdentChar(src[to])) {
 			to++
 		}
+		const [before, after] = [src.slice(0, to), src.slice(to, src.length)]
+		const dotted = from > 0 && src[from - 1] == dot
+		// the name made a call does not parse where a call cannot be, as this.k_() = v or in a type: made _ alone
+		const tries = [`${before}_()${after}`, `${src.slice(0, from)}_${after}`]
+		const open = brackets(src, at)
+		if (open != null && open[0].some(b => src[b] == dollar)) {
+			// in a template's ${ not yet closed, as while it is typed: closed, and the template too if it is not
+			tries.push(`${before}_()}${after}`)
+			tries.push(`${before}_()}\`${after}`)
+		}
+		// the first that parses where at is, else the first
+		const first = this.amended(path, tries[0])
+		let s = first
+		let o: Node | null = null
+		for (const i of 0 ... tries.length - 1) {
+			s = if (i == 0) first else this.amended(path, tries[i])
+			o = if (dotted) s.find(path, from - 1, n => n.kind == "member")?.parts![0] else null
+			if (if (dotted) o != null else s.find(path, from, n => true) != null) {
+				break
+			}
+			s = first
+		}
+		if (!dotted) {
+			const chain: Node[] = []
+			for (const n of s.decls.get(path) ?? []) {
+				if (down(n, from, chain)) {
+					break
+				}
+			}
+			const items = s.inScope(path, from, src.slice(from, to), inType(chain))
+			let bol = from // where its line begins, if only blanks are before the name
+			while (bol > 0 && (src[bol - 1] == blank || src[bol - 1] == tab)) {
+				bol--
+			}
+			if (!inType(chain) && (bol == 0 || src[bol - 1] == lf)) {
+				items.append(snippets.map(snippet))
+			}
+			return items
+		}
+		const host = s.decls.get(path)?.find(n => n.kind == "class" && start(n).pos <= from && from <= stop(n))
+		const space = s.place(o)
+		return if (o == null || o.type == null) [] // after a dot, only members
+			else if (space instanceof string) s.members(path, space)
+			else reached(o.type!, host?.type).map(member)
+	}
+
+	/// A server of its own that has checked the open files, path's of source src.
+	private amended(path: string, src: string): Server throws IoError {
 		const s = new Server(this.includes, this.out)
 		s.paths = this.paths
 		s.bundle = this.bundle
 		for (const q of this.paths) {
 			s.open.set(q, this.open.get(q)!)
 		}
-		s.open.set(path, `${src.slice(0, to)}_()${src.slice(to, src.length)}`)
+		s.open.set(path, src)
 		s.check(false)
-		const o = if (from > 0 && src[from - 1] == dot) s.find(path, from - 1, n => n.kind == "member")?.parts![0]
-			else null
-		const host = s.decls.get(path)?.find(n => n.kind == "class" && start(n).pos <= from && from <= stop(n))
-		const space = s.place(o)
-		return if (o == null) s.inScope(path, from, src.slice(from, to))
-			else if (o.type == null) []
-			else if (space instanceof string) s.members(path, space)
-			else reached(o.type!, host?.type).map(member)
+		return s
+	}
+
+	/// The signature help at byte at in path, if in the arguments of a call or new: what it calls, as hover tells it,
+	/// and the param of the argument at, by the commas before it. If the call does not parse as written, as while one is
+	/// typing it, it is found in the open files checked with it closed at at.
+	private signature(path: string, at: i32): string | null throws IoError {
+		const src = this.open.get(path) ?? ""
+		const c = calling(src, at)
+		if (c == null) {
+			return null
+		}
+		const [name, made, arg] = c!
+		let n = this.named(path, name, made)
+		let s: Server = this
+		if (n == null) {
+			s = this.amended(path, `${src.slice(0, at)})${src.slice(at, src.length)}`)
+			n = s.named(path, name, made)
+		}
+		const d = source(s.place(n))
+		if (n == null || d != null && d[1] == n.t) {
+			return null // no name the check told of, or one a declaration declares, as of a function being written
+		}
+		const [code, doc] = s.about(n!)
+		const ps = paramsOf(code)
+		if (ps.length == 0 && indexOf(code, "(") < 0) {
+			return null
+		}
+		const rest = ps.length > 0 && startsWith(code.slice(ps[ps.length - 1][0], code.length), "...")
+		const active = if (rest && arg >= ps.length) ps.length - 1 else arg
+		const params = ps.map(p => `{"label":[${utf16s(code, 0, p[0])},${utf16s(code, 0, p[1])}]}`)
+		const docs = if (doc == "") "" else `,"documentation":{"kind":"markdown","value":${quoted(doc)}}`
+		return `{"signatures":[{"label":${quoted(code)}${docs},"parameters":[${params.join(",")}]}],`
+			+ `"activeSignature":0,"activeParameter":${active}}`
 	}
 
 	/// The names in scope at byte at in path, as completion items: the keywords, the basic types', the prelude's, those
 	/// path declares at its top level and those its declarations declare before at, each name's innermost; and if a
-	/// name is being typed, those other modules export that begin with its letter, each with the edit that imports it.
-	private inScope(path: string, at: i32, typed: string): string[] {
+	/// name is being typed, those other modules export that it matches, each with the edit that imports it. Where a
+	/// type is written, only the names of types, and of null and namespaces.
+	private inScope(path: string, at: i32, typed: string, types = false): string[] {
 		const items = new HashMap[string, string]()
-		for (const k of values[Keyword]()) {
+		for (const k of values[Keyword]().filter(k => !types || k == "null")) {
 			items.set(k, item(k, role("keyword"), null, "language"))
 		}
 		for (const t of basics) {
@@ -418,17 +617,17 @@ class Server implements Checked {
 		}
 		const exports = this.exports(path)
 		for (const e of exports) {
-			if (builtin(e[0]) && prelude.includes(e[1])) {
+			if (builtin(e[0]) && prelude.includes(e[1]) && (!types || typing(e[2]))) {
 				items.set(e[1], this.exported(e, "language"))
 			}
 		}
 		const src = this.open.get(path) ?? ""
-		for (const [n, t] of (this.tops.get(path) ?? [])) {
+		for (const [n, t] of (this.tops.get(path) ?? []).filter(t => !types || typing(kinds[declares(t[0])[1][0]]))) {
 			items.set(text(src, t), item(text(src, t), declares(n)[1], t.type, "module"))
 		}
 		for (const n of this.decls.get(path) ?? []) {
 			this.declarations(n, (t, r, top) => {
-				if (kinds[r[0]] != "property" && kinds[r[0]] != "method") {
+				if (kinds[r[0]] != "property" && kinds[r[0]] != "method" && (!types || typing(kinds[r[0]]))) {
 					items.set(text(src, t), item(text(src, t), r, t.type, if (top) "module" else "local"))
 				}
 			}, at)
@@ -437,7 +636,8 @@ class Server implements Checked {
 			if (!items.has(e[1])
 				&& !builtin(e[0])
 				&& e[0] != path
-				&& lower(e[1].slice(0, 1)) == lower(typed.slice(0, 1))) {
+				&& (!types || typing(e[2]))
+				&& matches(e[1], typed)) {
 				const f = this.importing(path, e[0], e[1])
 				items.set(e[1],
 					this.exported(e, "other",
@@ -513,7 +713,7 @@ class Server implements Checked {
 		}
 		const uri = quoted(this.uri(path))
 		const out = fixes.map(f => action(uri, src, f, "quickfix"))
-		const o = organized(src)
+		const o = organized(src, this.drops(path))
 		if (o != null && src.slice(o[0].pos, o[0].end()) != o[1]) {
 			const f: Fix = ["Organize imports", o[0], o[1]]
 			out.push(action(uri, src, f, "source.organizeImports"))
@@ -762,6 +962,102 @@ function holds(src: string, text: string): bool {
 	return rs.slice(1, rs.length).some(r => r.length == 0 || !isIdentChar(r[0]))
 }
 
+/// Adds to used the module of each name n and its parts name: of a module's token, else of a decl of the bundle, by
+/// the module of each, bundled.
+function modulesUsed(n: Node, bundled: HashMap[i32, string], used: HashMap[string, bool]): void {
+	const o = placeOf(n)
+	const s = source(o)
+	const at = if (o instanceof i32) bundled.get(o) else if (s == null) null else s[0]
+	if (at != null) {
+		used.set(at!, true)
+	}
+	for (const p of n.parts ?? []) {
+		modulesUsed(p, bundled, used)
+	}
+}
+
+/// The snippets completion offers where a statement begins: each its label, the keyword it begins with, which an
+/// editor filters it by, and its text, with the tab stops of the protocol's snippets.
+const snippets: [string, string, string][] = [
+	["function", "function", "function ${1:name}(${2}) {\n\t$0\n}"],
+	["for of", "for", "for (const ${1:x} of ${2:xs}) {\n\t$0\n}"],
+	["for range", "for", "for (const ${1:i} of ${2:0} ... ${3:n - 1}) {\n\t$0\n}"],
+	["for (;;)", "for", "for (let ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}"],
+	["while", "while", "while (${1:condition}) {\n\t$0\n}"],
+	["if", "if", "if (${1:condition}) {\n\t$0\n}"],
+	["if else", "if", "if (${1:condition}) {\n\t$2\n} else {\n\t$0\n}"],
+	["switch", "switch", "switch (${1:value}) {\n\tcase ${2:1}:\n\t\t$3\n\tdefault:\n\t\t$0\n}"],
+	["try catch", "try", "try {\n\t$1\n} catch (e: ${2:IoError}) {\n\t$0\n}"],
+	["class", "class", "class ${1:Name} {\n\tconstructor(${2}) {\n\t\t$0\n\t}\n}"],
+	["test", "test", "test \"${1:name}\" {\n\t$0\n}"],
+]
+
+/// A snippet as a completion item, ranked with the keywords.
+function snippet(s: [string, string, string]): string {
+	return `{"label":${quoted(s[0])},"kind":15,"sortText":"${nears.indexOf("language")}","filterText":${quoted(s[1])},`
+		+ `"labelDetails":{"description":"snippet"},"insertTextFormat":2,"insertText":${quoted(s[2])}}`
+}
+
+/// Whether a name of a kind of kinds, or of an export, can name a type or begin one, as a namespace does.
+function typing(kind: string): bool {
+	return ["namespace", "type", "class", "interface", "typeParameter"].includes(kind)
+}
+
+/// Adds to chain n and those of its parts down to the token at byte at, outermost first: whether it has one there.
+function down(n: Node, at: i32, chain: Node[]): bool {
+	chain.push(n)
+	if (n.kind == "token" && n.t.loc.pos <= at && at <= n.t.loc.end()) {
+		return true
+	}
+	for (const p of n.parts ?? []) {
+		if (down(p, at, chain)) {
+			return true
+		}
+	}
+	chain.pop()
+	return false
+}
+
+/// Whether the token chain leads to, outermost first, is in a type: that of a declaration, param, catch, prop of a
+/// class or object type, function or arrow, after its colon; an alias's after =; one as converts to; or one a class
+/// implements, an interface or type param extends.
+function inType(chain: Node[]): bool {
+	for (const i of 0 ... chain.length - 2) {
+		const [a, next] = [chain[i], chain[i + 1]]
+		const colon = ["var", "param", "catch", "function", "method", "arrow"].includes(a.kind)
+			|| a.kind == "prop" && (i == 0 || chain[i - 1].kind != "object") // not an object's, whose value follows it
+		const k = a.parts!.indexOf(next)
+		const listed = a.parts!.slice(0, k).some(p => isTok(p, "implements") || isTok(p, "extends"))
+		if (colon && after(a, ":") == next
+			|| a.kind == "type" && after(a, "=") == next
+			|| a.kind == "binary" && a.t.kind == "as" && a.parts![1] == next
+			|| (a.kind == "class" || a.kind == "typeParam") && listed && next.kind != "members") {
+			return true
+		}
+	}
+	return false
+}
+
+/// Whether typed matches name, as an editor filters completion items: the same first letter, and the others in order,
+/// each where name has it, upper or lower case alike.
+function matches(name: string, typed: string): bool {
+	const [n, t] = [lower(name), lower(typed)]
+	if (t == "" || n == "" || n[0] != t[0]) {
+		return false
+	}
+	let i = 1
+	for (const k of 1 ... t.length - 1) {
+		while (i < n.length && n[i] != t[k]) {
+			i++
+		}
+		if (i == n.length) {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
 /// A completion item of name, which is what r tells, of type t, ranked by how near it is, with more fields.
 function item(name: string, r: Role, t: Type | null, near: Near = "local", more = ""): string {
 	const detail = if (t == null) "" else `,"detail":${quoted(show(t!))}`
@@ -928,19 +1224,21 @@ function shown(src: string, v: Node, at: Tok, t: Type | null): string {
 		+ (if (t.errors.length == 0) "" else ` throws ${t.errors.map(show).join(" | ")}`)
 }
 
-/// The construct in n that declares the name at, the outermost: a declaration, param, catch or for whose pattern has
-/// it, or the member or type param it names.
-function declaring(n: Node, at: Tok): Node | null {
-	if (declares(n)[0].some(t => t.t == at)) {
-		return n
-	}
-	for (const p of n.parts ?? []) {
-		const f = if (start(p).pos <= at.loc.pos && at.loc.pos < stop(p)) declaring(p, at) else null
-		if (f != null) {
-			return f
+/// Adds to out, by the byte each starts at, the names n and its parts declare, each with top-level declaration top
+/// and the construct that declares it, the outermost: a declaration, param, catch or for whose pattern has it, or the
+/// member or type param it names.
+function declaring(top: Node, n: Node, out: HashMap[i32, [Tok, Node, Node][]]): void {
+	for (const t of declares(n)[0]) {
+		const ds = out.get(t.t.loc.pos)
+		if (ds == null) {
+			out.set(t.t.loc.pos, [[t.t, top, n]])
+		} else if (!ds.some(d => d[0] == t.t)) {
+			ds.push([t.t, top, n])
 		}
 	}
-	return null
+	for (const p of n.parts ?? []) {
+		declaring(top, p, out)
+	}
 }
 
 /// Declaration n's source, of a module of source src, up to its body or a variable's value.
@@ -1006,6 +1304,142 @@ function lineCol(src: string, pos: i32, from = 0, at: [i32, i32] = [0, 0]): [i32
 		i++
 	}
 	return [line, units]
+}
+
+/// The brackets open at byte at of src, innermost last: where each is, a template's ${ by its $, and the commas in it
+/// so far; null if at is in a string, a comment or a template's text, all of which are skipped.
+function brackets(src: string, at: i32): [i32[], i32[]] | null {
+	const open: i32[] = []
+	const commas: i32[] = []
+	let text = false // in a template's text, outside its ${ }
+	let i = 0
+	while (i < at) {
+		const c = src[i]
+		if (text) {
+			if (c == dollar && i + 1 < src.length && src[i + 1] == lbrace) {
+				open.push(i)
+				commas.push(0)
+				text = false
+				i++
+			} else if (c == backtick) {
+				text = false
+			}
+			i += if (c == backslash) 2 else 1
+		} else if (c == slash && i + 1 < src.length && src[i + 1] == slash) {
+			const eol = indexOf(src, "\n", i)
+			i = if (eol < 0) src.length else eol
+		} else if (c == slash && i + 1 < src.length && src[i + 1] == star) {
+			const end = indexOf(src, "*/", i + 2)
+			i = if (end < 0) src.length else end + 2
+		} else if (c == quote || c == apostrophe) {
+			i++
+			while (i < at && src[i] != c && src[i] != lf) {
+				i += if (src[i] == backslash) 2 else 1
+			}
+			i++
+		} else {
+			if (c == backtick) {
+				text = true
+			} else if (c == lparen || c == lbracket || c == lbrace) {
+				open.push(i)
+				commas.push(0)
+			} else if ((c == rparen || c == rbracket || c == rbrace) && open.length > 0) {
+				text = src[open.pop()!] == dollar // a template's ${ } closed, its text goes on
+				commas.pop()
+			} else if (c == comma && open.length > 0) {
+				commas[commas.length - 1]++
+			}
+			i++
+		}
+	}
+	return if (text || i > at) null else [open, commas]
+}
+
+/// Of the innermost call or new whose arguments byte at of src is in, by its brackets as written before at: where the
+/// name of what it calls starts, whether it is a new's, and the index of the argument at is in, by the commas before
+/// it; null if at is in none, or what is before the bracket is no name or is a keyword, as of an if.
+function calling(src: string, at: i32): [i32, bool, i32] | null {
+	const b = brackets(src, at)
+	if (b == null) {
+		return null // in a string, comment or template's text
+	}
+	const [open, commas] = b!
+	let k = open.length - 1
+	while (k >= 0 && src[open[k]] != lparen) {
+		k--
+	}
+	if (k < 0) {
+		return null // in no parens
+	}
+	let end = open[k]
+	while (end > 0 && (src[end - 1] == blank || src[end - 1] == tab)) {
+		end--
+	}
+	if (end > 0 && src[end - 1] == rbracket) {
+		// the type args of a generic, as id[string](
+		let depth = 0
+		while (end > 0) {
+			end--
+			depth += if (src[end] == rbracket) 1 else if (src[end] == lbracket) -1 else 0
+			if (depth == 0) {
+				break
+			}
+		}
+	}
+	let name = end
+	while (name > 0 && isIdentChar(src[name - 1])) {
+		name--
+	}
+	const word = src.slice(name, end)
+	if (word == "" || isDigit(src[name]) || values[Keyword]().some(w => w == word)) {
+		return null
+	}
+	let before = name
+	while (before > 0 && (src[before - 1] == blank || src[before - 1] == tab)) {
+		before--
+	}
+	const made = before >= 3 && src.slice(before - 3, before) == "new" && (before == 3 || !isIdentChar(src[before - 4]))
+	return [name, made, commas[k]]
+}
+
+/// The params of what hover tells of a function, by where each starts and ends in code: those of its first parens,
+/// split at the commas not in brackets of their own.
+function paramsOf(code: string): [i32, i32][] {
+	const from = indexOf(code, "(")
+	const out: [i32, i32][] = []
+	if (from < 0) {
+		return out
+	}
+	let [depth, start] = [0, from + 1]
+	for (const i of from + 1 ... code.length - 1) {
+		const c = code[i]
+		if (c == lparen || c == lbracket || c == lbrace) {
+			depth++
+		} else if ((c == rparen || c == rbracket || c == rbrace) && depth > 0) {
+			depth--
+		} else if (c == rparen || c == comma && depth == 0) {
+			while (start < i && code[start] == blank) {
+				start++
+			}
+			if (i > start) {
+				out.push([start, i])
+			}
+			start = i + 1
+			if (c == rparen) {
+				break
+			}
+		}
+	}
+	return out
+}
+
+/// How many utf-16 units the text of s from byte from to byte to takes.
+function utf16s(s: string, from: i32, to: i32): i32 {
+	let n = 0
+	for (const i of from ... to - 1) {
+		n += utf16(s[i])
+	}
+	return n
 }
 
 /// How many utf-16 units the character that the utf-8 byte b starts takes: none if b continues one.
