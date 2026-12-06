@@ -12,6 +12,7 @@ import { dir, join, stem } from "../std/fs/path"
 import { Writer, stdin, stdout } from "../std/io"
 import { min } from "../std/math"
 import { lower, parseInt, split, trim } from "../std/string"
+import { monotonic } from "../std/time"
 import { ParseError, values } from "../std/types"
 import { escape, unescape } from "../std/url"
 import * as decl from "./bc/decl"
@@ -48,6 +49,9 @@ const capabilities = `{"capabilities":{"textDocumentSync":1,"hoverProvider":true
 	+ `"codeActionProvider":{"codeActionKinds":["quickfix","source.organizeImports"]},"referencesProvider":true,`
 	+ `"renameProvider":true,"documentSymbolProvider":true,"inlayHintProvider":true}}`
 
+/// How long, in ns, the edits to the open files are checked after if nothing more comes in.
+const settling: i64 = 50_000_000
+
 /// Serves the messages on stdin until exit or its end, checking with the C headers of includes.
 export function serve(includes: string[]) {
 	handsOnFailed = true
@@ -67,6 +71,11 @@ export function serve(includes: string[]) {
 					buf = buf.slice(head + 4 + n, buf.length)
 					continue
 				}
+			}
+			if (buf.length == 0 && !stdin.ready(monotonic() + settling)) {
+				// once all that came in is served, not amid a message, and nothing more comes for a while: so the edits
+				// of a burst of typing, or that came in while one was checked, are checked once
+				s.settle()
 			}
 			const c = stdin.read(1 << 16)
 			if (c == null) {
@@ -123,6 +132,8 @@ class Server implements Checked {
 	/// The top-level names of each module checked, each with its declaration.
 	private tops = new HashMap[string, [Node, Node][]]()
 	private errors: TypeError[] = []
+	/// Whether the open files changed since the last check.
+	private stale = false
 	/// The parse of each module checked, which holds its doc comments.
 	private parsers = new HashMap[string, Parser]()
 	/// Of each module checked once asked, the names its declarations declare, by the byte each starts at: the token,
@@ -178,19 +189,23 @@ class Server implements Checked {
 		}
 		const path = this.path(p.textDocument.uri)
 		const at = offset(this.open.get(path) ?? "", p.position)
+		if (id != "" && m.method != "initialize" && m.method != "shutdown") {
+			this.settle()
+		}
 		let result = "null"
 		switch (m.method) {
 			case "initialize": result = capabilities
 			case "exit": return false
 			case "textDocument/didOpen":
 				this.open.set(path, p.textDocument.text)
+				this.paths = this.paths.filter(q => q != path)
 				this.paths.push(path)
-				this.check()
+				this.stale = true
 			case "textDocument/didChange":
 				for (const c of p.contentChanges) {
 					this.open.set(path, c.text) // each the whole text, as the capabilities ask
 				}
-				this.check()
+				this.stale = true
 			case "textDocument/didClose":
 				this.open.delete(path)
 				this.paths = this.paths.filter(q => q != path)
@@ -337,6 +352,14 @@ class Server implements Checked {
 		const at = p[1]
 		const d = ds!.get(at.loc.pos)?.find(d => d[0] == at)
 		return if (d == null) null else [d[1], d[2]]
+	}
+
+	/// Checks the open files and publishes their errors, if they changed since the last check.
+	settle() throws IoError {
+		if (this.stale) {
+			this.stale = false
+			this.check()
+		}
 	}
 
 	/// Checks the open files and publishes their errors and the imports they don't use, if it is to.
