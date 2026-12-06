@@ -73,6 +73,8 @@ export class Type {
 	alias: Type | null = null
 	/// A function's errors, those its type lists, in a union's order ([Function types]).
 	errors: Type[] = []
+	/// This without the errors its function types list, once asked for (bare).
+	bare: Type | null = null
 
 	constructor(kind: Kind) { this.kind = kind }
 	/// A union's members, or this alone.
@@ -229,7 +231,7 @@ export class Type {
 	/// value holding one is never changed ([Reflection]): `[i32]` fits `Type[]`.
 	fits(t: Type): bool {
 		const s = this
-		if (s == t || s.kind == "param" && origin(s) == origin(t) || memberOf(s, t)) {
+		if (s.same(t) || s.kind == "param" && origin(s) == origin(t) || memberOf(s, t)) {
 			return true
 		}
 		if (s.kind == "union") {
@@ -264,7 +266,7 @@ export class Type {
 					return false
 				}
 				for (const i of 0 ... s.types.length - 1) {
-					if (s.types[i] != t.types[i] && !(s.types[i].isLoose() && s.types[i].fits(t.types[i]))) {
+					if (!s.types[i].same(t.types[i]) && !(s.types[i].isLoose() && s.types[i].fits(t.types[i]))) {
 						return false
 					}
 				}
@@ -276,7 +278,7 @@ export class Type {
 					|| s.n > t.n
 					|| s.rest != t.rest
 					|| r != null && t.base != null && !r.fits(t.base!)
-					|| !s.errors.every(e => t.errors.some(x => e.fits(x)))) {
+					|| strict && !s.errors.every(e => t.errors.some(x => e.fits(x)))) {
 					return false
 				}
 				for (const i of 0 ... t.types.length - 1) {
@@ -291,13 +293,26 @@ export class Type {
 		return false
 	}
 
+	/// Whether a value of this fits t with the errors of function types counted: each fits one the target's lists, and
+	/// two types are one only if their errors are ([Function types]).
+	fitsStrictly(t: Type): bool {
+		strict = true
+		const fits = this.fits(t)
+		strict = false
+		return fits
+	}
+
+	/// Whether this and t are one type, as they are but for the errors their function types list, unless those count
+	/// (fitsStrictly; [Function types]).
+	same(t: Type): bool { return this == t || !strict && bare(this) == bare(t) }
+
 	/// The type two values join to, or null ([Assignability]). As it makes no union of literals, one is declared.
 	join(b: Type): Type | null {
-		if (this.fits(b)) {
-			return b
-		}
-		if (b.fits(this)) {
-			return this
+		const t = if (this.fitsStrictly(b)) b else if (b.fits(this)) this else if (this.fits(b)) b else null
+		if (t != null && this.kind == "function" && b.kind == "function") {
+			return Type.function(t.types, t.base, t.n, t.rest, t.params, [...this.errors, ...b.errors])
+		} else if (t != null) {
+			return t
 		}
 		const x = bases(this)
 		const y = bases(b)
@@ -613,7 +628,7 @@ export class Type {
 	}
 
 	/// Base t as a distinct type ([Type aliases]) of alias a, made once.
-	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: fresh(), alias: a }) }
+	static distinct(t: Type, a: Type): Type { return intern({ ...t, id: fresh(), alias: a, bare: null }) }
 
 	/// A param standing for member of param p, or for p itself where member is "", constrained by c, of default d
 	/// ([Reflection], [Generics]): made once.
@@ -734,13 +749,18 @@ export class Type {
 	/// a call of a value of the type throws ([try, throw]): a declared function's or method's type lists those its
 	/// signature lists, an arrow's those of its body ([Arrows]). A parameter with a default is optional, and the
 	/// parameters after it shall have defaults too. A function type fits another when it has at least as many parameters,
-	/// no more required ones, the same rest-ness, each parameter type of the target fits its own, its result fits the
-	/// target's, and each of its errors fits one of the target's. Functions are references and are not comparable.
+	/// no more required ones, the same rest-ness, each parameter type of the target fits its own, and its result fits
+	/// the target's. Its errors are no part of that, and types that differ only in the errors listed fit each other: a
+	/// call throws them whatever its type lists. But where a value is given a type, a class implements an interface or
+	/// a type argument meets a constraint, and it fits only so, with the errors left out of account (it lists an error
+	/// fitting none the target lists, or the errors differ where the two shall be one type, as the elements of two
+	/// arrays), that is a warning, but in a test file. Two function types of which one fits the other join to it,
+	/// listing the errors of both. Functions are references and are not comparable.
 	///
 	/// ```
 	/// function parse(s: string): i32 throws ParseError { … }
 	/// const f: (s: string) => i32 throws ParseError | IoError = parse
-	/// const g: (s: string) => i32 = parse    // error: parse throws ParseError
+	/// const g: (s: string) => i32 = parse    // warning: expected (string) => i32, got …, whose errors differ
 	/// ```
 	static function(types: Type[], result: Type | null, required: i32 = types.length, rest = false, params: Type[] = [],
 		errors: Type[] = []): Type {
@@ -979,10 +999,11 @@ export function setOf(t: Type): Type | null { return if (t.kind == "interface") 
 function filled(t: Type): Type {
 	const g = t.generic ?? t
 	const n = tried.length
+	const was = strict
+	strict = false // the checker's own fits, as it asks them
 	fill(g)
-	while (tried.length > n) {
-		fitted.delete(tried.pop())
-	}
+	strict = was
+	forget(n)
 	if (g != t
 		&& (t.fields.length != g.fields.length || t.base == null && g.base != null || behind(t.fields, g.fields))) {
 		t.fields = g.fields.map(f => new Field(f.name, f.type.in(g, t.params), f.embedded, f.static, f.mixin))
@@ -1005,22 +1026,30 @@ function behind(fs: Field[], gs: Field[]): bool {
 /// worked out, and if it does not, what was found since may rest on that, so it is dropped. Each is worked out once.
 function fitsRecursive(s: Type, t: Type): bool {
 	const k: [Type, Type] = [s, t]
-	const r = fitted.get(k)
+	const memo = if (strict) strictly else fitted
+	const r = memo.get(k)
 	if (r != null) {
 		return r
 	}
 	const n = tried.length
-	fitted.set(k, true)
+	memo.set(k, true)
 	tried.push(k)
 	const f = if (t.base != null) inInterface(s, t) else hasMembers(s, t)
 	if (!f) {
-		while (tried.length > n) {
-			fitted.delete(tried.pop())
-		}
-		fitted.set(k, false)
+		forget(n)
+		memo.set(k, false)
 		tried.push(k)
 	}
 	return f
+}
+
+/// Drops the fits memoized since n were tried.
+function forget(n: i32) {
+	while (tried.length > n) {
+		const k = tried.pop()
+		fitted.delete(k)
+		strictly.delete(k)
+	}
 }
 
 /// Whether s fits what t embeds, has each field but its methods in a type set t embeds, and has each other member of
@@ -1083,6 +1112,18 @@ export function erased(t: Type): Type {
 		else basics.find(b => b.kind == t.kind && b.n == t.n && b.signed == t.signed)!
 }
 
+/// t without the errors its function types list, which its values are held as whatever those are ([Function types]);
+/// a literal as it is, as a Type is the type it names, errors and all ([Reflection]).
+function bare(t: Type): Type {
+	if (t.bare == null) {
+		const u = if (t.kind == "literal") t
+			else if (t.generic != null && t.alias == null) t.generic!.instantiate(t.params.map(bare))
+			else t.map(bare)
+		t.bare = if (u.kind == "function") Type.function(u.types, u.base, u.n, u.rest, u.params) else u
+	}
+	return t.bare!
+}
+
 /// t with each type's literal type in it, as a static Type has ([Reflection]), as its base.
 function plain(t: Type): Type { return if (t.kind == "literal" && t.params.length > 0) t.base! else t.map(plain) }
 
@@ -1105,6 +1146,9 @@ let count = -1
 let madeFields = new HashMap[Field, Field]()
 /// Each fits asked so far, by the value's type and the target's.
 let fitted = new HashMap[[Type, Type], bool]()
+/// Whether fits counts the errors function types list, as fitsStrictly asks, and each fits asked so.
+let strict = false
+let strictly = new HashMap[[Type, Type], bool]()
 /// The fits memoized, in order, so that those since a point are dropped: those resting on an assumption that fails
 /// (fitsRecursive), and those found while a class or interface is filled in (filled).
 let tried: [Type, Type][] = []
