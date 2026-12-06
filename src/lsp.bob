@@ -23,7 +23,7 @@ import { signature } from "./bc/source"
 import { Access, Binding, Checked, Fix, Node, Origin, TypeError, after, check, child, handsOnFailed, has, isTok,
 	operands, patternNames, prelude, reached, show, sourceOf, start, stop, tellsNames } from "./check"
 import { CompileError } from "./error"
-import { format, organized } from "./format"
+import { Drops, format, organized } from "./format"
 import { Keyword, Loc, SyntaxError, Tok, isIdentChar } from "./lex"
 import { Lift, compilerId, stdBundle } from "./lift"
 import { Parser } from "./parse"
@@ -284,7 +284,8 @@ class Server implements Checked {
 			case "textDocument/formatting":
 				const src = this.open.get(path) ?? ""
 				try {
-					result = `[{"range":${range(src, Loc.at(0, src.length))},"newText":${quoted(format(src))}}]`
+					const formatted = format(src, this.drops(path))
+					result = `[{"range":${range(src, Loc.at(0, src.length))},"newText":${quoted(formatted)}}]`
 				} catch (e: SyntaxError) {}
 		}
 		if (id != "") {
@@ -390,6 +391,42 @@ class Server implements Checked {
 		return if (d == null) null else [d[1], d[2]]
 	}
 
+	/// Which of path's imports of all a module's names, as `import * from "m"`, import none it uses, as the last check
+	/// told: none if path has errors, as then a name it uses may not have been told.
+	private drops(path: string): Drops {
+		if (this.errors.some(e => e.path == path && !e.warning)) {
+			return m => false
+		}
+		const modules = new HashMap[string, string]() // the module of each such import, by its spec
+		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind == "import" && isTok(n.parts![0], "*"))) {
+			const spec = n.parts!.find(p => isTok(p, "string"))!
+			const m = spec.ref
+			const d = if (m instanceof Binding) m.declared else null
+			if (d instanceof string) {
+				const s = sourceOf(this.open.get(path) ?? "", spec)
+				modules.set(s.slice(1, s.length - 1), d)
+			}
+		}
+		if (modules.size == 0) {
+			return m => false
+		}
+		const bundled = new HashMap[i32, string]() // the module of each decl of the bundle
+		const q = this.lift.prog
+		for (const m of q.modules) {
+			for (const d of m.decls) {
+				bundled.set(d, m.path)
+			}
+		}
+		const used = new HashMap[string, bool]() // the modules of the names path uses
+		for (const n of (this.decls.get(path) ?? []).filter(n => n.kind != "import")) {
+			modulesUsed(n, bundled, used)
+		}
+		return m => {
+			const at = modules.get(m)
+			return at != null && !used.has(at!)
+		}
+	}
+
 	/// Checks the open files and publishes their errors, if they changed since the last check.
 	settle() throws IoError {
 		if (this.stale) {
@@ -417,7 +454,7 @@ class Server implements Checked {
 					ds.push(`{"range":${range(src, e.loc)},"severity":${if (e.warning) 2 else 1},"source":"bober","message":${quoted(e.msg)}}`)
 				}
 			}
-			const o = organized(src)
+			const o = organized(src, this.drops(path))
 			for (const l of if (o == null) [] else o[2]) {
 				const msg = quoted(`${src.slice(l.pos, l.end())} is not used`)
 				ds.push(`{"range":${range(src, l)},"severity":4,"tags":[1],"source":"bober","message":${msg}}`)
@@ -641,7 +678,7 @@ class Server implements Checked {
 		}
 		const uri = quoted(this.uri(path))
 		const out = fixes.map(f => action(uri, src, f, "quickfix"))
-		const o = organized(src)
+		const o = organized(src, this.drops(path))
 		if (o != null && src.slice(o[0].pos, o[0].end()) != o[1]) {
 			const f: Fix = ["Organize imports", o[0], o[1]]
 			out.push(action(uri, src, f, "source.organizeImports"))
@@ -888,6 +925,20 @@ function action(uri: string, src: string, f: Fix, kind: string): string {
 function holds(src: string, text: string): bool {
 	const rs = split(src, text)
 	return rs.slice(1, rs.length).some(r => r.length == 0 || !isIdentChar(r[0]))
+}
+
+/// Adds to used the module of each name n and its parts name: of a module's token, else of a decl of the bundle, by
+/// the module of each, bundled.
+function modulesUsed(n: Node, bundled: HashMap[i32, string], used: HashMap[string, bool]): void {
+	const o = placeOf(n)
+	const s = source(o)
+	const at = if (o instanceof i32) bundled.get(o) else if (s == null) null else s[0]
+	if (at != null) {
+		used.set(at!, true)
+	}
+	for (const p of n.parts ?? []) {
+		modulesUsed(p, bundled, used)
+	}
 }
 
 /// Whether typed matches name, as an editor filters completion items: the same first letter, and the others in order,
