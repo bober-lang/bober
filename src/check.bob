@@ -24,7 +24,8 @@ import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fillWith, itemOf, iterOf, magnitude,
-	members, membersOf, noFields, noTypes, nonEmpty, readonlyOf, setOf, small, spells } from "./type"
+	members, membersOf, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects, setOf, small,
+	spells } from "./type"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
@@ -2332,15 +2333,22 @@ class Checker {
 	///
 	/// Without a result type a function returns what its body returns; a function that calls itself shall state its
 	/// type. A default is evaluated by the callee when the argument is left out, each call. A rest parameter, the last,
-	/// is of an array type and takes the remaining arguments as one. A nested function is a closure over the enclosing
-	/// locals, which it shares by reference.
+	/// is of an array type and takes the remaining arguments as one. Of a function type it may also be of a tuple type, which stands for parameters of its elements' types, `(...a: [A, B]) => R`
+	/// being `(a: A, b: B) => R`, or of a type parameter, which a function argument's parameters from there on infer as
+	/// a tuple and which, instantiated, is an array or tuple type; such a one takes one spread of a value of its type,
+	/// a tuple's elements passed as the arguments, with no tuple made. A nested function is a closure over the
+	/// enclosing locals, which it shares by reference.
 	///
 	/// ```
 	/// function sum(...xs: i32[]): i32 { let s = 0; for (const x of xs) { s += x }; return s }
 	/// function add(a: i32, b: i32 = 5): i32 { return a + b }
 	/// sum()  sum(1, ...[2, 3])  add(1) == 6
+	/// function apply[A, R](f: (...a: A) => R, a: A): R { return f(...a) }
+	/// const ab: [i32, i32] = [1, 2]
+	/// apply(add, ab) == 3                  // A is [i32, i32], f an (a: i32, b: i32) => i32
 	/// function f(n: i32) { return f(n) }   // error: result type needed
-	/// function g(...xs: i32) {}            // error: a rest param is an array
+	/// function g(...xs: i32) {}            // error: a rest param is an array or tuple
+	/// function h(...p: [i32, i32]) {}      // error: a rest param is an array but in a function type
 	/// ```
 	///
 	/// A function of result type `never`, which only a declared function or method states, does not return: its end
@@ -2371,6 +2379,7 @@ class Checker {
 			errors.end = stop(listed ?? ann ?? params)
 		}
 		const body = bodyOf(n)
+		this.arrayRest(params)
 		const result = if (ann != null) this.result(ann) else if (n.kind == "method" || body == null) Null else null
 		if (result != null && b != null) {
 			b.type = returning(sig, result, ps, thrown)
@@ -2441,6 +2450,14 @@ class Checker {
 		return t
 	}
 
+	/// Reports the rest param of params n, of a function declared, where not of an array type ([Functions]).
+	private arrayRest(n: Node) {
+		const p = n.parts!.find(q => q.parts![0].kind == "unary")
+		if (p != null && p!.type!.kind != "array" && p!.type != Empty) {
+			this.report(start(p!), `a rest param is an array but in a function type, got ${show(p!.type!)}`)
+		}
+	}
+
 	private param(p: Node, i: i32, want: Type | null, defaults: bool, ps: Type[] | null): Type {
 		const ann = after(p, ":")
 		const init = after(p, "=")
@@ -2464,8 +2481,8 @@ class Checker {
 		if (pt == null) {
 			throw this.error(start(p), "a param needs a type")
 		}
-		if (rest && pt.kind != "array") {
-			throw this.error(start(p), `a rest param is an array, got ${show(pt)}`)
+		if (rest && pt.kind != "array" && pt.kind != "tuple" && pt.kind != "param") {
+			throw this.error(start(p), `a rest param is an array or tuple, got ${show(pt)}`)
 		}
 		return pt
 	}
@@ -4965,14 +4982,20 @@ class Checker {
 		return t
 	}
 
-	/// The type of member name of a Type standing for t where it says more than builtin/type.bob's: an element or a
-	/// literal's value ([Reflection]), which only a literal, null or a param has.
+	/// The type of member name of a Type standing for t where it says more than builtin/type.bob's: an element, a
+	/// function's result or a literal's value ([Reflection]), which only a literal, null or a param has; of a param
+	/// whose constraint does not tell it, an element or result is a param standing for it.
 	private reflected(t: Type, name: Tok): Type | null {
 		const e = t.underlying()
-		switch (this.key(name)) {
+		const k = this.key(name)
+		if (t.kind == "param" && e == null && (k == "elem" || k == "result")) {
+			return meta(Type.derived(t, k, null))
+		}
+		switch (k) {
 			case "elem": return if (e?.kind == "array") meta(e!.params![0])
 				else if (e?.kind == "fixed") meta(e!.base!)
 				else null
+			case "result": return if (e?.kind == "function" && e!.base != null) meta(e!.base!) else null
 			case "value":
 				if (t.kind != "literal" && t.kind != "param" && t != Null) {
 					throw this.error(name.loc, `${show(t)} has no value`)
@@ -5057,7 +5080,7 @@ class Checker {
 			return m
 		}
 		const t = this.value(i)
-		const r = this.byName(o, n, want, assigned)
+		const r = this.byName(o, n, want, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
 		if (r != null) {
 			return r
 		}
@@ -5088,7 +5111,8 @@ class Checker {
 	}
 
 	/// The param of T.fields, T.methods or, of the Type T, T.statics that subscript n of o names a member of, by its
-	/// name ([Reflection]), else null; only a field is assigned, and a method or static converts to a function type.
+	/// name ([Reflection]), else null; only a field is assigned, and a method or static converts to a function type or
+	/// is its own.
 	private byName(o: Type, n: Node, want: Type | null, assigned: bool): Type | null {
 		const i = n.parts![1]
 		const named = i.kind == "member" && this.text(i.parts![1].t) == "name"
@@ -5104,10 +5128,22 @@ class Checker {
 		}
 		if (k != "fields" && assigned) {
 			throw this.error(n.t.loc, `${this.source(n)} is not assignable`)
-		} else if (k != "fields" && want?.kind != "function") {
+		} else if (k != "fields" && want?.kind != "function" && want != f) {
 			throw this.error(start(n), `expected a function type where ${this.source(n)} is written`)
 		}
 		return f
+	}
+
+	/// The Type of param v, a static index, of the function type a Type stands for, where a reads that Type's params,
+	/// a param standing for it if the Type's is a param whose constraint does not tell it; else null ([Reflection]).
+	private paramAt(a: Node, v: string | null): Type | null {
+		const params = a.kind == "member" && this.text(a.parts![1].t) == "params" && this.namespace(a) == null
+		const k = if (v == null || !params) null else small(v!)
+		const t = if (k == null) null else standsFor(a.parts![0].type ?? this.expr(a.parts![0], null))
+		const e = t?.underlying()
+		return if (e?.kind == "function" && k! < (e!.types?.length ?? 0)) meta(e!.types![k!])
+			else if (t?.kind == "param" && e == null) meta(Type.derived(t!, `params[${k}]`, null))
+			else null
 	}
 
 	/// The result of calling callee, of type f, with args, where want is wanted. The callee takes the type of f as
@@ -5209,14 +5245,25 @@ class Checker {
 		}
 	}
 
-	/// Checks args against what f takes, but for the types known already.
+	/// Checks args against what f takes, but for the types known already; a type param's rest param takes one spread of
+	/// a value of its type ([Functions]).
 	private args(f: Type, args: Node[], at: Tok, known: (Type | null)[] = []) {
+		const r = if (f.rest) f.types![f.types!.length - 1] else null
 		let spread = false
 		for (const i of 0 ... args.length - 1) {
 			const a = args[i]
 			const p = element(f, i)
 			const k = if (i < known.length) known[i] else null
-			if (a.kind == "unary" && a.t.kind == "...") {
+			const spreads = a.kind == "unary" && a.t.kind == "..."
+			if (r?.kind == "param" && i == f.types!.length - 1) {
+				if (!spreads || args.length > i + 1) {
+					throw this.error(start(a), `a rest param of a type param takes one spread of its type, ${show(r!)}`)
+				}
+				spread = true
+				const x = a.parts![0]
+				this.fit(this.expr(x, r), r!, x)
+				a.type = r
+			} else if (spreads) {
 				if (!f.rest || i < f.types!.length - 1) {
 					throw this.error(a.t.loc, "a spread goes only into a rest param")
 				}
@@ -5230,6 +5277,9 @@ class Checker {
 			} else if (p != null) {
 				this.fit(k ?? this.expr(a, p), p, a)
 			}
+		}
+		if (r?.kind == "param" && !spread) {
+			throw this.error(at.loc, `a rest param of a type param takes one spread of its type, ${show(r!)}`)
 		}
 		const most = if (f.rest) "" else `${f.types?.length ?? 0}`
 		if (!spread && (args.length < f.n || !f.rest && args.length > (f.types?.length ?? 0))) {
@@ -5404,7 +5454,8 @@ class Checker {
 
 	/// An object literal's type: the class a spread of one gives it, whose other parts shall be its fields ([Classes]),
 	/// else the object of its parts, a spread's being those of its type, or a type param's constraint's; a part naming a
-	/// field one before gave sets that field, of its type.
+	/// field one before gave sets that field, of its type. A part is typed by the member it names of the object type or
+	/// interface wanted, else of the class wanted, which the literal then does not fit but by a spread.
 	private object(n: Node, want: Type | null): Type {
 		const spreads: Type[] = []
 		let cls: Type | null = null
@@ -5423,7 +5474,7 @@ class Checker {
 				spreads.push(t)
 			}
 		}
-		const w = cls ?? aim(want, ["object", "interface"]) ?? this.byTags(n, want)
+		const w = cls ?? aim(want, ["object", "interface"]) ?? this.byTags(n, want) ?? aim(want, ["class"])
 		const fs: Field[] = []
 		let k = 0
 		for (const q of n.parts!) {
@@ -5520,6 +5571,7 @@ class Checker {
 		const w = aim(want, ["function"]) ?? (if (fs.length == 1) fs[0] else null)
 		const [paths, mark] = this.open()
 		const sig = this.params(n.parts![0], w)
+		this.arrayRest(n.parts![0])
 		const declared = if (isTok(n.parts![1], ":")) this.annotation(n.parts![2]) else null
 		const f = new Fn(declared ?? w?.base)
 		f.errors = new Errors()
@@ -5678,6 +5730,10 @@ class Checker {
 					throw this.error(start(p), "T[_] is only allowed on a variable or field with an initializer")
 				}
 				const n = if (!inferred && ps0.length == 2) this.constant(ps0[1]) else null
+				const read = standsFor(this.paramAt(a, n) ?? Null)
+				if (read != null) {
+					return read!
+				}
 				const [base, ps] = if (isTok(a, "ident") || a.kind == "member") this.named(a)
 					else [this.typeExpr(a, inferred || inferFixed && n != null), [] as Type[]]
 				a.type = base
@@ -6012,7 +6068,8 @@ class Checker {
 		} else if (!this.fits(v, want, start(at))) {
 			if (failed(want)) {
 				return
-			} else if (at.kind == "index" && at.type == v && at.parts![1].type!.isString() && reflects(v)) {
+			} else if (perInstance(v) && at.type == v
+				&& (want.kind == "function" || at.kind == "index" && at.parts![1].type!.isString())) {
 				at.type = want // a reflected member's value, checked per instantiation ([Reflection])
 				return
 			}
@@ -6403,11 +6460,6 @@ function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t
 /// The type a Type value of type t stands for, null where t is not that or the type is not known.
 export function standsFor(t: Type): Type | null {
 	return if (t.kind == "literal" && t.base == Meta) t.params![0] else null
-}
-
-/// Whether t is the param of T.fields, T.statics or T.methods ([Reflection]).
-function reflects(t: Type): bool {
-	return t.kind == "param" && t.params?.length == 1 && ["fields", "statics", "methods"].includes(t.text)
 }
 
 /// The param t narrows, as by its kind ([Reflection]), or stands for as a method's of a class instance, else t.

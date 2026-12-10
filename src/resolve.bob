@@ -464,8 +464,7 @@ export class Instances {
 		switch (name) {
 			case "kind": return this.str(kindName(p, t))
 			case "name": return this.str(showType(p, t))
-			case "fields": return array(this.fields(t))
-			case "statics", "methods": return array(this.methods(t, name == "statics"))
+			case "fields", "statics", "methods": return array(this.members(t, name))
 			case "doc": return new Known(new Op(op.Str, if (named) p.decls[d].doc else 0))
 			case "tags": return if (named) this.tags(d, p.b(t)) else array([])
 			case "args":
@@ -473,7 +472,11 @@ export class Instances {
 				const env = if (named) p.lists[p.b(t)] else []
 				const n = if (env.length > 0) p.decls[d].params.length else 0
 				return array(env.slice(env.length - n, env.length).map(typeValue))
-			case "base", "elem":
+			case "params":
+				const ps = if (p.kind(t) == kind.Func) p.items(t) else []
+				const declared = (x: i32) => if (p.kind(x) == kind.Optional || p.kind(x) == kind.Rest) p.a(x) else x
+				return array(ps.map(x => typeValue(declared(x))))
+			case "base", "elem", "result":
 				const r = p.type(kind.Member, t, p.intern(name))
 				if (p.kind(r) == kind.Member) {
 					throw this.error(`${showType(p, t)} has no ${name}`)
@@ -507,11 +510,17 @@ export class Instances {
 			else new Known(new Op(op.Int, a, p.b(t)))
 	}
 
-	/// The fields of t as reflection gives them: a record of name, type, readonly, doc and tags each.
-	fields(t: i32): Known[] {
+	/// The fields, statics or methods of t, as reflection gives them: a record of name, type, readonly, doc and tags
+	/// each. An object's or tuple's are fields. A class's or interface's are its own; an interface's also those of
+	/// what it extends, first, and of what it embeds, in its place, but not those its own override, as in fieldOf. A
+	/// method is one dispatched, or an interface's not generic, but a private one.
+	members(t: i32, which: string): Known[] {
 		const p = this.p
 		const fs: Known[] = []
 		const k = p.kind(t)
+		if (which != "fields" && k != kind.Named) {
+			return fs
+		}
 		const ts = if (k == kind.Object || k == kind.Tuple) p.items(t) else []
 		switch (k) {
 			case kind.Object:
@@ -523,35 +532,27 @@ export class Instances {
 				fs.push(record(p.elementName(i), ts[i], false, 0, array([])))
 			}
 			case kind.Named:
-				// An interface has the fields of what it extends, then its own, those of what it embeds in its place; but
-				// not those its own override, as in fieldOf.
-				const ifc = p.decls[p.a(t)].kind == decl.Interface
-				const inherited = (f: Known) => p.member(p.a(t), f.items![0].op!.a) < 0
-				for (const s of if (ifc) p.lists[p.decls[p.a(t)].supers] else []) {
-					fs.push(...this.fields(p.subst(s, p.b(t))).filter(inherited))
+				const [d, env] = [p.a(t), p.b(t)]
+				const ifc = p.decls[d].kind == decl.Interface
+				const inherited = (f: Known) => p.member(d, f.items![0].op!.a) < 0
+				for (const s of if (ifc) p.lists[p.decls[d].supers] else []) {
+					fs.push(...this.members(p.subst(s, env), which).filter(inherited))
 				}
-				for (const m of p.rawMembersOf(p.a(t))) {
+				for (const m of p.rawMembersOf(d)) {
 					const x = p.decls[m]
+					const static = (x.mods & decl.Static) != 0
+					const method = (x.mods & decl.Private) == 0
+						&& (dispatched(p, m) || ifc && x.kind == decl.Function && x.params.length == 0)
 					if (ifc && embedded(p, m)) {
-						fs.push(...this.fields(p.subst(p.rawType(m), p.b(t))).filter(inherited))
-					} else if (x.kind == decl.Var && (x.mods & decl.Static) == 0) {
-						fs.push(record(x.name, p.subst(p.rawType(m), p.b(t)), (x.mods & decl.Readonly) != 0, x.doc,
-							this.tags(m, p.b(t))))
+						fs.push(...this.members(p.subst(p.rawType(m), env), which).filter(inherited))
+					} else if (if (x.kind == decl.Var) which == "fields" && !static
+						else method && which == (if (static) "statics" else "methods")) {
+						const readonly = x.kind != decl.Var || (x.mods & decl.Readonly) != 0
+						fs.push(record(x.name, p.subst(p.rawType(m), env), readonly, x.doc, this.tags(m, env)))
 					}
 				}
 		}
 		return fs
-	}
-
-	/// The static methods of class t as reflection gives them, or its others, as fields are; those dispatched but
-	/// private ones.
-	methods(t: i32, statics: bool): Known[] {
-		const p = this.p
-		const c = if (p.kind(t) == kind.Named && p.decls[p.a(t)].kind == decl.Class) p.rawMembersOf(p.a(t)) else []
-		const mods = if (statics) decl.Static else 0
-		const listed = (m: i32) => dispatched(p, m) && (p.decls[m].mods & (decl.Static | decl.Private)) == mods
-		return c.filter(listed).map(m => record(p.decls[m].name, p.subst(p.rawType(m), p.b(t)), true, p.decls[m].doc,
-			this.tags(m, p.b(t))))
 	}
 
 	/// The tags of decl d in env, as Type values.
@@ -791,6 +792,8 @@ class Copy {
 	/// Whether it has an op src/mono.bob's scan may make a fact of.
 	facts = false
 	private stack: Slot[] = []
+	/// The args more than its immediate says that the call after takes, as a spread into a rest param gave them.
+	private spreads = 0
 	/// Per block being copied, the stack height it starts at, its result type, None for none, and whether its End may
 	/// be reached other than from the op before: if not run whenever what holds it is, as a branch taken, an element of
 	/// an unrolled for or a Block is, or by a Br copied; the op of dst opening it, and what its first branch leaves.
@@ -1078,14 +1081,15 @@ class Copy {
 				this.push(p.union(p.members(t).filter(m => m != kind.Null)))
 			case op.Call: this.callOf(a, this.types(b))
 			case op.Spawn: this.call(a, this.ins.env(a, this.types(b)), null, true)
-			case op.CallMethod: this.callMethod(a, b)
+			case op.CallMethod: this.callMethod(a, this.argc(b))
 			case op.CallRef:
-				const f = this.stack[this.stack.length - 1 - a]
+				const n = this.argc(a)
+				const f = this.stack[this.stack.length - 1 - n]
 				if (coded(p, f.t)) {
 					const v = this.which(f)
 					this.call(source(p, v.fn), p.decls[v.fn].env, v)
 				} else {
-					this.plain(o, a + 1, p.b(f.t), a)
+					this.plain(o, n + 1, p.b(f.t), n)
 				}
 			case op.Drop: this.unused()
 			case op.Local:
@@ -1543,6 +1547,40 @@ class Copy {
 		}
 	}
 
+	/// n args, and those a spread into a rest param added ([Functions]).
+	private argc(n: i32): i32 {
+		const c = n + this.spreads
+		this.spreads = 0
+		return c
+	}
+
+	/// Spreads the value on top of the stack, of type t, which a rest param of a type param is, into the args the call
+	/// after takes: an array as it is, a tuple's elements, read from a local, so that no tuple is made ([Functions]).
+	private spread(t: i32) throws CompileError {
+		const p = this.p
+		if (p.kind(t) == kind.Array) {
+			return
+		}
+		const ts = if (p.kind(t) == kind.Tuple) p.items(t) else []
+		if (p.kind(t) != kind.Tuple || ts.some(e => p.kind(e) == kind.Rest)) {
+			throw this.ins.error(`a rest param is an array or tuple of no rest, got ${showType(p, t)}`)
+		}
+		this.spreads += ts.length - 1
+		if (this.top().v?.items != null) {
+			const xs = this.take().items!
+			for (const i of 0 ... xs.length - 1) {
+				this.known(xs[i], ts[i])
+			}
+			return
+		}
+		const l = this.dst.local(0, t)
+		this.plain(op.SetLocal, 1, kind.None, l)
+		for (const i of 0 ... ts.length - 1) {
+			this.emit(op.Local, l)
+			this.plain(op.Field, 0, ts[i], p.elementName(i))
+		}
+	}
+
 	/// Static member name of class t, which shadows t's reflection, or -1.
 	private static(t: i32, name: i32): i32 {
 		const d = this.ins.member(t, name)
@@ -1568,12 +1606,20 @@ class Copy {
 		}
 	}
 
-	/// Converts the value on top of the stack to t.
+	/// Converts the value on top of the stack to t; a function to a function type only one it fits, as a reflected
+	/// member's value is checked at each instantiation ([Reflection]); to a Rest, spreads it.
 	private cast(t: i32) throws CompileError {
+		if (this.p.kind(t) == kind.Rest) {
+			return this.spread(this.p.a(t))
+		}
 		const v = this.top().v
 		if (v != null && v.op == null) {
 			// A Type, or what holds them, stays known.
 			return
+		}
+		const from = this.top().t
+		if (this.p.kind(t) == kind.Func && this.p.kind(from) == kind.Func && !fits(this.p, from, t)) {
+			throw this.ins.error(`${showType(this.p, from)} does not fit ${showType(this.p, t)}`)
 		}
 		const c = v?.op
 		if (c != null && (c.op == op.Int || c.op == op.Float) && kind.untyped(c.a)) {
@@ -1721,12 +1767,11 @@ class Copy {
 					throw new CompileError(`mono: ${showType(p, t)} is not known`)
 				}
 				r = v.t
-			case kind.Member:
-				r = this.ins.reflect(this.type(p.a(t)), p.strings[p.b(t)]).t
-				if (r < 0) {
-					throw new CompileError(`mono: ${showType(p, t)} is not a type`)
+			default:
+				r = p.map(t, x => this.type(x))
+				if (p.kind(r) == kind.Member) {
+					throw this.ins.error(`${showType(p, p.a(r))} has no ${p.strings[p.b(r)]}`)
 				}
-			default: r = p.map(t, x => this.type(x))
 		}
 		if (this.typed == null) {
 			this.typed = new HashMap[i32, i32]()
