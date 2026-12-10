@@ -36,11 +36,11 @@ Boot is macOS-only here; building on a target that is not little-endian LP64 fai
 
 Builtins: `print(v)`, `readFile(path): string | null`, `writeFile(path, data): bool`, `args(): string[]`,
 `chr(c): string`, `String.fromBytes(bytes): string`, `targetOs()` and `targetArch()` for std/os, `toC`, `fromC`, `toCN`, `fromCN`, `peek` and `poke`
-for std/c, builtin/mem's `addr` and `load[T]` for std/float, as boot provides that module itself (its intrinsics have no body), and the methods of strings and arrays the compiler uses: `slice`, `at`, `push`, `append`, `pop`, `join`, `map`, `filter`, `find`, `some`, `every` and `equals`. A builtin's type arg comes as its `self`.
+for std/c, builtin/mem's `addr`, `load[T]`, `memcpy` and `memcmp`, as boot provides that module itself (its intrinsics have no body), builtin/array's `elements` and builtin/string's `bytesAt` and `copy` for src/link/bytes.bob, and the methods of strings and arrays the compiler uses: `slice`, `at`, `push`, `append`, `pop`, `join`, `map`, `filter`, `find`, `some`, `every` and `equals`. A builtin's type arg comes as its `self`.
 
 Out of scope: type checking and static errors (it accepts more than the spec allows), async/await/spawn/isolates,
 freezing, private and readonly in `fields`, names of types other than classes and primitives, embedding without a field
 name, `throws` checking, string16/string32.
-Known differences: `T[n]` is an ordinary reference array, an embedded field `a: ...T` is a reference to its own `new T()`, which `x.a = {...v}` copies into,
+Known differences: `addr` of a string is its bytes' address, of an array a tagged one of its elements, whose bytes `memcpy`, `memcmp` and `copy` read and write as those of the elements' numbers, little-endian; `T[n]` is an ordinary reference array, an embedded field `a: ...T` is a reference to its own `new T()`, which `x.a = {...v}` copies into and `{...x}` copies,
 top-level declarations take a plain name, not a pattern, and the newline filter guesses 2.2 from the tokens around
 a newline, so some line breaks the spec allows are rejected.

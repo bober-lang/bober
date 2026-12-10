@@ -751,6 +751,15 @@ static Val *evallist(Node *n, Frame *f, int *len) {
   return v;
 }
 
+/// Field i of class c set to v: a copy of v if embedded, as its fields are held in place, embedded ones in turn.
+static Val embedded(Class *c, int i, Val v) {
+  if (!(c->fprops[i]->flags & F_EMBED) || v.k != K_OBJ || !v.o->cls) return v;
+  Obj *o = mkobj(v.o->n, v.o->names);
+  o->cls = v.o->cls;
+  for (int j = 0; j < o->n; j++) o->v[j] = embedded(o->cls, j, v.o->v[j]);
+  return O(o);
+}
+
 static Obj *mkobject(Node *n, Frame *f) {
   if (!n->names) {
     n->names = alloc(n->n * sizeof(Sym *));
@@ -787,7 +796,7 @@ static Obj *mkobject(Node *n, Frame *f) {
   // A class spread makes an instance: its fields in the class's order, from o by name.
   Obj *r = mkobj(c->nf, c->fnames);
   r->cls = c, r->lit = 1;
-  for (int i = 0; i < c->nf; i++) r->v[i] = o->v[field(o, c->fnames[i], 0)];
+  for (int i = 0; i < c->nf; i++) r->v[i] = embedded(c, i, o->v[field(o, c->fnames[i], 0)]);
   return r;
 }
 
@@ -1532,9 +1541,69 @@ static Val bi_fromC(Val self, Val *a, int n, Node *site) {
   return S(mkstr(p, strlen(p)));
 }
 
-/// builtin/mem's addr: the address of a copy of x, as C holds it.
+/// An array's elements as an address: tagged, its element size's log in bits 58 to 61, the address of its Vals over
+/// 16 times that size, so that adding n bytes moves it n bytes into the elements; bytes, as src/link/bytes.bob copies
+/// them, are of the elements' numbers, little-endian.
+#define ELEMS (1ULL << 62)
+
+static Val *byteat(uint64_t p, int *shift) {
+  int lg = p >> 58 & 15;
+  uint64_t u = p & ((1ULL << 58) - 1);
+  *shift = 8 * (u & ((1 << lg) - 1));
+  return (Val *)((u >> lg) << 4);
+}
+
+static uint8_t peekb(uint64_t p) {
+  int s;
+  return p & ELEMS ? byteat(p, &s)->i >> s : *(uint8_t *)p;
+}
+
+static void pokeb(uint64_t p, uint8_t b) {
+  int s;
+  if (!(p & ELEMS)) *(uint8_t *)p = b;
+  else {
+    Val *e = byteat(p, &s);
+    e->i = (e->i & ~(0xFFLL << s)) | (int64_t)b << s;
+    if (isint(e->k)) e->i = wrap(e->k, e->i);
+  }
+}
+
+static Val bi_memcpy(Val self, Val *a, int n, Node *site) {
+  for (uint64_t i = 0; i < (uint64_t)a[2].i; i++) pokeb(a[0].i + i, peekb(a[1].i + i));
+  return NUL;
+}
+
+static Val bi_memcmp(Val self, Val *a, int n, Node *site) {
+  for (uint64_t i = 0; i < (uint64_t)a[2].i; i++) {
+    int x = peekb(a[0].i + i), y = peekb(a[1].i + i);
+    if (x != y) return I(K_I32, x < y ? -1 : 1);
+  }
+  return I(K_I32, 0);
+}
+
+/// builtin/string's copy: a string of the n bytes at a[0].
+static Val bi_copyat(Val self, Val *a, int n, Node *site) {
+  Str *s = mkstr("", 0);
+  s->p = alloc(s->len = a[1].i);
+  for (int i = 0; i < s->len; i++) s->p[i] = peekb(a[0].i + i);
+  return S(s);
+}
+
+/// builtin/array's elements and builtin/string's bytesAt: addr gives where the elements or bytes are already.
+static Val bi_same(Val self, Val *a, int n, Node *site) { return a[0]; }
+
+/// builtin/mem's addr: of an array, its elements, of a string, its bytes, else the address of a copy of x, as C holds
+/// it.
 static Val bi_addr(Val self, Val *a, int n, Node *site) {
   if (!n) trap(site, "addr needs a value");
+  if (a[0].k == K_STR) return I(K_U64, (intptr_t)a[0].s->p);
+  if (a[0].k == K_ARR) {
+    Arr *r = a[0].a;
+    Val e = r->len ? r->v[0] : NUL;
+    int k = r->elem && r->elem->tk == T_PRIM ? r->elem->prim : e.k, lg = 0;
+    while (isint(k) && 8 << lg < bits[k]) lg++;
+    return I(K_U64, ELEMS | (uint64_t)lg << 58 | ((uint64_t)(intptr_t)r->v >> 4) << lg);
+  }
   Type *t = typeofv(a[0]);
   ffi_type *ct = cty(t, 1, site);
   char *p = alloc(ct->size);
@@ -1719,8 +1788,13 @@ static void init(void) {
   global(prelude, intern("String", 6), 0, (Val){K_MOD, .m = str});
   builtin(prelude, "mapped", bi_mapped);
   builtin(prelude, "fromC", bi_fromC);
+  builtin(prelude, "copy", bi_copyat);
+  builtin(prelude, "bytesAt", bi_same);
+  builtin(prelude, "elements", bi_same);
   mem = alloc(sizeof(Mod));
   builtin(mem, "addr", bi_addr);
+  builtin(mem, "memcpy", bi_memcpy);
+  builtin(mem, "memcmp", bi_memcmp);
   builtin(mem, "load", bi_load);
   builtin(mem, "trap", bi_trap);
   hash = alloc(sizeof(Mod));
@@ -1770,6 +1844,7 @@ static Mod *load(const char *path, Node *site) {
   if (!strcmp(real, rooted("/std/crypto/hash.bob"))) return hash;  // whose C boot does not bind
   // What std takes of these is the prelude's.
   if (!strcmp(real, rooted("/builtin/string.bob")) || !strcmp(real, rooted("/builtin/c.bob"))
+    || !strcmp(real, rooted("/builtin/array.bob"))
     || !strcmp(real, rooted("/builtin/io.bob")) || !strcmp(real, rooted("/builtin/hash.bob"))) return prelude;
   Mod **tail = &mods;
   for (; *tail; tail = &(*tail)->next) if (!strcmp((*tail)->path, real)) return *tail;
