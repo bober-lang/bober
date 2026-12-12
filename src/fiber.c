@@ -7,6 +7,9 @@
 //! walks only the frames of the first (src/gc.c), as the others hold no young ref. Those ready wait in a heap, the
 //! least nice first, and of the same niceness the first readied: a fiber woken by a signal is less nice than any can
 //! make itself. Each isolate has fibers of its own.
+//!
+//! In hosted mode the first fiber runs the host loop, never parks and stays out of the ready heap. Each suspension or
+//! completion returns to it, even when a nested async call started the running fiber. Its parent stays ready.
 
 #ifndef BOBER_ARCH
 #include "rt.h"
@@ -35,6 +38,7 @@ typedef struct {
   Link ran, idle;  // those that ran since the last collection, the running one among them, and the others
   Fiber first, *running, *dead, **ready;  // ready: the heap of those ready
   long n, room, nth;  // of the heap: how many, room for, how many queued ever
+  int hosted;
 } Fibers;
 
 static _Thread_local Fibers fb;
@@ -115,14 +119,25 @@ static void ready(Fiber *f, int key, int first) {
   sift(f, fb.n++);
 }
 
-/// Runs the next fiber ready, waiting on I/O until one is.
-static void next(void) {
-  bober_signals_deliver();
-  while (!fb.n)
-    if (!bober_io_wait()) bober_trap("every fiber is parked", 0, -1);
+/// Takes the first of those ready from their heap.
+static Fiber *take(void) {
   Fiber *f = fb.ready[0];
   f->at = 0;
   if (--fb.n) sift(fb.ready[fb.n], 0);
+  return f;
+}
+
+/// Runs the next fiber ready, waiting on I/O until one is; hosted, gives the turn back to the first.
+static void next(void) {
+  bober_signals_deliver();
+  if (fb.hosted) {
+    if (fb.running == &fb.first) bober_trap("the host fiber cannot park", 0, -1);
+    to(&fb.first);
+    return;
+  }
+  while (!fb.n)
+    if (!bober_io_wait()) bober_trap("every fiber is parked", 0, -1);
+  Fiber *f = take();
   if (f != fb.running) to(f);
 }
 
@@ -154,7 +169,7 @@ void bober_fiber(uint64_t f) {
 #endif
   n->run = (void *)(uintptr_t)f, n->nice = fb.running->nice;
   onto(n, &fb.ran);
-  ready(fb.running, fb.running->nice, 1);  // the caller first, once n parks
+  if (!fb.hosted || fb.running != &fb.first) ready(fb.running, fb.running->nice, 1);  // the caller first, once n parks
   to(n);
 }
 
@@ -178,7 +193,40 @@ void bober_wake_signaled(uint64_t f) {
 void bober_yield(int8_t nice) {
   fb.running->nice = nice;
   bober_io_poll();
-  if (fb.n && fb.ready[0]->key < nice) ready(fb.running, nice, 1), next();
+  if (fb.hosted ? fb.running != &fb.first : fb.n && fb.ready[0]->key < nice) ready(fb.running, nice, 1), next();
+}
+
+/// Traps unless the running fiber is the first, hosting.
+static void hosting(void) {
+  if (!fb.hosted || fb.running != &fb.first) bober_trap("expected the active host fiber", 0, -1);
+}
+
+int bober_host_open(void) {
+  if (fb.hosted || fb.running != &fb.first) bober_trap("only the first fiber can open a single host loop", 0, -1);
+  if (__atomic_load_n(&bober_logical, __ATOMIC_RELAXED) >= 0) bober_trap("a host loop requires real time", 0, -1);
+  int queue = bober_io_queue();
+  if (queue < 0) bober_trap("cannot create the host event queue", 0, -1);
+  fb.hosted = 1;
+  return queue;
+}
+
+long bober_host_timeout(void) {
+  hosting();
+  return fb.n ? 0 : bober_io_timeout();
+}
+
+int bober_host_step(void) {
+  hosting();
+  bober_io_poll();
+  bober_signals_deliver();
+  if (!fb.n) return 0;
+  to(take());
+  return 1;
+}
+
+void bober_host_close(void) {
+  hosting();
+  fb.hosted = 0;
 }
 
 /// The frame pointer of where f parked.
@@ -207,5 +255,6 @@ void bober_fibers_reset(void) {
   if (fb.dead) munmap(fb.dead->stack, STACK), free(fb.dead), fb.dead = 0;
   free(fb.ready);
   fb.running = &fb.first, fb.first.at = fb.first.nice = 0, fb.ready = 0, fb.n = fb.room = 0;
+  fb.hosted = 0;
   onto(&fb.first, &fb.ran);
 }

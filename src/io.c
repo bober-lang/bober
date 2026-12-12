@@ -452,9 +452,22 @@ int bober_io_wait(void) {
 
 void bober_io_poll(void) {
   ready_io();
-  bober_spawn_poll();
   if (io.q >= 0) events(0);
+  bober_spawn_poll();
   expire();
+}
+
+int bober_io_queue(void) {
+  ready_io();
+  if (io.q < 0) io.q = queue();
+  return io.q;
+}
+
+long bober_io_timeout(void) {
+  ready_io();
+  if (__atomic_load_n(&io.signaled, __ATOMIC_RELAXED)) return 0;
+  long soonest = due(), left = soonest - bober_mono();
+  return !soonest ? -1 : left > 0 ? left : 0;
 }
 
 void bober_io_cancel(void) {

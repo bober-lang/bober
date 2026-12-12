@@ -1,0 +1,193 @@
+//! A loop of C's, loop.c, hosting this thread's fibers (src/fiber.c): it waits on their kernel queue for the timeout
+//! they give and steps them one at a time, having a turn as each parks, yields or ends. Not a test, as tests run on
+//! logical time: e2e/host.sh runs it, on Linux, from a copy outside any package; it prints ok, else the trace and traps.
+
+import { Signal } from "builtin/fiber"
+import { Listener, dial, listen } from "std/net"
+import { yield } from "std/process"
+import { millisecond, monotonic, sleep } from "std/time"
+import { host_finish, host_hold, host_ingress, host_loop, host_thread, wait_for_host } from "./loop.c"
+
+class Box {
+	value = 0
+	label = ""
+}
+
+/// What the fibers did, in order, and "step" after each step of the loop's that ran one: the turns, whatever waits and
+/// idle steps came between.
+let trace: string[] = []
+/// What the scenario waits on: "sockets", then "nap", its spawn's end alone.
+let phase = ""
+/// How many times the host waited for the descriptor alone in each phase.
+let socketBlocks = 0
+let napBlocks = 0
+
+/// What loop.c saw: a wait it ended, ready, expired or interrupted, a step that ran a fiber or none; for timeout asked,
+/// in ns.
+function saw(kind: i32, asked: i64) @C["cb_saw"] {
+	assert host_thread() == 1
+	if (kind <= 2 && asked < 0 && phase == "sockets") {
+		socketBlocks += 1
+	} else if (kind <= 2 && asked < 0 && phase == "nap") {
+		napBlocks += 1
+	} else if (kind == 3) {
+		trace.push("step")
+	}
+}
+
+/// Starts the scenario, from C, as an event of its.
+function start() @C["cb_start"] {
+	trace.push("start")
+	const run = async scenario()
+	trace.push("start: returns")
+}
+
+/// Starts more work from C between steps, while three fibers are ready: of those, none runs.
+function ingress(timeout: i64) @C["cb_ingress"] {
+	trace.push(`ingress ${timeout}`)
+	const arrival = async arrive()
+	trace.push("ingress returns")
+}
+
+function arrive() {
+	trace.push("arrive")
+	yield()
+	trace.push("arrive again")
+}
+
+function child(go: Signal) {
+	trace.push("child")
+	go.wait()
+	trace.push("child woke")
+}
+
+/// Collects while the suspended parent holds a Box.
+function churn() {
+	trace.push("churn")
+	let kept = new i32[](0)
+	for (const i of 0 ... 1_999_999) {
+		kept = new i32[](i % 64)
+	}
+	assert kept.length == 1_999_999 % 64
+	trace.push("churned")
+}
+
+function waiter(gate: Signal, name: string, nice: i8) {
+	if (nice != 0) {
+		yield(nice)
+	}
+	trace.push(`${name} waits`)
+	gate.wait()
+	assert host_thread() == 1
+	trace.push(name)
+}
+
+function serve(listener: Listener): string {
+	const conn = listener.accept()
+	conn.timeout = 0
+	const got = conn.read(4) ?? ""
+	conn.close()
+	return got
+}
+
+/// The host releases the worker only once it is about to wait on the queue without a timer.
+function ping(port: i32): i32 {
+	wait_for_host()
+	const conn = dial(`127.0.0.1:${port}`)
+	conn.write("ping")
+	conn.close()
+	return 7
+}
+
+/// Run in an isolate of its own, whose end alone the loop then waits for.
+function nap(value: i32): i32 {
+	wait_for_host()
+	return value + 1
+}
+
+function scenario() {
+	trace.push("scenario")
+	const box = new Box()
+	box.value = 41
+	box.label = `box ${box.value} held across a sleep`
+	const go = new Signal()
+	const kid = async child(go)
+	trace.push("scenario: child parked")
+	const garbage = async churn()
+	trace.push("scenario: churn ended")
+	assert box.value == 41 && box.label == "box 41 held across a sleep"
+	const slept = monotonic()
+	sleep(30 * millisecond)
+	assert monotonic() - slept >= 30 * millisecond
+	assert box.value == 41 && box.label == "box 41 held across a sleep"
+	trace.push("scenario: slept")
+	const gate = new Signal()
+	const low1 = async waiter(gate, "low1", 0)
+	trace.push("scenario: low1 started")
+	const low2 = async waiter(gate, "low2", 0)
+	const high = async waiter(gate, "high", -10)
+	trace.push("scenario: wakes three")
+	gate.wake()
+	go.wake()
+	host_ingress()
+	await high
+	await low1
+	await low2
+	await kid
+	await garbage
+	phase = "sockets"
+	const listener = listen("127.0.0.1:0")
+	const server = async serve(listener)
+	host_hold()
+	const client = spawn ping(listener.addr.port as i32)
+	assert await client == 7
+	trace.push("scenario: joined")
+	assert await server == "ping"
+	listener.close()
+	trace.push("scenario: read")
+	phase = "nap"
+	host_hold()
+	const napping = spawn nap(2)
+	trace.push("scenario: spawned")
+	assert await napping == 3
+	trace.push("scenario: nap joined")
+	host_finish()
+}
+
+/// Traps, printing the trace, unless what it has from index from on begins with what, at once.
+function expect(from: i32, what: string[]) {
+	for (const i of 0 ... what.length - 1) {
+		const seen = if (from >= 0 && from + i < trace.length) trace[from + i] else ""
+		if (seen != what[i]) {
+			print(trace.join("\n"))
+		}
+		assert seen == what[i]
+	}
+}
+
+function later(n: i32): i32 {
+	sleep(5 * millisecond)
+	return n + 1
+}
+
+function main() {
+	const held = new Box()
+	held.label = "held by main across the loop"
+	const wasted = host_loop()
+	assert held.label == "held by main across the loop"
+	assert wasted == 0
+	expect(0,
+		["start", "scenario", "child", "start: returns", "scenario: child parked", "churn", "churned", "step",
+			"scenario: churn ended", "step", "scenario: slept", "low1 waits", "step", "scenario: low1 started",
+			"low2 waits", "step", "step", "high waits", "step", "scenario: wakes three", "step", "ingress 0", "arrive",
+			"ingress returns", "high", "step", "arrive again", "step", "low1", "step", "low2", "step", "child woke",
+			"step"])
+	assert socketBlocks > 0 && napBlocks > 0
+	const joined = trace.indexOf("scenario: joined")
+	assert joined > 0 && trace.indexOf("scenario: read") > joined
+	const spawned = trace.indexOf("scenario: spawned")
+	expect(spawned, ["scenario: spawned", "step", "step", "scenario: nap joined", "step"])
+	assert spawned + 5 == trace.length
+	assert await async later(1) == 2
+	print("ok")
+}

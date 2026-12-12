@@ -137,6 +137,22 @@ void bober_wake_signaled(uint64_t f);
 /// then, as nothing else takes turns from it.
 void bober_yield(int8_t nice);
 
+// A native event loop called from main can drive this isolate on its first fiber. Call all four functions on that
+// fiber. A callback may start async work but must not park. A nested async call still starts eagerly; when the child
+// parks, yields or finishes, the host gets control before the parent continues.
+
+/// Enters hosted mode and returns a borrowed descriptor. Watch it for readability; never read or close it.
+/// Opening twice, from another fiber or under logical test time traps.
+int bober_host_open(void);
+/// Recheck after each step or callback: 0 to post another turn, -1 to wait only for readability, otherwise the
+/// maximum wait in nanoseconds. Replace any previous timer.
+long bober_host_timeout(void);
+/// Polls without waiting, then runs the next ready fiber until a park, yield or completion. Returns 1 if a fiber
+/// ran, 0 otherwise. A stale notification can legitimately run nothing.
+int bober_host_step(void);
+/// Restores ordinary scheduling. Stop host notifications first; pending work remains with the isolate.
+void bober_host_close(void);
+
 /// Rapidhash V1 (github.com/Nicoshev/rapidhash) of the n bytes at p, seeded with seed: std/hash.bob's hash.
 uint64_t bober_hash(const void *p, uint64_t n, uint64_t seed);
 
@@ -185,6 +201,10 @@ void bober_io_sleep(long ns);
 int bober_io_wait(void);
 /// What bober_io_wait does, but without waiting: for bober_yield.
 void bober_io_poll(void);
+/// This isolate's queue of the kernel, which bober_io_wait waits on, made if none is yet: its descriptor.
+int bober_io_queue(void);
+/// The ns till the soonest deadline of its fibers, 0 if it passed or a signal came to them, -1 if none has one.
+long bober_io_timeout(void);
 /// Forgets the fibers waiting and ends the subscriptions to signals of this isolate, before its fibers are dropped.
 void bober_io_cancel(void);
 /// A descriptor of the file at path, CLOEXEC, opened as fopen's mode, "r", "w", "a" or "x", and "+", opens it.
