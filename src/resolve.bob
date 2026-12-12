@@ -3,9 +3,12 @@
 
 import { bits, fromBits } from "../builtin/math"
 import { lastIndexOf } from "../std/algo"
+import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
+import { parseFloat } from "../std/float"
 import { combine, hash } from "../std/hash"
 import { min } from "../std/math"
+import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
@@ -20,11 +23,13 @@ class Op {
 	op: Opcode
 	a: i32
 	b: i32
+	c: i32
 
-	constructor(o: Opcode, a: i32 = 0, b: i32 = 0) {
+	constructor(o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0) {
 		this.op = o
 		this.a = a
 		this.b = b
+		this.c = c
 	}
 }
 
@@ -709,7 +714,7 @@ function keyOf(v: Known | null): string {
 	}
 	const o = v.op
 	return if (v.fn >= 0) `f${v.fn}`
-		else if (o != null) `${o.op as i32}.${o.a}.${o.b}`
+		else if (o != null) `${o.op as i32}.${o.a}.${o.b}.${o.c}`
 		else if (v.t >= 0) `t${v.t}`
 		else `[${v.items!.map(x => keyOf(x)).join(",")}]${v.names.join(",")}`
 }
@@ -723,7 +728,8 @@ function hashOf(p: Program, v: Known | null): u64 {
 		// Of an Int or Float its type and number, of a Str its text.
 		const typed = o.op == op.Int || o.op == op.Float
 		const a = if (typed) p.hash(o.a) else if (o.op == op.Str) hash(p.strings[o.a]) else 0
-		return combine(combine(o.op as u64, a), if (typed) p.ints[o.b] as u64 else 0)
+		const h = combine(combine(o.op as u64, a), if (typed) p.ints[o.b] as u64 else 0)
+		return if (o.c == 0) h else combine(h, p.strHash(o.c))
 	}
 	let h = if (v.t >= 0) p.hash(v.t) else v.items!.length as u64
 	for (const x of v.items ?? []) {
@@ -1110,7 +1116,8 @@ class Copy {
 					this.plain(o, 1, kind.None, d)
 				}
 			case op.False, op.True, op.Null: this.known(new Known(new Op(o)))
-			case op.Int, op.Float: this.known(new Known(new Op(o, this.type(a), b)))
+			case op.Int: this.known(new Known(new Op(o, this.type(a), b)))
+			case op.Float: this.known(new Known(float(p, this.type(a), b, s.c(i))))
 			case op.Str: this.known(new Known(new Op(o, a)))
 			case op.Const:
 				p.walkConst(a, new HashMap[i32, bool](), id => ins.reach(p.consts[id].type))
@@ -1279,17 +1286,19 @@ class Copy {
 	private untyped(d: i32, t: i32): Op throws CompileError {
 		const c = this.p.decls[d].code()!
 		this.took(d)
-		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0))
+		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0), c.c(0))
 		if (x.op != op.Int && x.op != op.Float) {
 			throw new CompileError("mono: an untyped const that is not a literal")
 		}
 		let v = this.p.ints[x.b]
+		let written = x.c
 		let i = 1
 		while (c.ops[i] == op.Neg) {
 			v = if (x.op == op.Int) -v else bits(-fromBits[f64](v as u64)) as i64
+			written = if (written == 0) 0 else this.p.intern(negatedLiteral(this.p.strings[written]))
 			i++
 		}
-		return new Op(x.op, t, this.p.int(v))
+		return if (x.op == op.Int) new Op(x.op, t, this.p.int(v)) else float(this.p, t, this.p.int(v), written)
 	}
 
 	/// Stores the value on top in local l: one known, if l is Readonly, also as what l holds, and only that if no op
@@ -1620,7 +1629,8 @@ class Copy {
 		const c = v?.op
 		if (c != null && (c.op == op.Int || c.op == op.Float) && kind.untyped(c.a)) {
 			this.take()
-			this.known(new Known(new Op(c.op, this.p.numberIn(t, if (c.op == op.Float) kind.Float else kind.Int), c.b)))
+			const n = this.p.numberIn(t, if (c.op == op.Float) kind.Float else kind.Int)
+			this.known(new Known(if (c.op == op.Float) float(this.p, n, c.b, c.c) else new Op(c.op, n, c.b)))
 		} else if (c?.op == op.Int && c!.a == kind.I64 && this.p.kind(t) == kind.Literal && this.p.b(t) == c!.b) {
 			// Literal t's value, an i64 as reflection gives it, held as its base.
 			this.take()
@@ -1913,7 +1923,7 @@ class Copy {
 		if (o == null) {
 			this.push(if (v.t >= 0) kind.Type else t, v)
 		} else {
-			this.push(constantType(o), v, this.emit(o.op, o.a, o.b))
+			this.push(constantType(o), v, this.emit(o.op, o.a, o.b, o.c))
 		}
 	}
 
@@ -1977,6 +1987,22 @@ function inert(c: Code): bool {
 		}
 	}
 	return false
+}
+
+/// The Float of type t of bits b, or, if t holds an f32, of the one the digits of Str written round to once if not 0;
+/// t an untyped number's keeps written (op.Float).
+function float(p: Program, t: i32, b: i32, written: i32): Op {
+	if (written != 0 && held(p, t) == kind.F32) {
+		try {
+			return new Op(op.Float, t, p.int(bits(parseFloat[f32](p.strings[written]) as f64) as i64))
+		} catch (e: ParseError) {}
+	}
+	return new Op(op.Float, t, b, if (kind.untyped(t)) written else 0)
+}
+
+/// Float literal s, as written, negated.
+function negatedLiteral(s: string): string {
+	return if (s[0] == minus) s.slice(1, s.length) else "-" + s
 }
 
 /// The type a constant op pushes.
