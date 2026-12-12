@@ -18,7 +18,7 @@ import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Access, Binding, Checked, Iteration, after, arrowBody, bodyOf, check, child, compared, deflation,
+import { Access, Binding, Checked, Iteration, Selection, after, arrowBody, bodyOf, check, child, compared, deflation,
 	element, has, isDistinct, isLink, isTok, isTypeValue, methodsOf, operands, optional, segment, selfOf,
 	show as showType, sourceOf, standsFor, supers, symbolOf, thisBinding, writes } from "./check"
 import { CompileError } from "./error"
@@ -444,7 +444,11 @@ class Unit {
 	/// has no T to hold T as written.
 	spell(n: Node): i32 {
 		const p = this.prog
-		const r = this.ty(standsFor(n.type!) ?? n.type!, true)
+		const held = standsFor(n.type!)
+		if (held != null && n.kind == "unary" && n.t.kind == "typeof") {
+			return p.type(kind.TypeOf, this.spell(n.parts![0]))
+		}
+		const r = this.ty(held ?? n.type!, true)
 		const a = n.parts?.at(0)
 		switch (n.kind) {
 			case "paren": return this.spell(a!)
@@ -469,9 +473,10 @@ class Unit {
 				const names: i32[] = []
 				for (const m of n.parts!) {
 					names.push(p.intern(this.key(m.t)))
-					names.push(if (has(m, "readonly")) decl.Readonly else 0)
+					names.push(if (m.kind == "unary") decl.Embed else if (has(m, "readonly")) decl.Readonly else 0)
 				}
-				return p.type(kind.Object, p.list(n.parts!.map(m => this.spelling(m))), p.nameList(names))
+				const entries = n.parts!.map(m => if (m.kind == "unary") this.spell(m.parts![0]) else this.spelling(m))
+				return p.type(kind.Object, p.list(entries), p.nameList(names))
 		}
 		return r
 	}
@@ -601,7 +606,8 @@ class Unit {
 	private build(t: Type, exact: bool, g: Gen | null, all: bool): i32 {
 		const p = this.prog
 		if (isTypeValue(t)) {
-			return kind.Type
+			const held = if (all) standsFor(t) else null
+			return if (held == null) kind.Type else p.type(kind.TypeOf, this.ty(held!, true, g, true))
 		}
 		if (t.alias != null) {
 			return p.type(kind.Alias, this.l.nominal(t.alias!),
@@ -1675,7 +1681,7 @@ class Gen {
 			this.assert(p.parts![0])
 			return this.assert(p.parts![1])
 		}
-		const texts = p.kind == "binary" && p.t.kind == "==" && p.parts!.every(q => textual(q.type!))
+		const texts = p.kind == "binary" && p.t.kind == "==" && p.parts!.every(q => plain(q.type!))
 		this.shown = if (texts) [...p.parts!] else []
 		this.watch(p, true)
 		this.kept = this.shown.map(q => -1)
@@ -2478,12 +2484,19 @@ class Gen {
 	private link(p: Node, chain: i32): i32 {
 		switch (p.kind) {
 			case "member":
+				const selection = p.parts![1].ref
+				if (selection instanceof Selection) {
+					return this.reflect(p, selection)
+				}
 				const d = this.global(p)
-				if (d != null || isTypeValue(p.parts![0].type!) && standsFor(p.parts![0].type!)?.kind != "class") {
-					return if (d != null) this.loadDecl(d, p) else this.reflect(p)
+				if (d != null) {
+					return this.loadDecl(d, p)
 				}
 				const name = this.text(p.parts![1])
 				const o = this.promote(this.receiver(p, chain), p.parts![1])
+				if (isTypeValue(o)) {
+					return this.read(o, name, p.type!)
+				}
 				// A builtin's or generic method, bound here; a class's other methods emit binds.
 				const m = this.methodOf(p.parts![1])
 				if (m != null && (o.kind != "class" || this.u.l.lift.types.get(m!)!.params != null)) {
@@ -2564,13 +2577,16 @@ class Gen {
 		return this.ty(f)
 	}
 
-	/// Pushes a member of a type value, as T.kind ([Reflection]), of the type builtin/type.bob declares, which p's may
-	/// narrow.
-	private reflect(p: Node): i32 {
-		const name = this.text(p.parts![1])
+	/// Pushes a member of a type value that no static shadows, as T.kind ([Reflection]), of the type builtin/type.bob
+	/// declares, which p's may narrow, read through `_`, the Type itself, so that mono takes no static of the type it
+	/// instantiates; or the Field of a member, as C.m, of p's type, which the checker found no static of, read as is.
+	private reflect(p: Node, selection: Selection): i32 {
+		if (selection.key == "_") {
+			return this.raw(p.parts![0])
+		}
 		this.expr(p.parts![0])
-		this.op(op.Field, this.prog.intern(name))
-		return this.ty(p.parts![0].type!.member(name)!)
+		this.op(op.Field, this.prog.intern(selection.key))
+		return this.ty(p.parts![0].type!.member(this.text(p.parts![1])) ?? p.type!)
 	}
 
 	/// The member a subscript of a value of type o by i names: a string literal's, or a tuple's element by its index
@@ -3127,24 +3143,20 @@ class Gen {
 		}
 	}
 
-	/// Converts the value of type t on the stack to a string, as `${}` does: by its toString, or by builtin/'s show if its
-	/// type has none; a type param's is its instantiation's, an interface's that of what it holds; a string as is.
+	/// Converts the value of type t on the stack to a string, as `${}` does: by builtin/'s show if its type has no
+	/// toString, else by a CallMethod, which mono makes a call of its type's, of a type param's instantiation's or of
+	/// what an interface holds, but of show for a type tagged @Redact (builtin/tag.bob); a string as is, but a distinct
+	/// one by show, which redacts it if so tagged.
 	private toString(t: Type) {
-		if (t.each(textual)) {
+		if (t.each(plain)) {
 			return
 		}
-		const c = methodsOf(t)
-		const m = if (c == null) null else this.u.l.member(c!, "toString")
-		if (m != null && this.prog.decls[m!].kind == decl.Function) {
-			this.method(t, "toString")
-		} else if (t.kind != "param" && (t.kind != "interface" || isTypeValue(t)) && t.member("toString") == null) {
+		if (t.kind != "param" && (t.kind != "interface" || isTypeValue(t)) && t.member("toString") == null) {
 			return this.callBuiltin("show", this.u.list([t], false, this))
-		} else {
-			this.op(op.CallMethod, this.prog.intern("toString"), 0)
-			this.mark(op.Template)
-			return this.op(op.Cast, kind.String) // a string, which Add goes by; emit's callMethod gives any
 		}
+		this.op(op.CallMethod, this.prog.intern("toString"), 0)
 		this.mark(op.Template)
+		this.op(op.Cast, kind.String) // a string, which Add goes by; emit's callMethod gives any
 	}
 
 	/// Compares the two values of type t on the stack by operator how; in an assert, == and != of references by value
@@ -3282,6 +3294,9 @@ function word(l: string, i: i32): i64 {
 
 /// Whether a value of type t is text as is in a template: a string or a string literal.
 function textual(t: Type): bool { return t.kind == "string" || t.kind == "literal" && t.base!.kind == "string" }
+
+/// Whether t is textual and no distinct type ([Type aliases]), which may be tagged @Redact: shown as it is.
+function plain(t: Type): bool { return textual(t) && t.alias == null }
 
 function opcode(s: string): Opcode {
 	for (const [x, o] of op.operators) {

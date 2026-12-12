@@ -197,9 +197,12 @@ export class Type {
 		return null
 	}
 
-	/// The function type a union of function types is called as, which each of them fits: of the params all take, each
+	/// The signature of a constrained reflected method, or the function type a union is called as: of the params all take, each
 	/// of a type all take, as many required as one requires, and of their results; null if none.
 	called(): Type | null {
+		if (this.kind == "param" && this.text == "methods") {
+			return this.base
+		}
 		const fs = this.types
 		if (this.kind != "union"
 			|| fs == null
@@ -260,8 +263,16 @@ export class Type {
 		if (s.kind == "union") {
 			return (s.types ?? noTypes).every(m => m.fits(t))
 		}
-		if (setOf(t) != null && s.kind != "param") {
-			return fitsRecursive(s, t)
+		const set = setOf(t)
+		if (set != null) {
+			if (s.kind != "param") {
+				return fitsRecursive(s, t)
+			}
+			if (set.alternatives().some(shape => methodBound(shape) != null)) {
+				return s.each(shape => (shape.kind != "interface" && shape.kind != "object"
+					|| methodBound(shape) != null)
+					&& shape.fits(t))
+			}
 		}
 		if (t.kind == "union") {
 			if ((t.types ?? noTypes).some(m => s.fits(m))) {
@@ -559,7 +570,9 @@ export class Type {
 				if (open.length == 1 && rest.length > 0) {
 					open[0].unify(Type.union(rest), params, found)
 				}
-			case "function": if (perInstance(v)) {
+			case "function": if (v.kind == "param" && v.text == "methods" && v.base?.kind == "function") {
+				this.unify(v.base!, params, found)
+			} else if (perInstance(v)) {
 				// a function's at each instantiation that fits this, of its params, a rest one's the tuple of those
 				// from there on, and of its result
 				const ts = this.types ?? noTypes
@@ -634,7 +647,8 @@ export class Type {
 				const es = if (this.errors == null) "" else ` throws ${this.errors!.map(show).join(" | ")}`
 				return `(${ts.join(", ")}) => ${show(this.base)}${es}`
 			case "object":
-				const fs = (this.fields ?? noFields).map(f => `${if (f.readonly) "readonly " else ""}${f.name}: ${show(f.type)}`)
+				const fs = (this.fields ?? noFields).map(f => if (f.embedded) `...${show(f.type)}`
+					else `${if (f.readonly) "readonly " else ""}${f.name}: ${show(f.type)}`)
 				return if (fs.length == 0) "{}" else `{ ${fs.join(", ")} }`
 		}
 		return this.kind
@@ -801,12 +815,16 @@ export class Type {
 	///
 	/// An interface or object type that embeds another, `...I`, has its members too, and a value fits it only by fitting
 	/// what it embeds. One that embeds a type set ([Generics]), `...S`, is fit only by a value with each field but its
-	/// methods in S.
+	/// methods in S. In a type set, an embedded function type instead constrains each method listed by `T._.methods`.
+	/// Each has as many parameters, all required, each parameter type fitting its corresponding bound and the result
+	/// fitting the result bound. In a loop over those methods, each parameter and result stands for its own type with
+	/// that bound, not for the bound itself. A function-valued field is a field, not a method.
 	///
 	/// ```
 	/// interface ReadWriter { ...Reader, ...Writer }
 	/// class File implements ReadWriter {}
 	/// interface Plain extends bool | Numeric | string | Plain[] | { ...Plain } {}   // fields of fields of these
+	/// interface Service extends { ...(input: Plain) => Plain } {}
 	/// ```
 	///
 	/// ## Classes
@@ -949,6 +967,8 @@ export const noFields: Field[] = []
 export class Field {
 	name: string
 	type: Type
+	method = false
+	hidden = false
 	/// Whether it holds its type in place ([Classes and interfaces]).
 	embedded: bool
 	/// Whether it is the type's own, reached by its name, as `C.m`, rather than a value's.
@@ -1193,6 +1213,35 @@ export function fillWith(f: (t: Type) => void) { fill = f }
 /// The members of t, its class or interface filled in first if it is not yet, and an instance's taken from its
 /// generic's where those have grown or been typed since they were last taken.
 export function members(t: Type): Field[] { return filled(t).fields ?? noFields }
+
+/// The members of t a value has: those not static, of an interface those of what it embeds in its place, but not
+/// those its own override. Not to be changed: they are t's own list where that is all of them.
+export function fields(t: Type, parents: Type[] = []): Field[] {
+	const all = members(t)
+	if (!all.some(f => f.static || f.embedded && t.kind == "interface")) {
+		return all
+	}
+	const own = all.filter(f => !f.static)
+	const fs: Field[] = []
+	for (const f of own) {
+		if (f.embedded && t.kind == "interface") {
+			if (!parents.includes(f.type) && f.type != t) {
+				fs.push(...fields(f.type, [...parents, t]).filter(g => !own.some(o => o.name == g.name)))
+			}
+		} else {
+			fs.push(f)
+		}
+	}
+	return fs
+}
+
+export function methodBound(shape: Type): Type | null {
+	if (shape.kind != "object") {
+		return null
+	}
+	return shape.fields?.find(field => field.embedded && field.type.kind == "function")?.type
+}
+
 /// The type set ([Generics]) interface t holds, null if it holds members, or if t is not an interface.
 export function setOf(t: Type): Type | null { return if (t.kind == "interface") filled(t).base else null }
 
@@ -1209,8 +1258,7 @@ function filled(t: Type): Type {
 	const gs = g.fields ?? noFields
 	if (g != t && (fs.length != gs.length || t.base == null && g.base != null || behind(fs, gs))) {
 		const args = t.params ?? noTypes
-		t.fields = nonEmpty(gs)?.map(f => ({ ...new Field(f.name, f.type.in(g, args), f.embedded, f.static, f.mixin),
-			made: f.made }))
+		t.fields = nonEmpty(gs)?.map(f => ({ ...f, type: f.type.in(g, args) }))
 		t.base = g.base?.in(g, args)
 	}
 	return t
@@ -1264,8 +1312,9 @@ function forget(n: i32) {
 function hasMembers(s: Type, t: Type): bool {
 	for (const f of members(t)) {
 		if (f.embedded) {
-			const fits = if (setOf(f.type) == null) s.fits(f.type)
-				else members(s).every(g => g.static || g.type.kind == "function" || g.type.fits(f.type))
+			const fits = if (t.kind == "object" && f.type.kind == "function") methodsFit(s, f.type)
+				else if (setOf(f.type) == null) s.fits(f.type)
+				else members(s).every(g => g.static || g.method || g.type.fits(f.type))
 			if (!fits) {
 				return false
 			}
@@ -1274,6 +1323,31 @@ function hasMembers(s: Type, t: Type): bool {
 		const m = s.member(f.name, f.static)
 		if (m == null || !m.fits(f.type)) {
 			return false
+		}
+	}
+	return true
+}
+
+function methodsFit(owner: Type, bound: Type): bool {
+	for (const member of fields(owner)) {
+		const signature = member.type
+		const reflected = member.method && !member.hidden && member.name != "constructor" && signature.params == null
+		if (!reflected && !(member.embedded && owner.kind == "object" && signature.kind == "function")) {
+			continue
+		}
+		const inputs = signature.types ?? noTypes
+		if (signature.rest
+			|| signature.n != bound.n
+			|| inputs.length != bound.n
+			|| signature.base == null
+			|| !signature.base!.fits(bound.base!)
+			|| strict && signature.errors != null) {
+			return false
+		}
+		for (const index of 0 ... inputs.length - 1) {
+			if (!inputs[index].fits(bound.types![index])) {
+				return false
+			}
 		}
 	}
 	return true

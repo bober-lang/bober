@@ -2,7 +2,7 @@
 //! owners' type params; Copy copies a decl's code for one, substituting the env and folding what it knows.
 
 import { bits, fromBits } from "../builtin/math"
-import { lastIndexOf } from "../std/algo"
+import { lastIndexOf, startsWith } from "../std/algo"
 import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { parseFloat } from "../std/float"
@@ -75,9 +75,9 @@ function array(items: Known[], names: string[] = []): Known { return new Known(n
 function truth(b: bool): Known { return new Known(new Op(if (b) op.True else op.False)) }
 
 /// A Field ([Reflection]).
-function record(name: i32, t: i32, ro: bool, doc: i32, tags: Known): Known {
-	return array([new Known(new Op(op.Str, name)), typeValue(t), truth(ro), new Known(new Op(op.Str, doc)), tags],
-		["name", "type", "readonly", "doc", "tags"])
+function record(name: i32, t: i32, ro: bool, doc: i32, tags: Known, owner: i32, memberKind: Known): Known {
+	return array([new Known(new Op(op.Str, name)), typeValue(t), truth(ro), new Known(new Op(op.Str, doc)), tags,
+		typeValue(owner), memberKind], ["name", "type", "readonly", "doc", "tags", "owner", "kind"])
 }
 
 /// An instance's code once copied, and what writing it out needs.
@@ -462,7 +462,7 @@ export class Instances {
 			case "name": return this.str(showType(p, t))
 			case "fields", "statics", "methods": return array(this.members(t, name))
 			case "doc": return new Known(new Op(op.Str, if (named) p.decls[d].doc else 0))
-			case "tags": return if (named) this.tags(d, p.b(t)) else array([])
+			case "tags": return if (named || p.kind(t) == kind.Alias) this.tags(p.a(t), p.b(t)) else array([])
 			case "args":
 				// A generic named without its args, as a tag is, is no instance.
 				const env = if (named) p.lists[p.b(t)] else []
@@ -490,7 +490,24 @@ export class Instances {
 				// An integer's as an i64, as builtin/type.bob declares it.
 				return if (v.op?.op == op.Int) new Known(new Op(op.Int, kind.I64, v.op!.b)) else v
 		}
-		throw new CompileError(`mono: Type has no member ${name}`)
+		const f = this.selected(t, name)
+		if (f == null) {
+			throw new CompileError(`mono: Type has no member ${name}`)
+		}
+		return f!
+	}
+
+	/// The Field of t's member name, as its fields or methods list it, or as those of the class that t has it from by
+	/// embedding list it, its owner t; else null ([Reflection]).
+	private selected(t: i32, name: string): Known | null {
+		const o = if (this.nominal(t) == decl.Class) this.owner(t, this.p.intern(name)) else t
+		for (const which of ["fields", "methods"]) {
+			const f = this.members(o, which, t).find(r => this.p.strings[r.items![0].op!.a] == name)
+			if (f != null) {
+				return f
+			}
+		}
+		return null
 	}
 
 	/// The value of literal type t, or of null, as a value of t holds it: an integer of its base type.
@@ -509,42 +526,45 @@ export class Instances {
 	/// The fields, statics or methods of t, as reflection gives them: a record of name, type, readonly, doc and tags
 	/// each. An object's or tuple's are fields. A class's or interface's are its own; an interface's also those of
 	/// what it extends, first, and of what it embeds, in its place, but not those its own override, as in fieldOf. A
-	/// method is one dispatched, or an interface's not generic, but a private one.
-	members(t: i32, which: string): Known[] {
+	/// method is one dispatched, or an interface's not generic, but a private one. Each's owner is owner, else t.
+	members(t: i32, which: string, owner = -1): Known[] {
 		const p = this.p
 		const fs: Known[] = []
 		const k = p.kind(t)
+		const of = if (owner < 0) t else owner
 		if (which != "fields" && k != kind.Named) {
 			return fs
 		}
 		const ts = if (k == kind.Object || k == kind.Tuple) p.items(t) else []
+		const memberKind = this.str(if (which == "methods") "method" else if (which == "statics") "static" else "field")
 		switch (k) {
 			case kind.Object:
 				const ns = p.names[p.b(t)]
 				for (const i of 0 ... ts.length - 1) {
-					fs.push(record(ns[2 * i], ts[i], (ns[2 * i + 1] & decl.Readonly) != 0, 0, array([])))
+					fs.push(record(ns[2 * i], ts[i], (ns[2 * i + 1] & decl.Readonly) != 0, 0, array([]), of, memberKind))
 				}
 			case kind.Tuple: for (const i of 0 ... ts.length - 1) {
-				fs.push(record(p.elementName(i), ts[i], false, 0, array([])))
+				fs.push(record(p.elementName(i), ts[i], false, 0, array([]), of, memberKind))
 			}
 			case kind.Named:
 				const [d, env] = [p.a(t), p.b(t)]
 				const ifc = p.decls[d].kind == decl.Interface
 				const inherited = (f: Known) => p.member(d, f.items![0].op!.a) < 0
 				for (const s of if (ifc) p.lists[p.decls[d].supers] else []) {
-					fs.push(...this.members(p.subst(s, env), which).filter(inherited))
+					fs.push(...this.members(p.subst(s, env), which, of).filter(inherited))
 				}
 				for (const m of p.rawMembersOf(d)) {
 					const x = p.decls[m]
 					const static = (x.mods & decl.Static) != 0
 					const method = (x.mods & decl.Private) == 0
+						&& p.strings[x.name] != "constructor"
 						&& (dispatched(p, m) || ifc && x.kind == decl.Function && x.params.length == 0)
 					if (ifc && embedded(p, m)) {
-						fs.push(...this.members(p.subst(p.rawType(m), env), which).filter(inherited))
+						fs.push(...this.members(p.subst(p.rawType(m), env), which, of).filter(inherited))
 					} else if (if (x.kind == decl.Var) which == "fields" && !static
 						else method && which == (if (static) "statics" else "methods")) {
 						const readonly = x.kind != decl.Var || (x.mods & decl.Readonly) != 0
-						fs.push(record(x.name, p.subst(p.rawType(m), env), readonly, x.doc, this.tags(m, env)))
+						fs.push(record(x.name, p.subst(p.rawType(m), env), readonly, x.doc, this.tags(m, env), of, memberKind))
 					}
 				}
 		}
@@ -592,6 +612,21 @@ function fresh(p: Program, t: i32): bool {
 
 /// The decl instance k is of.
 function source(p: Program, k: i32): i32 { return if (p.decls[k].generic < 0) k else p.decls[k].generic }
+
+/// Whether t is a class or distinct type tagged @Redact (builtin/tag.bob), which a toString converts to a string by
+/// builtin/'s show, `[REDACTED]`, not by its own ([String conversion]).
+export function redacts(p: Program, t: i32): bool throws CompileError {
+	if (p.kind(t) != kind.Named && p.kind(t) != kind.Alias) {
+		return false
+	}
+	for (const tag of p.lists[p.decls[p.a(t)].tags]) {
+		const resolved = p.subst(tag, p.b(t))
+		if (p.kind(resolved) == kind.Named && p.a(resolved) == p.lang("Redact")) {
+			return true
+		}
+	}
+	return false
+}
 
 /// Whether method d is dispatched: a class's, with a body and no type params of its own, but its constructor.
 function dispatched(p: Program, d: i32): bool {
@@ -1472,7 +1507,7 @@ class Copy {
 	}
 
 	/// A CallMethod of name and n args: of a class's own method it becomes a Call of the method's instance; a toString
-	/// the type lacks a Call of builtin/'s show.
+	/// the type lacks, or of a type tagged @Redact, a Call of builtin/'s show.
 	private callMethod(name: i32, n: i32) throws CompileError {
 		const p = this.p
 		const slot = this.stack[this.stack.length - 1 - n]
@@ -1486,7 +1521,7 @@ class Copy {
 		}
 		const f = this.ins.methodType(slot.t, name)
 		const d = if (this.ins.nominal(slot.t) == decl.Class) this.ins.member(slot.t, name) else -1
-		if (f < 0 && p.strings[name] == "toString") {
+		if (p.strings[name] == "toString" && (f < 0 || redacts(p, slot.t))) {
 			this.call(this.p.lang("show"), p.list([slot.t]))
 		} else if (f < 0) {
 			throw new CompileError(`mono: no method ${p.strings[name]} to call`)
@@ -1530,7 +1565,8 @@ class Copy {
 			if (this.p.kind(v.t) == kind.Named || this.p.kind(v.t) == kind.Alias) {
 				this.took(this.p.a(v.t))
 			}
-			this.known(this.ins.reflect(v.t, this.p.strings[name]))
+			const key = this.p.strings[name]
+			this.known(this.ins.reflect(v.t, if (startsWith(key, "_.")) key.slice(2, key.length) else key))
 		} else if (v.items != null) {
 			this.known(if (this.p.strings[name] == "length" && v.names.length == 0) this.ins.int(v.items!.length)
 				else v.get(this.p.strings[name], this.ins))

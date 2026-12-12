@@ -23,9 +23,9 @@ import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
-	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fillWith, itemOf, iterOf, magnitude,
-	members, membersOf, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects, setOf, small,
-	spells } from "./type"
+	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
+	magnitude, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects, setOf,
+	small, spells } from "./type"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
@@ -34,8 +34,8 @@ let first = ["array", "string", "type", "c", "tag", "error", "mem", "iter", "io"
 
 /// The exports of first that every module sees without importing them.
 export const prelude = ["print", "readFile", "writeFile", "args", "targetOs", "targetArch", "now", "random", "idOf",
-	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Type", "IoError", "Trap", "trap",
-	"Iterator", "Iterable", "void"]
+	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Redact", "Type", "IoError", "Trap",
+	"trap", "Iterator", "Iterable", "void"]
 
 /// What the compiler lowers the builtin types and the prelude to, which every program holds.
 export let lowered = [...first, ...["equal", "show", "math", "fiber"].map(builtinPath)]
@@ -164,25 +164,6 @@ function special(path: string, name: string, t: Type) {
 	} else if (path == builtinPath("type")) {
 		Meta = t
 	}
-}
-
-/// The members of t a value has: those not static, of an interface those of what it embeds in its place, but not
-/// those its own override. Not to be changed: they are t's own list where that is all of them.
-function fields(t: Type): Field[] {
-	const all = members(t)
-	if (!all.some(f => f.static || f.embedded && t.kind == "interface")) {
-		return all
-	}
-	const own = all.filter(f => !f.static)
-	const fs: Field[] = []
-	for (const f of own) {
-		if (f.embedded && t.kind == "interface") {
-			fs.push(...fields(f.type).filter(g => !own.some(o => o.name == g.name)))
-		} else {
-			fs.push(f)
-		}
-	}
-	return fs
 }
 
 function runDeferred() {
@@ -386,6 +367,25 @@ export class Access implements Ref {
 	}
 
 	astRef() {}
+}
+
+/// A member of a Type that reflection gives and no static shadows ([Reflection]): `_`, or a member after it, as of
+/// `T._.fields`, its member null; or as `C.m` the Field of class, interface or object type C's member m, its Member.
+export class Selection implements Ref {
+	key: string
+	member: Member | null
+
+	constructor(key: string, member: Member | null = null) {
+		this.key = key
+		this.member = member
+	}
+
+	astRef() {}
+}
+
+export function reflectionView(node: Node | null): bool {
+	const selection = if (node?.kind == "member") node!.parts![1].ref else null
+	return selection instanceof Selection && selection.key == "_"
 }
 
 /// The methods a for over an Iterator, or the one an Iterable's iter() gives, calls without args ([for]): each a token
@@ -1013,8 +1013,10 @@ class Linked {
 			a.declared = m
 			a.entry = if (t.kind == "class") m else -1
 			a.hidden = (y.mods & decl.Private) != 0
+			f.hidden = a.hidden
 			a.readonly = (y.mods & decl.Readonly) != 0
 			a.method = y.kind == decl.Function
+			f.method = a.method
 			a.writes = (y.mods & decl.Writes) != 0
 			a.errors = this.errors(m)
 			a.c = this.c(m)
@@ -1089,6 +1091,7 @@ class Linked {
 				// made here, as builtin/type.bob's Field holds it before declaring it; Meta where builtin/ is from source
 				const m = this.lift.entries.get(`${builtinPath("type")}:Type`)
 				return if (m == null) Meta else this.declared(m!)
+			case kind.TypeOf: return meta(this.type(a))
 			case kind.Int: return UntypedInt
 			case kind.Float: return UntypedFloat
 			case kind.Array: return Type.array(this.type(a))
@@ -1781,7 +1784,7 @@ class Checker {
 					this.top.get(this.text(t.t))!.failed = true
 				}
 			}
-			if (n.kind != "class") {
+			if (n.kind != "class" && n.kind != "type") {
 				this.apart(() => this.tagged(n))
 			}
 			this.cTagged(n)
@@ -2076,7 +2079,8 @@ class Checker {
 
 	/// Alias n's type a, as a distinct type of its params ps if n is tagged @Distinct.
 	private distinct(n: Node, a: Type, ps: Type[]): Type {
-		if (!tags(n).some(e => this.typeExpr(e) == tagTypes.get("Distinct"))) {
+		this.tagged(n)
+		if (!isDistinct(n)) {
 			return a
 		}
 		if (!["bool", "int", "float", "string", "array"].includes(a.kind)) {
@@ -2303,7 +2307,7 @@ class Checker {
 				named = named || q.kind != "unary" && this.key(q.t) == f.name
 			}
 			if (!named) {
-				fs.push({ ...f, readonly: false }) // a copy, as a spread is
+				fs.push({ ...f, readonly: false, method: false }) // a copy, as a spread is
 			}
 		}
 		return Type.object(fs)
@@ -2645,10 +2649,10 @@ class Checker {
 	/// new Caseless()                       // error: Caseless has only statics
 	/// ```
 	///
-	/// A *tag* attaches a type to a declaration or member; a class's, interface's or member's tags are data for
-	/// reflection ([Reflection]). A tag is checked as a type and never evaluated; a library declares an empty generic
-	/// class and its type arguments carry the payload. A declaration or member may have any number of tags. A use of one
-	/// tagged `@Deprecated` or `@Experimental` (builtin/tag.bob) from another module is a warning.
+	/// A *tag* attaches a type to a declaration or member; a class's, interface's, distinct type's or member's tags are
+	/// data for reflection ([Reflection]). A tag is checked as a type and never evaluated; a library declares an empty
+	/// generic class and its type arguments carry the payload. A declaration or member may have any number of tags.
+	/// A use of one tagged `@Deprecated` or `@Experimental` (builtin/tag.bob) from another module is a warning.
 	///
 	/// ```
 	/// class Build {
@@ -2711,7 +2715,9 @@ class Checker {
 			this.inSet = true
 			const st = this.typeExpr(s)
 			this.inSet = false
-			if (st.kind == "object" || st.kind == "class" || st.kind == "interface" && !isSet(st)) {
+			if (st.kind == "object" && methodBound(st) == null
+				|| st.kind == "class"
+				|| st.kind == "interface" && !isSet(st)) {
 				inherit(t, st)
 				continue
 			}
@@ -2747,8 +2753,10 @@ class Checker {
 			const own = cDecl(this.m.path, f.name, false)
 			a.c = if (own != "") own else c
 			a.hidden = has(m, "private")
+			f.hidden = a.hidden
 			a.readonly = has(m, "readonly")
 			a.method = m.kind == "method"
+			f.method = a.method
 			a.errors.listed = isTok(n.parts![0], "export") && !a.hidden
 			a.warning = this.warning(m)
 			a.state = state
@@ -2775,7 +2783,20 @@ class Checker {
 	}
 
 	/// Types the tags of declaration or member n.
-	private tagged(n: Node) { n.tags = tags(n).map(e => this.typeExpr(e)) }
+	private tagged(n: Node) {
+		const written = tags(n)
+		n.tags = written.map(tag => this.typeExpr(tag))
+		if (written.length == 0 || n.t.kind == "class" || isDistinct(n)) {
+			return
+		}
+		const redact = tagTypes.get("Redact")
+		const index = if (redact == null) -1 else n.tags!.indexOf(redact)
+		if (index >= 0) {
+			this.report(start(written[index]),
+				if (n.kind == "type") "@Redact on a type alias has no effect without @Distinct"
+					else "@Redact has no effect here; mark a class or a @Distinct type instead", true)
+		}
+	}
 
 	/// What a use of n from another module is warned of, by its typed tags.
 	private warning(n: Node): Warning | null {
@@ -3538,7 +3559,8 @@ class Checker {
 			case "token": return if (p.t.kind == "ident") this.known(p, scoped) else p.t.kind != "this"
 			case "unary": return p.t.kind == "typeof" || ["!", "-", "~", "..."].includes(p.t.kind) && part(ps[0])
 			case "binary": return if (p.t.kind == "as" || p.t.kind == "instanceof") part(ps[0]) else ps.every(part)
-			case "paren", "postfix", "index", "array", "ifExpr": return ps.every(part)
+			case "index": return if (ps[0].type?.kind == "function") part(ps[0]) else ps.every(part)
+			case "paren", "postfix", "array", "ifExpr": return ps.every(part)
 			case "member": return !this.changing(p) && (part(ps[0]) || holding(p) && ps[0].type?.kind == "class")
 			case "switchExpr": return part(ps[0]) && ps.slice(1, ps.length).every(c => c.parts!.every(part))
 			case "object":
@@ -3589,6 +3611,9 @@ class Checker {
 	/// Whether member p is a variable: a static field not readonly, reached through its class, or a let through its
 	/// module's namespace ([Reflection]).
 	private changing(p: Node): bool {
+		if (p.parts![1].ref instanceof Selection) {
+			return false
+		}
 		const k = this.text(p.parts![1].t)
 		const space = this.namespace(p)
 		const o = p.parts![0].type // null where its check failed
@@ -3629,8 +3654,11 @@ class Checker {
 					base: if (one) of else partOf(of!, member)
 				}
 				names.set(d, this.text(pattern.t))
-				b.type = if (isTypeValue(t)) meta(d)
-					else Type.object((t.fields ?? noFields).map(x => new Field(x.name, if (x.name == "type") meta(d) else x.type)))
+				if (member == "methods") {
+					d.base = methodSignature(d, of!.underlying())
+				}
+				const kind = if (member == "methods") "method" else if (member == "statics") "static" else "field"
+				b.type = if (isTypeValue(t)) meta(d) else reflectedField(t, d, of!, kind)
 				pattern.type = b.type
 			}
 		}
@@ -4835,13 +4863,13 @@ class Checker {
 	/// const d = a.b                   // error if a: {…} | null
 	/// const e = null; e?.b            // error: e is always null
 	/// ```
-	private link(n: Node, assigned: bool, want: Type | null = null): Type {
+	private link(n: Node, assigned: bool, want: Type | null = null, selected = false): Type {
 		const a = n.parts![0]
 		const space = this.namespace(n)
 		if (space != null) {
 			return this.exported(n, space, assigned)
 		}
-		const checked = if (isLink(a)) this.link(a, false) else this.linked(a, null)
+		const checked = if (isLink(a)) this.link(a, false, null, n.kind == "member") else this.linked(a, null)
 		let o = if (n.kind == "member") this.own(a, checked) else checked // a subscript's converts with its result
 		if (n.t.kind == "?." && o == Null) {
 			throw this.error(n.t.loc,
@@ -4856,7 +4884,7 @@ class Checker {
 		}
 		const t = switch (n.kind) {
 			case "postfix": this.concrete(a, o.nonNull())
-			case "member": this.field(o, n.parts![1], assigned, isTok(a, "this"))
+			case "member": this.field(o, n.parts![1], assigned, isTok(a, "this"), reflectionView(a), selected)
 			case "index": this.index(o, n, assigned, want)
 			default: this.call(o.called() ?? o, a, n.parts!.slice(1, n.parts!.length), n.t, want)
 		}
@@ -4973,10 +5001,11 @@ class Checker {
 	}
 
 	/// The type of member name of o, or for an embedded field assigned, of the object literal it takes
-	/// ([Classes and interfaces]); own: whether o is this.
-	private field(o: Type, name: Node, assigned: bool, own: bool): Type {
+	/// ([Classes and interfaces]); own: whether o is this; view: whether o is read as `T._`; selected: whether a member of
+	/// it is selected, as `T._` shall be.
+	private field(o: Type, name: Node, assigned: bool, own: bool, view = false, selected = false): Type {
 		const f = if (assigned) fieldOf(o, this.text(name.t)) else null
-		const m = this.member(o, name, assigned, own)
+		const m = this.member(o, name, assigned, own, view, selected)
 		const t = if (f != null && f.embedded) embedding(f.type) else m
 		name.type = t
 		return t
@@ -5005,7 +5034,7 @@ class Checker {
 		return null
 	}
 
-	private member(o: Type, n: Node, assigned = false, own = false): Type {
+	private member(o: Type, n: Node, assigned = false, own = false, view = false, selected = false): Type {
 		const name = n.t
 		const k = this.key(name)
 		if (assigned && readonlyOf(o) != null) {
@@ -5013,7 +5042,10 @@ class Checker {
 		}
 		const s = standsFor(o)
 		const r = if (s?.kind == "param") this.refine(s!) else s
-		const t = (if (r == null) null else r.member(k, true) ?? this.reflected(r, name)) ?? o.member(k)
+		if (isTypeValue(o) && (view || r?.member(k, true) == null)) {
+			return this.reflection(o, r, n, assigned, view, selected)
+		}
+		const t = (if (r == null) null else r.member(k, true)) ?? o.member(k)
 		if (t == null) {
 			throw this.error(name.loc, `${show(s ?? o)} has no member ${k}`)
 		}
@@ -5046,6 +5078,53 @@ class Checker {
 			this.c = a.c
 		}
 		return t
+	}
+
+	/// The type of member n of o, a Type standing for r if known, where no static is known to shadow it, which the
+	/// member then is not at any instantiation either ([Reflection]): a field of Type; `T._`, the Type itself, which is
+	/// only selected from, after which only a field of Type; else the Field of r's member n.
+	private reflection(o: Type, r: Type | null, n: Node, assigned: bool, view: bool, selected: bool): Type {
+		const k = this.key(n.t)
+		if (assigned) {
+			throw this.error(n.t.loc, `${k} of a Type is not assignable`)
+		} else if (k == "_" && !selected) {
+			throw this.error(n.t.loc, "_ of a Type is no value; select a member of it, as T._.fields")
+		}
+		const qualified = view || r == null || standsFor(o)?.kind == "param"
+		n.ref = new Selection(if (qualified && k != "_") `_.${k}` else k)
+		const t = if (k == "_") o else (if (r == null) null else this.reflected(r!, n.t)) ?? o.member(k)
+		const f = if (t != null || qualified) null else this.selected(r!, n)
+		if (t == null && f == null) {
+			throw this.error(n.t.loc, `${if (view) "Type" else show(r ?? o)} has no member ${k}`)
+		}
+		return t ?? f!
+	}
+
+	/// The Field that reflection lists for member n of class, interface or object type s, not a static one, its type
+	/// and owner exactly the member's type and s, else null ([Reflection]). It is not assigned; a private one is reached
+	/// where visible, and a private or generic method, which reflection does not list, not at all.
+	private selected(s: Type, n: Node): Type | null {
+		const k = this.key(n.t)
+		const t = if (["class", "interface", "object"].includes(s.kind) && k != "constructor") s.member(k) else null
+		if (t == null) {
+			return null
+		} else if (s.generic == null && s.params != null) {
+			throw this.error(n.t.loc, `${show(s)} needs type arguments for its member ${k}`)
+		}
+		const w = declarer(s, k, false) ?? s
+		const a = about(w, k)
+		if (a.hidden && (w.generic ?? w) != this.host && !this.testing) {
+			throw this.error(n.t.loc, `${k} is private to ${show(w.generic ?? w)}`)
+		}
+		const generic = t!.kind == "function" && t!.params != null
+		if (s.kind != "object" && (a.method && a.hidden || generic)) {
+			throw this.error(n.t.loc,
+				`${k} is a ${if (generic) "generic" else "private"} method of ${show(s)}, which reflection does not list`)
+		}
+		n.ref = new Selection(k, a)
+		const record = elementOf(Meta.member("fields")!)!
+		const method = fields(w).find(field => field.name == k)?.method ?? false
+		return reflectedField(record, t!, s, if (method) "method" else "field")
 	}
 
 	private index(o: Type, n: Node, assigned: bool, want: Type | null): Type {
@@ -5128,6 +5207,8 @@ class Checker {
 		}
 		if (k != "fields" && assigned) {
 			throw this.error(n.t.loc, `${this.source(n)} is not assignable`)
+		} else if (k == "methods" && f!.base?.kind == "function" && want != f) {
+			return f!.base
 		} else if (k != "fields" && want?.kind != "function" && want != f) {
 			throw this.error(start(n), `expected a function type where ${this.source(n)} is written`)
 		}
@@ -5483,7 +5564,7 @@ class Checker {
 					if (cls != null && spreads[k] != cls) {
 						this.fit(f.type, this.fieldType(cls, f.name, q), q)
 					}
-					fs.push({ ...f, readonly: false }) // a copy, whose fields are its own
+					fs.push({ ...f, readonly: false, method: false }) // a copy, whose fields are its own
 				}
 				k++
 				continue
@@ -5776,6 +5857,16 @@ class Checker {
 				for (const m of p.parts!) {
 					if (m.kind == "unary") {
 						const e = this.typeExpr(m.parts![0])
+						if (e.kind == "function" && this.inSet) {
+							if (e.params != null || e.rest || e.n != (e.types?.length ?? 0) || e.errors != null) {
+								throw this.error(m.t.loc, "a method constraint takes only required parameters and a result")
+							}
+							if (fs.some(field => field.embedded && field.type.kind == "function")) {
+								throw this.error(m.t.loc, "a method constraint is declared twice")
+							}
+							fs.push(new Field("", e, true))
+							continue
+						}
 						if (e.kind != "interface" || !this.inSet) {
 							throw this.error(m.t.loc,
 								"an object type embeds only an interface, and only in what a type set extends")
@@ -6073,7 +6164,7 @@ class Checker {
 				at.type = want // a reflected member's value, checked per instantiation ([Reflection])
 				return
 			}
-			throw this.error(start(at), `expected ${show(want)}, got ${show(v)}`)
+			throw this.error(start(at), mismatch(want, v))
 		} else if (v.isLoose()) {
 			this.convert(at, want)
 		}
@@ -6292,7 +6383,7 @@ function within(c: Type, t: Type): bool {
 
 /// The object literal an embedded class t takes: its fields, not its methods ([Classes and interfaces]).
 function embedding(t: Type): Type {
-	return Type.object(fields(t).filter(f => f.type.kind != "function").map(f => new Field(f.name, f.type)))
+	return Type.object(fields(t).filter(f => !f.method).map(f => new Field(f.name, f.type)))
 }
 
 /// Whether a value of t crosses isolates as spawn copies it ([Deferred computation]): a value held in place, an array
@@ -6391,10 +6482,12 @@ export function methodsOf(t: Type): Type | null {
 	return (if (t.kind == "union" && t.isString()) String else t).methods()
 }
 
-/// The members `o.k` reaches in the body of class host, each by name and type: those of a value of o, of a Type
-/// standing for a class its static ones; not the constructor nor those private to a class but host, as completion
-/// offers them after `o.`.
-export function reached(o: Type, host: Type | null = null): [string, Type][] {
+/// The members `o.k` reaches in the body of class host, as completion offers them after `o.`. A type offers its
+/// static members and references to its instance members, and `_` for reflection.
+export function reached(o: Type, host: Type | null = null, view = false): [string, Type][] {
+	if (view) {
+		return reached(Meta)
+	}
 	const s = standsFor(o)
 	const t = s ?? o.nonNull()
 	const c = s ?? t.methods() ?? t
@@ -6405,6 +6498,23 @@ export function reached(o: Type, host: Type | null = null): [string, Type][] {
 		const hidden = about(w, k, s != null).hidden && (w.generic ?? w) != host
 		if (m != null && k != "constructor" && !hidden && !out.some(e => e[0] == k)) {
 			out.push([k, m])
+		}
+	}
+	if (s != null) {
+		if (s.member("_", true) == null) {
+			out.push(["_", Meta])
+		}
+		if ((s.generic != null || s.params == null) && ["class", "interface", "object"].includes(s.kind)) {
+			for (const field of fields(s)) {
+				const name = field.name
+				const member = about(s, name)
+				if (name == "constructor" || member.hidden && (member.method || (s.generic ?? s) != host)
+					|| field.type.kind == "function" && field.type.params != null
+					|| Meta.member(name) != null || out.some(entry => entry[0] == name)) {
+					continue
+				}
+				out.push([name, field.type])
+			}
 		}
 	}
 	return out
@@ -6456,6 +6566,28 @@ export function selfOf(t: Type): Type {
 
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
 function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t, ...ps]) }
+
+function reflectedField(record: Type, signature: Type, owner: Type, kind: string): Type {
+	return Type.object((record.fields ?? noFields).map(field => new Field(field.name, switch (field.name) {
+		case "type": meta(signature)
+		case "owner": meta(owner)
+		case "kind": Type.literal(quoted(kind), String)
+		default: field.type
+	})))
+}
+
+function mismatch(want: Type, actual: Type): string {
+	const describe = (value: Type) => if (standsFor(value) == null) show(value) else `typeof ${show(standsFor(value)!)}`
+	if (want.kind == "object" && actual.kind == "object" && holdsType(want)) {
+		for (const field of want.fields ?? noFields) {
+			const got = actual.member(field.name)
+			if (got != null && !got.fits(field.type)) {
+				return `expected ${field.name}: ${describe(field.type)}, got ${describe(got)}`
+			}
+		}
+	}
+	return `expected ${describe(want)}, got ${describe(actual)}`
+}
 
 /// The type a Type value of type t stands for, null where t is not that or the type is not known.
 export function standsFor(t: Type): Type | null {
@@ -6886,6 +7018,18 @@ function ofKind(p: Type, k: string): Type | null {
 /// The scalars of kind k, as reflection names them ([Reflection]), or none for another kind.
 function scalars(k: string): Type[] {
 	return if (k == "string") [String] else [Null, ...basics].filter(t => t.kind == k)
+}
+
+function methodSignature(method: Type, shape: Type | null): Type | null {
+	const bound = if (shape == null) null else methodBound(shape)
+	if (bound == null) {
+		return null
+	}
+	const inputs: Type[] = []
+	for (const input of bound.types ?? noTypes) {
+		inputs.push(Type.derived(method, `params[${inputs.length}]`, input))
+	}
+	return Type.function(inputs, Type.derived(method, "result", bound.base))
 }
 
 /// The type set constraining the param standing for member of param p ([Reflection]), from p's: each union member of
