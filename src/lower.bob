@@ -27,7 +27,7 @@ import { Lift, hashed } from "./lift"
 import { Node, Parser, leads } from "./parse"
 import { holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, Null, String, Type, elementOf, erased, members, noFields, noTypes, spells } from "./type"
+import { Bool, Empty, Null, String, Type, elementOf, erased, fields, members, noFields, noTypes, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
 export function readSource(path: string): string | null { return readFile(path) }
@@ -2539,7 +2539,7 @@ class Gen {
 				this.op(op.Cast, this.ty(p.type!))
 				this.mark(op.NonNull)
 			default:
-				const r = this.call(p, chain)
+				const r = this.call(p, chain, this)
 				if (p.type == Empty) {
 					this.op(op.Unreachable) // a call of never, which ends reachability ([Jumps])
 				}
@@ -2627,7 +2627,7 @@ class Gen {
 
 	/// Pushes the result of call p: of a function or method by its decl, of a method of anything but a class by name,
 	/// else of a function value.
-	private call(p: Node, chain: i32): i32 {
+	private call(p: Node, chain: i32, caller: Gen): i32 {
 		const callee = p.parts![0]
 		const args = p.parts!.slice(1, p.parts!.length)
 		const f = callee.type!
@@ -2636,28 +2636,23 @@ class Gen {
 		const named = if (callee.kind == "index" && callee.parts![0].type?.kind == "function") callee.parts![0]
 			else callee
 		const d = this.global(named)
-		const l = if (isTok(named, "ident")) this.localOf(named) else null
+		const l = if (isTok(named, "ident")) caller.localOf(named) else null
 		if (d != null && this.prog.decls[d!].kind != decl.Var) {
 			this.taint(d!)
-			this.args(f, args, (this.prog.decls[d!].mods & decl.Extern) != 0)
+			this.args(f, args, caller, (this.prog.decls[d!].mods & decl.Extern) != 0)
 			this.op(op.Call, this.ref(d!), this.typeArgs(d!, callee))
 			this.spellArgs(callee)
 			return r
 		}
-		if (d != null || l != null) {
-			// Of a local function, as v[W](), its closure, whose code takes no type args.
-			this.callee(named, p, chain)
-			this.args(f, args)
-			this.op(op.CallRef, f.types?.length ?? 0)
-			return r
-		}
-		if (named.kind == "member" && p.t.kind != "?.") {
+		if (d == null && l == null && named.kind == "member" && p.t.kind != "?.") {
 			const name = this.text(named.parts![1])
-			const o = this.promote(this.receiver(named, chain), named.parts![1])
+			const o = caller.promote(caller.receiver(named, chain), named.parts![1])
 			// xs.push(...ys) appends ys whole, or a string's bytes, else [...ys] of xs's element type.
 			if (o.kind == "array" && name == "push" && args[0].kind == "unary" && args[0].t.kind == "...") {
 				const ys = args[0].parts![0]
-				this.expr(ys)
+				this.operand(caller, o)
+				caller.expr(ys)
+				this.operand(caller, ys.type!)
 				if (elementOf(ys.type!) != elementOf(o)) {
 					this.op(op.Array, this.ty(o), 1, this.code.list([0]))
 				} else if (ys.type!.kind != "array") {
@@ -2666,40 +2661,48 @@ class Gen {
 				}
 				this.method(o, "append")
 			} else {
-				this.invoke(o, name, named.parts![1], f, args, r, callee)
+				this.invoke(o, name, named.parts![1], f, args, r, callee, caller)
 			}
 			return r
 		}
-		this.callee(callee, p, chain)
-		this.args(f, args)
+		caller.callee(if (d != null || l != null) named else callee, p, chain)
+		this.operand(caller, f)
+		this.args(f, args, caller)
 		this.op(op.CallRef, f.types?.length ?? 0)
 		return r
 	}
 
 	/// Pushes the result r of a call of method name, which k names as checked, of the object of type o on the stack, f
 	/// of args: of its class's decl, given the type args of callee; of the function its field holds; else by name.
-	private invoke(o: Type, name: string, k: Node, f: Type, args: Node[], r: i32, callee: Node) {
+	private invoke(o: Type, name: string, k: Node, f: Type, args: Node[], r: i32, callee: Node, caller: Gen) {
 		const e = access(k)?.member.entry ?? -1
 		const m = if (e < 0) null else e
-		if (m != null && this.prog.decls[m!].kind != decl.Function) {
-			this.op(op.Member, this.ref(m!))
+		const field = if (m != null) this.prog.decls[m!].kind != decl.Function
+			else o.each(shape => fields(shape).some(member => member.name == name && !member.method))
+		if (field) {
+			if (m != null) {
+				caller.op(op.Member, caller.ref(m!))
+			} else {
+				caller.op(op.Field, this.prog.intern(name))
+			}
 		}
-		this.args(f, args)
-		if (m == null) {
+		this.operand(caller, if (field) f else o)
+		this.args(f, args, caller)
+		if (field) {
+			this.op(op.CallRef, f.types?.length ?? 0)
+		} else if (m == null) {
 			this.op(op.CallMethod, this.prog.intern(name), f.types?.length ?? 0)
 			this.op(op.Cast, r) // of the type it has, which an operator on it goes by; emit's callMethod gives any
-		} else if (this.prog.decls[m!].kind == decl.Function) {
+		} else {
 			this.op(op.Call, this.ref(m!), this.exact([...this.u.args(methodsOf(o)!), ...this.inferred(m!, callee)]))
 			this.spellArgs(callee)
-		} else {
-			this.op(op.CallRef, f.types?.length ?? 0)
 		}
 	}
 
 	/// Pushes the result of the call a for over an Iterator makes of method name of the value of type o on the stack, k
 	/// as Iteration records it.
 	private iterates(o: Type, name: string, k: Node) {
-		this.invoke(this.promote(o, k), name, k, k.type!, [], this.ty(k.type!.base!), k)
+		this.invoke(this.promote(o, k), name, k, k.type!, [], this.ty(k.type!.base!), k, this)
 	}
 
 	/// Pushes the function value q that call p calls, branching out of the block at level chain where it is null in
@@ -2713,25 +2716,43 @@ class Gen {
 		this.cast(this.prog.union(this.prog.members(t).filter(m => m != kind.Null)), this.ty(q.type!))
 	}
 
+	private operand(caller: Gen, value: Type) {
+		if (caller == this) {
+			return
+		}
+		const slot = caller.local("", caller.ty(value), decl.Readonly)
+		caller.op(op.Fresh, slot)
+		caller.op(op.SetLocal, slot)
+		this.op(op.Local, this.capture(slot))
+	}
+
 	/// Pushes args as the params of function f take them: converted, a left-out one Missing, and those of a rest param
 	/// in an array, but a type param's, its spread as a Rest of it; to an extern one's union param, a string as is,
 	/// which emit passes unboxed (cStrings).
-	private args(f: Type, args: Node[], extern = false) {
+	private args(f: Type, args: Node[], caller: Gen, extern = false) {
 		const n = f.types?.length ?? 0
 		for (const i of 0 ... n - 1) {
 			const t = f.types![i]
 			if (f.rest && i == n - 1 && t.kind == "param") {
 				// its one spread, as the elements of a tuple it is (resolve's cast)
-				this.to(args[i].parts![0], this.prog.type(kind.Rest, this.ty(t)))
+				const tuple = args[i].parts![0]
+				caller.expr(tuple)
+				this.operand(caller, tuple.type!)
+				this.cast(this.ty(tuple.type!), this.prog.type(kind.Rest, this.ty(t)))
 			} else if (f.rest && i == n - 1) {
 				const rest = if (i < args.length) args.slice(i, args.length) else []
-				this.spread(op.Array, t, rest, (q: Node, j: i32) => this.value(q, element(t, 0)!))
+				caller.spread(op.Array, t, rest, (item: Node, index: i32) => caller.value(item, element(t, 0)!))
+				this.operand(caller, t)
 			} else if (i >= args.length) {
 				this.op(op.Missing, this.prog.type(kind.Optional, this.ty(t)))
 			} else if (extern && textual(args[i].type!) && t.kind == "union") {
-				this.expr(args[i])
-			} else {
+				caller.expr(args[i])
+				this.operand(caller, args[i].type!)
+			} else if (caller != this && args[i].kind == "token" && args[i].t.kind != "ident") {
 				this.value(args[i], t)
+			} else {
+				caller.value(args[i], t)
+				this.operand(caller, t)
 			}
 		}
 	}
@@ -2903,7 +2924,7 @@ class Gen {
 					this.ref(this.u.l.nominal(t)) // so that a variable initialized by it comes after what its new runs
 					const c = t.member("constructor")
 					if (c != null) {
-						this.args(c!, args)
+						this.args(c!, args, this)
 					}
 				}
 				this.op(op.New, this.ty(t))
@@ -2945,6 +2966,33 @@ class Gen {
 		this.shared.append(g.captures)
 	}
 
+	private deferred(call: Node) {
+		const result = call.type!
+		const thunk = Type.function([], result)
+		const chain = if (optional(call)) this.open(op.Block, this.ty(thunk.nullable())) else -1
+		this.nested("", thunk, 0, call.t.loc.pos, fiber => {
+			fiber.call(call, chain, this)
+			if (result == Empty) {
+				fiber.op(op.Unreachable)
+			} else {
+				if (chain >= 0) {
+					fiber.op(op.Cast, fiber.ty(result))
+				}
+				fiber.op(if (result.kind == "null") op.Drop else op.Return)
+			}
+		})
+		if (chain >= 0) {
+			this.cast(this.ty(thunk), this.ty(thunk.nullable()))
+			this.op(op.End)
+			this.orElse(thunk.nullable(), () => {
+				this.nested("", thunk, 0, call.t.loc.pos, fiber => {
+					fiber.nul(result)
+					fiber.op(op.Return)
+				})
+			}, thunk)
+		}
+	}
+
 	private unary(p: Node): i32 {
 		const x = p.parts![0]
 		const t = p.type!
@@ -2966,7 +3014,7 @@ class Gen {
 				this.op(op.Xor)
 			case "typeof": this.op(op.Type, this.ty(x.type!))
 			case "async":
-				this.closure("", Type.function([], x.type!), new Node("params", p.t), x)
+				this.deferred(x)
 				this.callBuiltin("start", this.u.list([x.type!], false, this))
 			case "spawn":
 				const callee = x.parts![0]
@@ -2976,7 +3024,7 @@ class Gen {
 					else callee
 				const d = this.global(named)!
 				this.taint(d)
-				this.args(f, args)
+				this.args(f, args, this)
 				this.op(op.Spawn, this.ref(d), this.typeArgs(d, callee))
 				this.callBuiltin("start", this.u.list([x.type!], false, this))
 			case "await":
