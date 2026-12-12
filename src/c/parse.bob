@@ -57,6 +57,8 @@ class Attrs {
 	fn: string[] = []
 	/// The integer mode of the mode attribute, as intMode numbers it, or 0 for none.
 	mode = 0
+	/// Whether it has the transparent_union attribute.
+	transparent = false
 }
 
 type Storage = "typedef" | "extern" | "static" | ""
@@ -398,6 +400,9 @@ export class Parser {
 
 	/// Declares name as ty, as s says, and parses its initializer if one follows.
 	private declare(name: string, ty: Type, s: Spec, a: Attrs) {
+		if (a.transparent) {
+			this.makeTransparent(this.here(), if (s.storage == "typedef") ty else Void)
+		}
 		if (s.storage == "typedef") {
 			this.scopes.set(name, ty)
 			return
@@ -630,6 +635,7 @@ export class Parser {
 		switch (name) {
 			case "packed": a.packed = true
 			case "gnu_inline": a.gnuInline = true
+			case "transparent_union": a.transparent = true
 			case "weak": a.weak = true
 			case "alias":
 				this.expect("(")
@@ -713,7 +719,27 @@ export class Parser {
 		} catch (e: LayoutError) {
 			throw CError.at(open, e.msg)
 		}
+		if (a.transparent) {
+			this.makeTransparent(open, t)
+		}
 		return t
+	}
+
+	/// Makes t a transparent union, as the transparent_union attribute at asks, if each of its members is passed
+	/// in calls as its first is, in one integer register: pointers and integers of 4 or 8 bytes, all of one size.
+	/// The attribute is ignored on any other type.
+	private makeTransparent(at: Tok, t: Type) {
+		const fields = if (t instanceof Record && t.kind == "union") t.fields ?? [] else []
+		const size = if (fields.length > 0) fields[0].ty.size else 0
+		const alike = fields.every(f => f.width < 0 && (f.ty.kind == "ptr" || f.ty.kind == "int") && f.ty.size == size)
+		if (t instanceof Record && t.size == size && (size == 4 || size == 8) && alike) {
+			t.transparent = true
+			if (t.qualified != null) {
+				t.qualified!.transparent = true
+			}
+		} else {
+			this.warn(at, "ignored attribute transparent_union")
+		}
 	}
 
 	private newTag(kind: "struct" | "union", name: string): Record {
@@ -1517,12 +1543,17 @@ export class Parser {
 	private unionCast(at: Tok, t: Record, v: Val): Val {
 		for (const f of t.fields ?? []) {
 			if (t.kind == "union" && isCompatible(f.ty, v.ty)) {
-				const u = this.g.temp(t)
-				this.g.store(this.g.member(u, f), v)
-				return u
+				return this.holding(t, f, v)
 			}
 		}
 		throw CError.at(at, "a cast to a struct or union, other than to a union from one of its member types")
+	}
+
+	/// A union of type t holding v in its member f.
+	private holding(t: Record, f: Field, v: Val): Val {
+		const u = this.g.temp(t)
+		this.g.store(this.g.member(u, f), v)
+		return u
 	}
 
 	/// A compound literal of type t: static outside functions and in static initializers, else local.
@@ -1617,7 +1648,7 @@ export class Parser {
 				if (ft == null) {
 					throw CError.at(t, "called object is not a function")
 				}
-				const args = this.args()
+				const args = this.args(t, ft)
 				const n = ft.params.length
 				if (ft.prototyped && (args.length < n || args.length > n && !ft.variadic)) {
 					throw CError.at(t, `${if (args.length < n) "too few" else "too many"} arguments to the function`)
@@ -1640,13 +1671,26 @@ export class Parser {
 	}
 
 	/// The arguments of a call, through its ).
-	private args(): Val[] {
+	private args(at: Tok, ft: Fn): Val[] {
 		const args: Val[] = []
 		while (!this.eat(")")) {
-			if (args.length > 0) {
+			const index = args.length
+			if (index > 0) {
 				this.expect(",")
 			}
-			args.push(this.g.rv(this.assign()))
+			const value = this.g.rv(this.assign())
+			const param = if (index < ft.params.length) ft.params[index][0] else Void
+			if (!(param instanceof Record) || value.ty instanceof Record) {
+				args.push(value)
+				continue
+			}
+			const field = if (param.transparent) transparentMember(param, value) else null
+			if (field == null) {
+				throw CError.at(at, if (param.transparent)
+					`argument ${index + 1} is of none of the types of its transparent union's members`
+					else `argument ${index + 1} is not the struct or union its parameter is`)
+			}
+			args.push(this.holding(param, field, value))
 		}
 		return args
 	}
@@ -2363,6 +2407,22 @@ function qualified(t: Type, s: Spec): Type | null {
 	const v = if (s.volatile) volatile(t) else t
 	return if (s.atomic) atomic(v) else v
 }
+
+/// The member of the transparent union t an argument v is passed in, as GNU C picks it: one of v's type; else,
+/// for a pointer, a pointer member either of which points to void; else, for a null pointer constant, the
+/// first pointer member. null for none.
+function transparentMember(t: Record, v: Val): Field | null {
+	const fields = t.fields ?? []
+	const same = fields.find(f => isCompatible(f.ty, v.ty))
+	if (same != null) {
+		return same
+	}
+	const nullPointer = v.known == "int" && v.n == 0 && isInt(v.ty)
+	return fields.find(f => f.ty instanceof Ptr
+		&& (nullPointer || v.ty instanceof Ptr && (pointsToVoid(f.ty) || pointsToVoid(v.ty))))
+}
+
+function pointsToVoid(t: Type): bool { return t instanceof Ptr && t.base.kind == "void" }
 
 /// The integer mode m the mode attribute names: 1 to 5 for 1, 2, 4, 8 and 16 bytes, or 0 for another.
 function intMode(m: string): i32 {
