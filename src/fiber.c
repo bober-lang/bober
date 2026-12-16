@@ -217,11 +217,13 @@ long bober_host_timeout(void) {
 
 int bober_host_step(void) {
   hosting();
+  void **was = bober_call_in();  // an app's run loop steps from outside Bober
   bober_io_poll();
   bober_signals_deliver();
-  if (!fb.n) return 0;
-  to(take());
-  return 1;
+  int ran = fb.n > 0;
+  if (ran) to(take());
+  bober_call_out(was);
+  return ran;
 }
 
 void bober_host_close(void) {

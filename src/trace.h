@@ -1,6 +1,7 @@
 #include <sys/mman.h>
 #if defined(__APPLE__)
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #elif defined(__ELF__)
@@ -260,8 +261,8 @@ static void append_trace(Trace *trace, char *message, size_t capacity) {
   int fd = trace_image;
   if (fd < 0) {
 #ifdef __APPLE__
-    char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath(getpid(), path, sizeof path) > 0) fd = open(path, O_RDONLY | O_CLOEXEC);
+    const char *path = _dyld_get_image_name(0);  // the program's, rooted by dyld as it started
+    if (path) fd = open(path, O_RDONLY | O_CLOEXEC);
 #else
     fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
 #endif

@@ -1,8 +1,8 @@
 import { CError, File, Lexer } from "./lex"
 import { Parser } from "./parse"
 import { library } from "./builtins"
-import { startsWith } from "../../std/algo"
-import { arch, os } from "../../std/os"
+import { indexOf, startsWith } from "../../std/algo"
+import { Os, arch, os } from "../../std/os"
 import { labelPrefix } from "./predef"
 import { LLVM } from "../backend/llvm"
 import { Nothing } from "../backend/backend"
@@ -371,3 +371,63 @@ test "_Atomic objects load and store atomically, and are not updated by ++, -- o
 	assert error("_Atomic struct S { int x; } s;")
 		== "t.c:1:29: only an integer of up to 8 bytes or a pointer can be _Atomic"
 }
+
+/// The warnings parsing src for platform's availability attributes gives, one per line, or the error it stops at.
+function availability(src: string, platform: Os = "ios"): string {
+	const p = new Parser(new Lexer(new File("t.c", src)), new Nothing())
+	p.platform = platform
+	try {
+		p.unit()
+	} catch (e: CError) {
+		return e.toString()
+	}
+	return p.warnings.map(w => w.toString()).join("\n")
+}
+
+test "availability attributes of the target's platform make naming a declaration an error or a warning, against its minimum version" {
+	const gone = "int f(void) __attribute__((availability(ios, introduced=2.0, obsoleted=10.0, message=\"use g\")));"
+	assert availability(gone + " int g(void) { return f(); }") == "t.c:1:119: f is unavailable: obsoleted in iOS 10.0: use g"
+	assert availability(gone + " int g(void) { return f(); }", "macos") == ""
+	assert availability("void f(void) __attribute__((availability(macosx,unavailable))); void g(void) { f(); }", "macos")
+		== "t.c:1:80: f is unavailable on macOS"
+	assert availability("void f(void) __attribute__((availability(macosx,unavailable))); void g(void) { f(); }") == ""
+	assert availability("void f(void) __attribute__((availability(ios,deprecated=13.0))); void g(void) { f(); }")
+		== "t.c:1:81: f is deprecated in iOS 13.0"
+	assert availability("void f(void) __attribute__((availability(ios,deprecated=18.0))); void g(void) { f(); }") == ""
+	assert availability("void f(void) __attribute__((availability(ios,introduced=18.0))); void g(void) { f(); }")
+		== "t.c:1:81: f is only available on iOS 18.0 or newer"
+	assert availability("void f(void) __attribute__((availability(ios,strict,introduced=18.0))); void g(void) { f(); }")
+		== "t.c:1:88: f is unavailable: introduced in iOS 18.0"
+	// Versions compare by their numbers, a missing one 0; other platforms say nothing of this one.
+	assert availability("void f(void) __attribute__((availability(macos,deprecated=14.0.1))); void g(void) { f(); }",
+		"macos") == ""
+	assert availability("void f(void) __attribute__((availability(macos,deprecated=13_5))); void g(void) { f(); }",
+		"macos") == "t.c:1:83: f is deprecated in macOS 13_5"
+	assert availability("void f(void) __attribute__((availability(swift,unavailable), availability(maccatalyst,unavailable),"
+		+ " availability(tvos,unavailable))); void g(void) { f(); }") == ""
+}
+
+test "an unavailable or deprecated attribute makes naming the declaration an error or a warning, but not inside one that is unavailable too" {
+	assert availability("int x __attribute__((unavailable(\"gone\"))); int f(void) { return x; }", os)
+		== "t.c:1:66: x is unavailable: gone"
+	assert availability("int x __attribute__((unavailable)); int f(void) __attribute__((unavailable)); int f(void) { return x; }", os) == ""
+	assert availability("enum { A __attribute__((deprecated)), B }; int f(void) { return A + B; }", os)
+		== "t.c:1:65: A is deprecated"
+	assert availability("[[deprecated(\"use g\")]] int f(void); int g(void) __attribute__((deprecated)); int g(void) { return f(); }", os) == ""
+	assert availability("int f(void) __attribute__((deprecated(\"old\", \"g\"))); int h(void) { return f(); }", os)
+		== "t.c:1:75: f is deprecated: old"
+}
+
+test "a declaration introduced after the target's minimum version, or weak_import, is weak, its address maybe null" {
+	const m = new LLVM("t.c", 0)
+	const p = new Parser(new Lexer(new File("t.c", "int f(void) __attribute__((availability(ios,introduced=18.0)));"
+		+ " extern int x __attribute__((weak_import)); int g(void) { return &f != 0 && &x != 0 ? f() + x : 0; }")), m)
+	p.platform = "ios"
+	p.unit()
+	m.verify()
+	const ir = m.text()
+	assert has(ir, "declare extern_weak i32 @f()")
+	assert has(ir, "@x = extern_weak global")
+	assert indexOf(ir, "icmp ne ptr @f, null") > 0 && indexOf(ir, "icmp ne ptr @x, null") > 0 // not folded to true
+}
+

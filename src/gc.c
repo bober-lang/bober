@@ -99,7 +99,8 @@ typedef struct {
   int64_t olds, kept, major;  // the bytes of old objects, the dead since the last major too, those live after it, and
                               // how many make the next collection a major one
   bool minor, verifying;
-  void **bottom;  // the frame pointer of the isolate's entry, where a walk of its first fiber's frames stops
+  void **bottom;  // the frame pointer of the isolate's entry, where a walk of its first fiber's frames stops; 0 between
+                 // calls into a library (bober_call_in)
   char **gray;
   int64_t grays, grayCap;
   Id *ids;  // the young objects given an old slot, open addressed and at most half full
@@ -165,6 +166,23 @@ static void stats(void) {
 static void begin(uint32_t id, void **at) {
   h_ = (Heap){.id = id, .major = 64 << 20, .bottom = at, .lets = calloc(1, lets_size + 1)};
   if (!h_.lets) fputs("out of memory\n", stderr), exit(1);
+}
+
+/// Where a call from outside Bober begins (src/emit.bob's cExport, bober_host_step): with no Bober frames on the
+/// running thread's stack, as once a library's bober_init returned, its caller's frame becomes the bottom, which the
+/// walk of frames stops at, where the app's own frames start; what the bottom was, which bober_call_out takes. Traps
+/// on a thread that runs no Bober, whose heap is none.
+void **bober_call_in(void) {
+  if (!h_.lets) bober_trap("a call into Bober on a thread that runs no Bober, not the one of bober_init", 0, -1);
+  void **was = h_.bottom;
+  if (!was) h_.bottom = *(void ***)__builtin_frame_address(0);
+  return was;
+}
+
+/// Only the call that set the bottom clears it: a nested one may return on a fiber long after, when what it saw is no
+/// frame of the stack's any more.
+void bober_call_out(void **was) {
+  if (!was) h_.bottom = 0;
 }
 
 void bober_gc_isolate(void **at) {
@@ -661,6 +679,7 @@ static void collect(bool freezing) {
 /// Frees what the running isolate's heap holds but its pages, counting its allocations in all.
 static void drop(void) {
   free(h_.gray), free(h_.lets), free(h_.ids);
+  h_.lets = 0;  // no heap: bober_call_in traps
   pthread_mutex_lock(&page_mu);
   allocs += h_.allocs, allocated += h_.young;
   pthread_mutex_unlock(&page_mu);

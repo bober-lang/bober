@@ -4,14 +4,15 @@ import { endsWith, indexOf, startsWith } from "../../std/algo"
 import { max, min } from "../../std/math"
 import { HashMap } from "../../std/collections/hashmap"
 import { ScopedMap } from "../../std/collections/scopedmap"
-import { isAlphabetic, lbracket, percent } from "../../std/ascii"
+import { dot, isAlphabetic, lbracket, percent, underscore, zero } from "../../std/ascii"
 import { split } from "../../std/string"
 import { Backend, Block, Rmw, Unary, Value } from "../backend/backend"
 import { attrs, signature, vaList } from "../backend/abi"
 import { Gen, Val, float, global, int, mask, object } from "./gen"
 import { CError, Tok, precedence } from "./lex"
 import { character, strings } from "./literal"
-import { os } from "../target"
+import { Os } from "../../std/os"
+import { minimumOf, os } from "../target"
 import { bare, labelPrefix } from "./predef"
 import * from "./type"
 
@@ -55,6 +56,12 @@ class Attrs {
 	alias: Tok | null = null
 	/// The LLVM attributes of the function, as noreturn.
 	fn: string[] = []
+	/// What the unavailable attribute, or an availability one of the target, makes naming the declaration an error
+	/// for, as Val.unavailable says it.
+	unavailable: string | null = null
+	/// What the deprecated attribute, or an availability one of the target, warns of when the declaration is named, as
+	/// Val.caution says it.
+	caution: string | null = null
 	/// The integer mode of the mode attribute, as intMode numbers it, or 0 for none.
 	mode = 0
 	/// Whether it has the transparent_union attribute.
@@ -138,6 +145,8 @@ export class Parser {
 	common = false
 	/// Warnings, each message once, where it is first seen.
 	warnings: CError[] = []
+	/// The OS whose availability attributes apply, against its minimum version: the target's.
+	platform: Os = os
 
 	/// Reads the tokens of src, and emits into the back end b.
 	constructor(src: Tokens, b: Backend) {
@@ -475,6 +484,8 @@ export class Parser {
 			this.g.b.overridable(g.v.v) // before a use, which would take its address as nonzero
 		}
 		g.hidden = g.hidden || s.attrs.hidden || a.hidden
+		g.v.unavailable = a.unavailable ?? s.attrs.unavailable ?? g.v.unavailable
+		g.v.caution = a.caution ?? s.attrs.caution ?? g.v.caution
 		g.alias = a.alias ?? s.attrs.alias ?? g.alias
 		g.fn = [...g.fn, ...s.attrs.fn, ...a.fn]
 		this.scopes.set(name, g.v)
@@ -636,7 +647,11 @@ export class Parser {
 			case "packed": a.packed = true
 			case "gnu_inline": a.gnuInline = true
 			case "transparent_union": a.transparent = true
-			case "weak": a.weak = true
+			// weak_import is weak on a declaration: a symbol the system may lack is null where it does.
+			case "weak", "weak_import": a.weak = true
+			case "unavailable": a.unavailable = `unavailable${this.message()}`
+			case "deprecated": a.caution = `deprecated${this.message()}`
+			case "availability": this.availability(a)
 			case "alias":
 				this.expect("(")
 				a.alias = this.next()
@@ -650,7 +665,7 @@ export class Parser {
 				this.expect(")")
 				// What only checks the code, or lets it be optimized, but changes nothing it does.
 			case "const", "pure", "hot", "nothrow", "malloc", "may_alias", "format", "format_arg", "nonnull",
-				"returns_nonnull", "warn_unused_result", "deprecated", "warning", "error", "unused", "maybe_unused",
+				"returns_nonnull", "warn_unused_result", "warning", "error", "unused", "maybe_unused",
 				"nodiscard", "sentinel", "access", "leaf", "artificial", "nonstring", "alloc_size", "alloc_align",
 				"assume_aligned", "fallthrough", "no_sanitize": if (this.is("(")) {
 				this.skipParens()
@@ -681,6 +696,91 @@ export class Parser {
 			}
 		}
 		this.warnings.push(CError.at(t, msg))
+	}
+
+	/// The arguments of a deprecated or unavailable attribute, if it has them: its message, as ": message", and maybe
+	/// a replacement, left out.
+	private message(): string {
+		if (!this.eat("(")) {
+			return ""
+		}
+		const m = this.literal()
+		while (this.eat(",")) {
+			this.literal()
+		}
+		this.expect(")")
+		return if (m == "") "" else `: ${m}`
+	}
+
+	/// The string literals ahead, joined, without their quotes.
+	private literal(): string {
+		let s = ""
+		while (this.peek().kind == "string") {
+			const t = this.next().text
+			s += t.slice(1, t.length - 1)
+		}
+		return s
+	}
+
+	/// The arguments of an availability attribute, what it says of the declaration on a platform, as clang reads them:
+	/// they apply when the platform is the target's, of which iOS's simulator is iOS, against the target's minimum
+	/// version. Unavailable there, or obsoleted by the minimum, naming the declaration is an error; strict and
+	/// introduced later, too. Introduced later, it is weak, as the system it runs on may lack it, and naming it warns;
+	/// deprecated by the minimum, naming it warns.
+	private availability(a: Attrs) {
+		this.expect("(")
+		const platform = this.next().text
+		let introduced = ""
+		let deprecated = ""
+		let obsoleted = ""
+		let message = ""
+		let unavailable = false
+		let strict = false
+		while (this.eat(",")) {
+			const key = this.next().text
+			if (key == "unavailable") {
+				unavailable = true
+			} else if (key == "strict") {
+				strict = true
+			} else {
+				this.expect("=")
+				// A version, as 10.15.1 or 10_15, a string, or an environment's name.
+				const v = if (this.peek().kind == "string") this.literal() else this.next().text
+				if (key == "introduced") {
+					introduced = v
+				} else if (key == "deprecated") {
+					deprecated = v
+				} else if (key == "obsoleted") {
+					obsoleted = v
+				} else if (key == "message") {
+					message = v
+				}
+			}
+		}
+		this.expect(")")
+		const target = this.platform
+		const ours = if (target == "ios") platform == "ios"
+			else target == "macos" && (platform == "macos" || platform == "macosx")
+		if (!ours) {
+			return
+		}
+		const on = if (target == "ios") "iOS" else "macOS"
+		const minimum = minimumOf(target)
+		const why = if (message == "") "" else `: ${message}`
+		if (unavailable) {
+			a.unavailable = `unavailable on ${on}${why}`
+		} else if (obsoleted != "" && !later(obsoleted, minimum)) {
+			a.unavailable = `unavailable: obsoleted in ${on} ${obsoleted}${why}`
+		} else if (introduced != "" && later(introduced, minimum)) {
+			if (strict) {
+				a.unavailable = `unavailable: introduced in ${on} ${introduced}${why}`
+			} else {
+				a.weak = true
+				a.caution = `only available on ${on} ${introduced} or newer`
+			}
+		} else if (deprecated != "" && !later(deprecated, minimum)) {
+			a.caution = `deprecated in ${on} ${deprecated}${why}`
+		}
 	}
 
 	private skipParens() {
@@ -803,11 +903,15 @@ export class Parser {
 		let high: i64 = 0
 		while (!this.eat("}")) {
 			const constant = this.next().text
-			this.attrs(new Attrs())
+			const a = new Attrs()
+			this.attrs(a)
 			if (this.eat("=")) {
 				n = this.constant()
 			}
-			this.scopes.set(constant, int(n, fixed ?? (if (fits(n, Int)) Int else Long)))
+			const v = int(n, fixed ?? (if (fits(n, Int)) Int else Long))
+			v.unavailable = a.unavailable
+			v.caution = a.caution
+			this.scopes.set(constant, v)
 			low = min(low, n)
 			high = max(high, n)
 			n++
@@ -1759,6 +1863,7 @@ export class Parser {
 	private identifier(t: Tok, name: string): Val {
 		const d = this.scopes.get(name)
 		if (d instanceof Val) {
+			this.available(t, name, d)
 			return d
 		}
 		if (d != null) {
@@ -1780,6 +1885,23 @@ export class Parser {
 			throw CError.at(t, `undeclared ${name}`)
 		}
 		return this.implicit(name)
+	}
+
+	/// Throws if naming the declaration d is an error, as its attributes say, or warns if it warns, unless the
+	/// function it is named in is unavailable too, or warns itself, as clang lets it.
+	private available(t: Tok, name: string, d: Val) {
+		if (d.unavailable == null && d.caution == null) {
+			return
+		}
+		const within = if (this.g.f == null) null else this.globals.get(this.fname)?.v
+		const reason = d.unavailable
+		if (reason != null && within?.unavailable == null) {
+			throw CError.at(t, `${name} is ${reason}`)
+		}
+		const caution = d.caution
+		if (caution != null && within?.unavailable == null && within?.caution == null) {
+			this.warn(t, `${name} is ${caution}`)
+		}
 	}
 
 	/// A generic selection (C11 6.5.1.1): the expression associated with the type of the controlling one after
@@ -2502,4 +2624,31 @@ function numbered(at: Tok, text: string, names: string[]): string {
 		p = indexOf(text, "%", j)
 	}
 	return out + text.slice(i, text.length)
+}
+
+/// Whether the version v, as 10.15.1 or 10_15, is later than the version than; a component left out is 0.
+function later(v: string, than: string): bool {
+	const a = components(v)
+	const b = components(than)
+	for (const i of 0 ... max(a.length, b.length) - 1) {
+		const x = if (i < a.length) a[i] else 0
+		const y = if (i < b.length) b[i] else 0
+		if (x != y) {
+			return x > y
+		}
+	}
+	return false
+}
+
+/// The numbers of the version v, split at dots or underscores.
+function components(v: string): i64[] {
+	const out: i64[] = [0]
+	for (const c of v) {
+		if (c == dot || c == underscore) {
+			out.push(0)
+		} else {
+			out[out.length - 1] = out[out.length - 1] * 10 + ((c - zero) as i64)
+		}
+	}
+	return out
 }
