@@ -49,10 +49,11 @@ static void fixed(int argc, char **argv) {
 int main(int argc, char **argv) {
 	if (argc >= 3 && !strncmp(argv[2], "bober.tests.", 12)) fixed(argc, argv);
 	char path[PATH_MAX]; // absolute: the package's launcher, hardened on macOS (ci.yml), loads no relative path
-	if (argc >= 3) flock(open(argv[1], O_RDONLY | O_CLOEXEC), LOCK_SH);
+	int fd = argc < 3 ? -1 : open(argv[1], O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) flock(fd, LOCK_SH);
 	void *image = argc < 3 ? 0 : dlopen(realpath(argv[1], path) ? path : argv[1], RTLD_NOW);
-	int (*entry)(int, char **) = 0;
-	if (image) entry = (int (*)(int, char **))dlsym(image, strndup(argv[2], strcspn(argv[2], "@")));
+	int (*entry)(int, char **, int) = 0;
+	if (image) entry = (int (*)(int, char **, int))dlsym(image, strndup(argv[2], strcspn(argv[2], "@")));
 	const char *run = argc < 3 ? 0 : strrchr(argv[1], '.');
 	if (run && !strcmp(run, ".run")) {
 		remove(argv[1]);
@@ -61,5 +62,5 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "launch: %s\n", argc < 3 ? "usage: launch <image> <entry>[@<version>] args..." : dlerror());
 		return 127;
 	}
-	return entry(argc - 2, argv + 2);
+	return entry(argc - 2, argv + 2, fd);
 }

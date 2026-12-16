@@ -156,6 +156,7 @@ class Frame {
 	done: Block = 0
 	fin = -1
 	phase = "body"
+	pending: Value = 0
 
 	constructor(o: Opcode, t: i32, at: i32, height: i32, exit: Block) {
 		this.op = o
@@ -314,6 +315,7 @@ class Emitter {
 	private frames: Frame[] = []
 	/// The landing pad calls go to, 0 for none.
 	private unwind: Block = 0
+	private forwards = new HashMap[Block, [Block, Value]]()
 	private pos = -1
 	/// Top-level function decls spawned from this module, whose entry/join wrappers are defined after normal decls.
 	private spawns: i32[] = []
@@ -377,7 +379,11 @@ class Emitter {
 		b.attr(declare("trap", v, [ptr, ptr, i32]), -1, "noreturn", 0)
 		b.attr(declare("fail", v, [this.ref, ptr, i32]), -1, "noreturn", 0)
 		declare("throw", v, [i64, i64, this.ref, ptr, i32, ptr])
-		b.attr(declare("uncaught", v, [this.ref]), -1, "noreturn", 0)
+		b.attr(declare("report", v, [this.ref, ptr, i32, ptr]), -1, "noreturn", 0)
+		declare("guard", v, [ptr, i32])
+		declare("pending", ptr, [])
+		declare("discard", v, [ptr])
+		b.attr(declare("resume", v, [ptr]), -1, "noreturn", 0)
 		declare("caught", ptr, [])
 		declare("start", v, [i32, ptr, i32])
 		declare("test", v, [ptr, ptr, ptr])
@@ -709,11 +715,25 @@ class Emitter {
 	private cMain(name: string, tests: bool) {
 		const p = this.p
 		const b = this.b
-		const f = b.function(name, b.fn(this.i32, [this.i32, this.ptr]), false)
-		this.fn = f
-		this.unwind = 0
+		const args = [this.i32, this.ptr]
+		if (name != "main") {
+			args.push(this.i32)
+		}
+		const f = b.function(name, b.fn(this.i32, args), false)
+		const guard = b.function(`${name}.guard`, b.fn(this.void, [this.ptr, this.ptr]), true)
+		this.wrapping(guard)
+		b.personality(guard, this.rts.get("personality")!)
+		this.start(b.block(guard))
+		this.unwind = this.label()
+		this.call(b.fn(this.void, [this.ptr]), b.param(guard, 0), [b.param(guard, 1)])
+		b.retVoid()
+		this.boundary()
+		this.wrapping(f)
+		b.personality(f, this.rts.get("personality")!)
 		this.start(b.block(f))
 		this.rt("start", [b.param(f, 0), b.param(f, 1), b.constInt(this.i32, if (tests) 1 else 0)])
+		this.rt("guard", [guard, if (name == "main") b.constInt(this.i32, -1) else b.param(f, 2)])
+		this.unwind = this.label()
 		const initConst = b.function(`bober.init.const.${this.named}`, b.fn(this.void, []), false)
 		this.call(b.valueType(initConst), initConst, [])
 		this.rt("freeze", [], false)
@@ -738,6 +758,21 @@ class Emitter {
 			r = this.rt("tested", [])
 		}
 		b.ret(r)
+		this.boundary()
+	}
+
+	private boundary() {
+		this.start(this.unwind)
+		this.ir().landingPad(this.b.constant(this.b.constArray(this.i64, [this.i64Const(0), this.i64Const(-1)]), 8))
+		const exception = this.rt("pending", [], false)
+		const [value, site] = this.payload(exception)
+		this.unwind = this.label()
+		this.report(value, site, exception)
+		this.start(this.unwind)
+		this.unwind = 0
+		this.ir().landingPad(this.b.constZero(this.ptr))
+		this.rt("discard", [this.rt("pending", [], false)], false)
+		this.diagnostic(this.b.constZero(this.ref), site, exception)
 	}
 
 	// Functions.
@@ -1286,13 +1321,15 @@ class Emitter {
 			const f = this.frames[k]
 			if (f.op == op.Try && f.fin >= 0 && f.phase != "finally") {
 				this.final(k)
+			} else if (f.pending != 0) {
+				this.rt("discard", [f.pending], false)
 			}
 			k--
 		}
 	}
 
 	/// Emits the finally of the Try at frame k where it is left, as if in it.
-	private final(k: i32) {
+	private final(k: i32, pending: Value = 0) {
 		const frames = this.frames
 		const stack = this.stack
 		const unwind = this.unwind
@@ -1301,8 +1338,21 @@ class Emitter {
 		f.phase = "finally"
 		this.frames = frames.slice(0, k + 1)
 		this.stack = stack.slice(0, f.height)
-		this.unwind = f.outer
+		f.pending = pending
+		this.unwind = if (pending == 0) f.outer else this.label()
 		this.ops(f.fin + 1, this.code.next(f.fin))
+		if (pending != 0) {
+			const end = this.b.here()
+			const dead = this.dead
+			this.start(this.unwind)
+			this.unwind = f.outer
+			const [replacement, value] = this.pending()
+			this.rt("discard", [pending], false)
+			this.resume(replacement, value)
+			this.b.at(end)
+			this.dead = dead
+			f.pending = 0
+		}
 		f.phase = phase
 		this.frames = frames
 		this.stack = stack
@@ -1374,12 +1424,11 @@ class Emitter {
 		this.unwind = f.pad
 	}
 
-	/// The handler of what a Try's body throws: the landing pad, its test of the tag and its rethrow.
 	private catch(t: i32, local: i32) {
 		const f = this.frames[this.frames.length - 1]
 		this.jump(f.done)
 		this.start(f.pad)
-		const [caught, site] = this.landing()
+		const [exception, caught] = this.pending()
 		f.phase = "catch"
 		if (f.fin >= 0) {
 			f.pad = this.label()
@@ -1387,6 +1436,7 @@ class Emitter {
 		this.unwind = if (f.fin >= 0) f.pad else f.outer
 		this.stack = this.stack.slice(0, f.height)
 		if (t == kind.None) {
+			this.rt("discard", [exception], false)
 			return
 		}
 		const yes = this.label()
@@ -1394,8 +1444,9 @@ class Emitter {
 		const v = { v: caught, t: this.any }
 		this.condBr(this.isa(v, t), yes, no)
 		this.start(no)
-		this.raise(caught, site)
+		this.resume(exception, caught)
 		this.start(yes)
+		this.rt("discard", [exception], false)
 		this.putLocal(local, this.locals[local], v, t)
 	}
 
@@ -1404,19 +1455,79 @@ class Emitter {
 		const f = this.frames[this.frames.length - 1]
 		this.jump(f.done)
 		this.start(f.pad)
-		const [caught, site] = this.landing()
+		const [exception, caught] = this.pending()
 		this.unwind = f.outer
-		this.final(this.frames.length - 1)
-		this.raise(caught, site)
+		this.final(this.frames.length - 1, exception)
+		if (!this.dead) {
+			this.resume(exception, caught)
+		}
 		this.start(f.done)
 		f.phase = "finally"
 		this.stack = this.stack.slice(0, f.height)
 	}
 
+	private handler(): Value {
+		const tags: Value[] = []
+		let cleanup = false
+		for (const frame of this.frames) {
+			if (frame.op != op.Try) {
+				continue
+			}
+			cleanup = cleanup || frame.pending != 0 || frame.phase != "finally" && frame.fin >= 0
+			if (frame.phase == "body") {
+				const at = this.code.next(frame.at)
+				if (this.code.ops[at] == op.Catch) {
+					const t = this.code.a(at)
+					if (t == kind.None) {
+						return this.b.constZero(this.ptr)
+					}
+					for (const member of this.p.members(this.own(t))) {
+						tags.push(this.tag(member))
+					}
+				}
+			}
+		}
+		return this.b.constant(this.b.constArray(this.i64,
+			[this.i64Const(if (cleanup) 1 else 0), this.i64Const(tags.length), ...tags]), 8)
+	}
+
+	private pending(): [Value, Value] {
+		const pad = this.b.here()
+		this.ir().landingPad(this.handler())
+		let exception = this.rt("pending", [], false)
+		const forward = this.forwards.get(pad)
+		if (forward != null) {
+			const [join, slot] = forward
+			this.forwards.delete(pad)
+			this.ir().store(exception, slot, false)
+			this.jump(join)
+			this.start(join)
+			exception = this.ir().load(this.ptr, slot, false)
+		}
+		return [exception, this.ir().load(this.unionTy, exception, false)]
+	}
+
+	private resume(exception: Value, value: Value) {
+		this.ir().store(this.refOf(value), this.ir().field(this.unionTy, exception, 2), false)
+		if (this.unwind != 0) {
+			const [join, slot] = this.forwards.get(this.unwind)
+				?? put(this.forwards, this.unwind, [this.label(), this.slot(this.ptr)])
+			this.ir().store(exception, slot, false)
+			this.jump(join)
+			return
+		}
+		this.rt("resume", [exception])
+		this.ir().unreachable()
+		this.dead = true
+	}
+
 	/// The union value caught, which the exception holds, and its site, as rt.c keeps it.
 	private landing(): [Value, Value[]] {
 		this.ir().landingPad(this.b.constZero(this.ptr))
-		const p = this.rt("caught", [], false)
+		return this.payload(this.rt("caught", [], false))
+	}
+
+	private payload(p: Value): [Value, Value[]] {
 		const t = this.b.struct([this.unionTy, this.ptr, this.i32, this.ptr])
 		return [this.ir().load(this.unionTy, p, false),
 			[this.ir().load(this.ptr, this.ir().field(t, p, 1), false),
@@ -1428,8 +1539,17 @@ class Emitter {
 	/// showing it by that code.
 	private raise(u: Value, site: Value[]) {
 		this.rt("throw", [this.tagOf(u), this.bitsOf(u), this.refOf(u), ...site])
+		this.report(u, site, this.b.constZero(this.ptr))
+	}
+
+	private report(u: Value, site: Value[], exception: Value) {
 		const shown = this.call(this.b.fn(this.stringTy, [this.unionTy]), site[2], [u])
-		this.rt("uncaught", [this.refOf(this.cast({ v: shown, t: kind.String }, this.any))], false)
+		const text = this.refOf(this.cast({ v: shown, t: kind.String }, this.any))
+		this.diagnostic(text, site, exception)
+	}
+
+	private diagnostic(text: Value, site: Value[], exception: Value) {
+		this.rt("report", [text, site[0], site[1], exception], false)
 		this.ir().unreachable()
 		this.dead = true
 	}
@@ -4817,7 +4937,7 @@ const promoted = 1
 const results = 2
 /// Of src/rt.c's and src/rt.h's functions, those that may unwind: throw, and those that run bober code on the caller's
 /// stack. The others are nounwind.
-const unwinding = ["bober_throw", "bober_set_lets_init", "bober_test", "bober_subtest"]
+const unwinding = ["bober_throw", "bober_resume", "bober_set_lets_init", "bober_test", "bober_subtest"]
 /// The most types branchTag or tagIn compares a tag with one by one.
 const few = 4
 /// The bytes in its frame a C function's wrapper copies a string arg into, unless longer (cFunction).

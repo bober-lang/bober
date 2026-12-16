@@ -45,6 +45,8 @@ Every build performs whole-program [monomorphization](src/mono.bob), lowering in
 
 Garbage collection is kept behind a narrow compiler-runtime boundary so that the language does not depend on a single collection strategy and can support different GCs in theory (and delegate directly to the host collector on WasmGC and JS). Backends emit precise stack maps for root scanning and write barriers on reference stores, while objects carry no per-object header. The current native [collector](src/gc.c) is a precise, generational, moving BiBoP GC over 64 KiB size-classed pages, with out-of-band ref and mark/forwarding bitmaps, a 512-byte card-table write barrier, and read-only frozen pages for top-level `const`s. Concurrency uses uncolored call-site `async`/`await` on stackful [fibers](src/fiber.c) over `epoll`/`kqueue`.
 
+For a source-level stack trace of an uncaught throw, run `bober run -Og main.bob`. The native runtime captures return addresses only when the handler search reaches an uncaught-throw boundary, before `finally` blocks run. It resolves them from the program's DWARF line tables when reporting the error. Optimized builds show physical frames, so inlined or tail-called functions may be missing. TPDE and stripped code without line tables still report the original throw site.
+
 The compiler and [standard library](std/) are written in Bober and [bootstrapped](boot/README.md).
 
 ## Deterministic and Fast Testing

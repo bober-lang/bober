@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,17 +29,22 @@
 #ifdef __APPLE__
 #include <libproc.h>
 #endif
+#include "trace.h"
 
-typedef struct {
+typedef struct Thrown {
   struct _Unwind_Exception header;
   int64_t tag, bits;
   void *ref;
   const char *file;
   int32_t at;
   void *show;
+  struct Thrown *next, **prev;
+  Trace *trace;
+  sigjmp_buf *owner;
 } Thrown;
 /// The exception bober_personality last landed with, for bober_caught.
 static _Thread_local Thrown *caught;
+static _Thread_local Thrown *pending;
 /// Where the last throw was, for bober_uncaught: as nothing caught it, caught is not it.
 static _Thread_local const char *thrown_file;
 static _Thread_local int32_t thrown_at;
@@ -73,11 +79,20 @@ void bober_fibers_reset(void);
 static _Thread_local char msg[4096];
 static _Thread_local bool in_init;
 static void (*lets_init)(void);
+static void (*guard)(void (*)(void *), void *);
+
+void bober_guard(void (*boundary)(void (*)(void *), void *), int fd) {
+  guard = boundary;
+  trace_image = fd;
+}
+
+static void initialize(void *unused) { lets_init(); }
 
 /// Runs the top-level lets' initializers, this isolate's own.
 static void init_lets(void) {
   in_init = true;
-  lets_init();
+  if (guard) guard(initialize, 0);
+  else lets_init();
   in_init = false;
 }
 
@@ -179,19 +194,69 @@ _Noreturn void bober_fail(const uint8_t *how, const char *file, int32_t at) {
   bober_trap(what, file, at);
 }
 
+static void release_throw(Thrown *held) {
+  if (held && held->trace) free(held->trace);
+  free(held);
+}
+
 void bober_throw(int64_t tag, int64_t bits, void *ref, const char *file, int32_t at, void *show) {
   thrown_file = file, thrown_at = at;
-  free(caught), caught = 0;  // A landing pad loads what it caught at once, so the last throw's is done with.
+  release_throw(caught), caught = 0;
   Thrown *e = bober_malloc(sizeof(Thrown));
   *e = (Thrown){.tag = tag, .bits = bits, .ref = ref, .file = file, .at = at, .show = show};
   memcpy(&e->header.exception_class, "bober\0\0\0", 8);
   _Unwind_RaiseException(&e->header);
+  release_throw(e);
 }
 
-_Noreturn void bober_uncaught(const uint8_t *shown) {
-  char what[2048] = "uncaught throw: ";
-  show(what + 16, sizeof what - 16, shown);
-  bober_trap(what, thrown_file, thrown_at);
+static Thrown *exception_of(void *payload) { return (Thrown *)((char *)payload - offsetof(Thrown, tag)); }
+
+void *bober_pending(void) {
+  Thrown *held = caught;
+  caught = 0;
+  held->owner = trap_jmp;
+  held->next = pending;
+  if (pending) pending->prev = &held->next;
+  held->prev = &pending;
+  pending = held;
+  return &held->tag;
+}
+
+static Thrown *detach(void *payload) {
+  Thrown *held = exception_of(payload);
+  *held->prev = held->next;
+  if (held->next) held->next->prev = held->prev;
+  return held;
+}
+
+void bober_discard(void *payload) { release_throw(detach(payload)); }
+
+_Noreturn void bober_report(const uint8_t *shown, const char *file, int32_t at, void *payload) {
+  char what[sizeof msg] = "uncaught throw: ";
+  if (shown) show(what + 16, 2048 - 16, shown);
+  else strcpy(what + 16, "<error displaying thrown value>");
+  if (payload) {
+    append_trace(exception_of(payload)->trace, what, sizeof what);
+    bober_discard(payload);
+  }
+  bober_trap(what, file, at);
+}
+
+_Noreturn void bober_uncaught(const uint8_t *shown) { bober_report(shown, thrown_file, thrown_at, 0); }
+
+static void clear_throws(sigjmp_buf *owner) {
+  for (Thrown *held = pending, *next; held; held = next) {
+    next = held->next;
+    if (!owner || held->owner == owner) bober_discard(&held->tag);
+  }
+  release_throw(caught), caught = 0;
+}
+
+_Noreturn void bober_resume(void *payload) {
+  Thrown *held = detach(payload);
+  release_throw(caught), caught = 0;
+  _Unwind_Resume(&held->header);
+  __builtin_unreachable();
 }
 
 /// Reads a value of the language-specific data: a uleb128, or a udata4, the two encodings LLVM uses for call sites.
@@ -205,24 +270,84 @@ static uintptr_t dwarf(const uint8_t **p, uint8_t enc) {
   }
 }
 
-/// The personality routine of every emitted function: its landing pads all catch everything, so this finds the call
-/// site of the throwing instruction and lands on its pad, which takes the exception from caught.
+static int64_t signed_leb(const uint8_t **cursor) {
+  uint64_t value = 0;
+  unsigned shift = 0;
+  uint8_t byte;
+  do {
+    byte = *(*cursor)++;
+    value |= (uint64_t)(byte & 127) << shift;
+    shift += 7;
+  } while (byte & 128);
+  if ((byte & 64) && shift < 64) value |= UINT64_MAX << shift;
+  return (int64_t)value;
+}
+
+static const int64_t *filter(const uint8_t *types, uint8_t encoding, int64_t index) {
+  uintptr_t address = 0;
+  if (!encoding) memcpy(&address, types - index * sizeof address, sizeof address);
+  else if ((encoding & 0x7f) == 0x1b || (encoding & 0x7f) == 0x1c) {
+    int width = (encoding & 15) == 11 ? 4 : 8;
+    const uint8_t *slot = types - index * width;
+    int64_t offset = 0;
+    memcpy(&offset, slot, width);
+    if (width == 4) offset = (int32_t)offset;
+    if (offset) address = (uintptr_t)slot + offset;
+  } else bober_trap("unknown exception type encoding", "rt.c", -1);
+  if (address && (encoding & 0x80)) memcpy(&address, (const void *)address, sizeof address);
+  return (const int64_t *)address;
+}
+
 _Unwind_Reason_Code bober_personality(int version, _Unwind_Action actions, uint64_t class, struct _Unwind_Exception *e,
                                      struct _Unwind_Context *ctx) {
   const uint8_t *p = (const uint8_t *)_Unwind_GetLanguageSpecificData(ctx);
   if (!p || memcmp(&e->exception_class, "bober\0\0\0", 8)) return _URC_CONTINUE_UNWIND;
   uintptr_t start = _Unwind_GetRegionStart(ctx), ip = _Unwind_GetIP(ctx) - 1;
   if (*p++ != 0xff) bober_trap("landing pads not relative to the function", "rt.c", -1);  // LLVM split the function
-  if (*p++ != 0xff) dwarf(&p, 0x01);  // skip the type table
+  uint8_t encoding = *p++;
+  const uint8_t *types = 0;
+  if (encoding != 0xff) {
+    uintptr_t offset = dwarf(&p, 0x01);
+    types = p + offset;
+  }
   uint8_t enc = *p++;
-  const uint8_t *end = p + dwarf(&p, 0x01);
+  uintptr_t length = dwarf(&p, 0x01);
+  const uint8_t *end = p + length;
   while (p < end) {
     uintptr_t at = start + dwarf(&p, enc), len = dwarf(&p, enc), pad = dwarf(&p, enc);
-    dwarf(&p, 0x01);
+    uintptr_t action = dwarf(&p, 0x01);
     if (ip < at) break;
     if (ip >= at + len) continue;
     if (!pad) break;
-    if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
+    bool search = actions & _UA_SEARCH_PHASE;
+    bool cleanup = !action, handles = false;
+    if (action && !(actions & _UA_HANDLER_FRAME)) {
+      const uint8_t *record = end + action - 1;
+      for (;;) {
+        int64_t index = signed_leb(&record);
+        const uint8_t *link = record;
+        int64_t next = signed_leb(&record);
+        if (!index) cleanup = true;
+        else if (index > 0) {
+          const int64_t *tags = filter(types, encoding, index);
+          if (!tags) handles = true;
+          else {
+            cleanup |= tags[0] != 0;
+            if (search && tags[1] == -1) {
+              ((Thrown *)e)->trace = capture_trace(ip);
+              handles = true;
+            } else if (search) {
+              for (int64_t member = 0; member < tags[1]; member++)
+                if (tags[member + 2] == ((Thrown *)e)->tag) { handles = true; break; }
+            }
+          }
+        }
+        if ((search ? handles : cleanup) || !next) break;
+        record = link + next;
+      }
+    }
+    if (search) return handles ? _URC_HANDLER_FOUND : _URC_CONTINUE_UNWIND;
+    if (!(actions & _UA_HANDLER_FRAME) && !cleanup) break;
     caught = (Thrown *)e;
     _Unwind_SetIP(ctx, start + pad);
     return _URC_INSTALL_CONTEXT;
@@ -430,8 +555,15 @@ static void run(const char *name, void (*f)(void *), void *env) {
   int64_t t = bober_mono();
   uint64_t s = seed;
   level = &l, trap_jmp = &here, bober_io_subtest(1);
-  if (sigsetjmp(here, 1)) bober_spawn_finish(), bober_fibers_reset(), end(&l, true);
-  else f(env), end(&l, false);
+  if (sigsetjmp(here, 1)) {
+    bober_spawn_finish(), bober_fibers_reset(), end(&l, true);
+    if (up) clear_throws(&here);
+  } else {
+    if (guard) guard(f, env);
+    else f(env);
+    end(&l, false);
+  }
+  if (!up) clear_throws(0);
   trap_jmp = up, level = l.up, seed = s, bober_io_subtest(0);
   __atomic_store_n(&bober_logical, t, __ATOMIC_RELAXED);
   if (helper && level == &all) {
@@ -833,7 +965,7 @@ static void *isolate_main(void *arg) {
   }
   free(in_args);
   trap_jmp = 0;
-  free(caught), caught = 0;
+  clear_throws(0);
   bober_fibers_reset();
   bober_spawn_finish();
   bober_io_finish();

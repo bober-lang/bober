@@ -427,6 +427,11 @@ function main(): u8 {
 `) == "3\nexit 42\n"
 }
 
+function thrown(output: string, frames: string): string {
+	const plain = output + "exit 1\n"
+	return if (os == "linux") output + frames + "exit 1\nper unit:\n" + plain else plain
+}
+
 test "throw, catch and finally" {
 	assert run("try",
 		`function fail(n: i32): i32 { throw n }
@@ -467,18 +472,104 @@ function main(): u8 {
 	throw 7 as i64
 }
 `)
-		== `inner finally
+		== thrown(`inner finally
 boom
 42
 finally on return
 1
 finally on break
 ${dir()}/try.bob:36:2: trap: uncaught throw: 7
-exit 1
-`
+`, `  at main (${dir()}/try.bob:36:2)\n`)
+}
+
+test "unwinding preserves a thrown ref across nested throws, parked cleanups and a collection" {
+	assert run("cleanup",
+		`import { bober_park, bober_self, bober_wake } from "../../src/rt.h"
+
+class Problem {
+	value: i32
+	constructor(value: i32) { this.value = value }
+}
+
+function fail(value: i32): i32 {
+	try {
+		throw new Problem(value)
+	} catch (wrong: string) {
+		return 0
+	} finally {
+		bober_wake(bober_self())
+		bober_park()
+		try {
+			throw "nested"
+		} catch (nested: string) {
+			assert nested == "nested"
+		}
+	}
+}
+
+function main(): u8 {
+	const jobs = [async fail(11), async fail(22)]
+	let held: u8[][] = []
+	for (const index of 1 ... 40) {
+		held = [new u8[](1 << 20)]
+	}
+	assert held[0].length == 1 << 20
+	for (const job of jobs) {
+		try {
+			print(await job)
+		} catch (problem: Problem) {
+			print(problem.value)
+		}
+	}
+	return 0
+}
+`) == "11\n22\nexit 0\n"
+}
+
+test "an uncaught throw preserves its LLVM stack through allocating and throwing cleanups" {
+	assert run("unhandled",
+		`function fail() { throw "original" }
+
+function cleanup() {
+	try {
+		fail()
+	} catch (wrong: i32) {
+		print(wrong)
+	} finally {
+		try { throw 7 } catch (nested: i32) { print(nested) }
+		assert new u8[](1 << 20).length == 1 << 20
+	}
+}
+
+function main() {
+	try { cleanup() } finally { print("outer") }
+}
+`) == thrown(`7
+outer
+${dir()}/unhandled.bob:1:19: trap: uncaught throw: original
+`, `  at fail (${dir()}/unhandled.bob:1:19)
+  at cleanup (${dir()}/unhandled.bob:5:7)
+  at main (${dir()}/unhandled.bob:15:15)
+`)
+}
+
+test "a replacement throw reports its own stack, not the one its finally interrupted" {
+	assert run("replaced",
+		`function fail() { throw "original" }
+function replace() { throw 12 }
+
+function main() {
+	try { fail() } finally { replace() }
+}
+`) == thrown(`${dir()}/replaced.bob:2:22: trap: uncaught throw: 12\n`,
+		`  at replace (${dir()}/replaced.bob:2:22)
+  at main (${dir()}/replaced.bob:5:34)
+`)
 }
 
 test "tests and traps at their source position, the values in a failed assert, a helper's call in the test" {
+	const frame = (name: string, pos: string) => if (os == "linux") `\\n  at ${name} (${dir()}/asserts.bob:${pos})` else ""
+	const wait = if (os == "linux") "\\n  at wait[i32] (builtin/fiber.bob:89:10)" else ""
 	assert startsWith(run("asserts",
 		`test "yes" { print("hidden") }
 
@@ -493,7 +584,7 @@ test "subtests" {
 			test "odd" { assert i % 2 == 1 }
 		}
 	}
-	test "throws" { throw "seven" }
+	test "throws" { try { throw "seven" } finally { print("cleanup") } }
 	assert 0 > 1
 }
 
@@ -546,14 +637,14 @@ test "overflow" { assert deep(0) == 0 }
 `, "", true),
 		[`{"yes":"ok","no":"shown\\n${dir()}/asserts.bob:5:2: trap: assert failed: 1 == 2"`,
 			`"subtests":{"1":"ok","2":{"odd":"${dir()}/asserts.bob:11:17: trap: assert failed: i % 2 == 1\\n  i % 2: 0\\n  i: 2"},"3":"ok"`,
-			`"throws":"${dir()}/asserts.bob:14:18: trap: uncaught throw: seven"`,
-			`"trap":"${dir()}/asserts.bob:15:2: trap: assert failed: 0 > 1"}`,
+			`"throws":"cleanup\\n${dir()}/asserts.bob:14:24: trap: uncaught throw: seven${frame("test subtests.1", "14:24")}"`,
+			`"trap":"cleanup\\n${dir()}/asserts.bob:15:2: trap: assert failed: 0 > 1"}`,
 			`"helper":"${dir()}/asserts.bob:18:25: trap: assert failed: n % 2 == 0 (called at ${dir()}/asserts.bob:22)\\n  n % 2: 1\\n  n: 3"`,
 			`"neither":"${dir()}/asserts.bob:25:18: trap: assert failed: 1 > 2 || 3 < 2"`,
 			`"optional":"${dir()}/asserts.bob:29:2: trap: assert failed: xs?.at(0) == 1\\n  xs: null"`,
 			`"lines":"${dir()}/asserts.bob:33:2: trap: assert failed: \`a …\\n  …\\n    d\\n    e\\n  - f\\n  + F"`,
-			`"rethrown":"${dir()}/asserts.bob:46:25: trap: uncaught throw: first (called at ${dir()}/asserts.bob:54)"`,
-			`"valued":"${dir()}/asserts.bob:59:17: trap: uncaught throw: {\\"n\\": 1}"`,
+			`"rethrown":"${dir()}/asserts.bob:46:25: trap: uncaught throw: first (called at ${dir()}/asserts.bob:54)${wait}${frame("test rethrown", "54:2")}"`,
+			`"valued":"${dir()}/asserts.bob:59:17: trap: uncaught throw: {\\"n\\": 1}${frame("test valued", "59:17")}"`,
 			`"overflow":"trap: stack overflow\\nexit 1"}\n`].join(","))
 }
 
@@ -990,5 +1081,23 @@ function main() {
 	for (const v of ["ps", "extra", "p", "probe"]) {
 		const id = split(lines.find(l => indexOf(l, `DILocalVariable(name: "${v}"`) > 0)!, " ")[0]
 		assert lines.some(l => relocated.some(r => indexOf(l, `#dbg_value(ptr addrspace(1) ${r}, ${id},`) > 0))
+	}
+}
+
+test "a throw while displaying an uncaught value stays inside the test boundary" {
+	const output = run("display",
+		`class Inner { toString(): string { throw "nested" } }
+class Outer { field = new Inner() }
+function fail() { throw new Outer() }
+test "outer" {
+	test "display" { fail() }
+	test "cleanup" { try { throw "lost" } finally { assert false } }
+	test "after" { assert true }
+}
+`, "", true)
+	for (const result of split(output, "per unit:\n")) {
+		assert indexOf(result, `${dir()}/display.bob:3:19: trap: uncaught throw: <error displaying thrown value>`) >= 0
+		assert indexOf(result, `"cleanup":"${dir()}/display.bob:6:`) >= 0
+		assert indexOf(result, `"after":"ok"`) >= 0 && endsWith(result, "exit 1\n")
 	}
 }
