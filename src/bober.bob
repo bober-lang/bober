@@ -28,7 +28,7 @@ import { isDigit, isLower } from "../std/ascii"
 import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
-import { arch, cross, host, os, targetName } from "./target"
+import { apple, arch, cross, host, os, targetName } from "./target"
 import { codePoint, lower as lowercase, replace, split, trim, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -49,10 +49,10 @@ import { bober_lldb, bober_lldb_dap, bober_lldb_server } from "./backend/llvm/ll
 import { LLVM, options, shutdown, triple } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched } from "./lift"
-import { members } from "./link/ar"
+import { archive as appleArchive, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
 import { elf } from "./link/elf"
-import { macho, named } from "./link/macho"
+import { defines, macho, named } from "./link/macho"
 import { pe } from "./link/pe"
 import { x64 } from "./link/x64"
 import { Bytes, le, store, u } from "./link/bytes"
@@ -249,7 +249,7 @@ function usage(c: Command | null, verbose: bool): string {
 /// The machine and the format of the images src/link writes for the target; TPDE's objects are ELF everywhere.
 export const machine = if (arch == "arm64") arm64 else x64
 const mac = os == "macos"
-export const format = if (mac) macho else if (os == "windows") pe else elf
+export const format = if (apple) macho else if (os == "windows") pe else elf
 
 /// Links the objects and linker options args into the executable out by bobcc's link, with libc++ for C++ libraries:
 /// folding identical code, on ELF with a build ID (compilerId) and each segment at the same distance from its offset in
@@ -276,7 +276,7 @@ const rooted = (p: string) => under(fromCString(getcwd(0, 0)), p)
 export const toolchain = (c: CLib, cwd: string) => `set(CMAKE_C_COMPILER_TARGET ${triple})
 set(CMAKE_CXX_COMPILER_TARGET ${triple})
 set(CMAKE_ASM_COMPILER_TARGET ${triple})
-${if (os == "macos") `set(CMAKE_OSX_SYSROOT "${sysroot}")` else `set(CMAKE_SYSROOT "${under(cwd, sysroot)}")
+${if (apple) `set(CMAKE_OSX_SYSROOT "${sysroot}")` else `set(CMAKE_SYSROOT "${under(cwd, sysroot)}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`}
 find_program(CCACHE ccache)
 if(CCACHE)
@@ -316,16 +316,21 @@ function main(): u8 {
 	const crosses = c instanceof CompileUnit
 		&& ["x86_64-linux", "arm64-linux", "x86_64-macos", "arm64-macos", "arm64-ios", "arm64-ios-simulator"]
 			.includes(target)
-		|| c instanceof Run && c.compile.release && exists(join(root, "build", target, "musl"))
+		|| c instanceof Run && c.compile.release && (exists(join(root, "build", target, "musl"))
+			|| ["arm64-ios", "arm64-ios-simulator"].includes(target) && !packaged())
 	if (target != "" && !crosses) {
-		print(`bober: -target is of compile-unit, as x86_64-linux, or of run -release in bober's checkout, whose`
-			+ ` build/${target}/musl holds its C library`)
+		print(`bober: -target is of compile-unit, as x86_64-linux, or of run -release in bober's checkout: of iOS, or`
+			+ ` of a target whose build/${target}/musl holds its C library`)
 		return 2
 	}
 	if (target != cross) {
 		setenv("BOBER_TARGET", target, 1) // which the target's consts take as bober starts (src/target.bob)
 		chdir(here ?? ".")
 		exec([process.executable(), ...argv])
+	}
+	if (c instanceof Run && os == "ios" && !exists(sysroot)) {
+		print(`bober: no iOS SDK at ${sysroot}: install Xcode, or set DEVELOPER_DIR to its Contents/Developer`)
+		return 2
 	}
 	if (c instanceof Builds) {
 		bober_reserve(512 << 20) // a build of little, as of one module edited, ends before it would collect
@@ -1083,7 +1088,8 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 			throw e
 		}
 		const [at, version] = made
-		const command = if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests))]
+		const command = if (f.release && os == "ios") [rooted(library(p, ms, linking(), at, main))]
+			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests))]
 			else [...(if (mac) [] else [rooted(`${sysroot}/usr/lib/libc.so`)]),
 				// at -Og on macOS its own, as the packaged one, hardened, lets no debugger attach
 				rooted(if (!packaged()) launcher(shared) else if (f.Og && mac) launcher(dir)
@@ -2080,7 +2086,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	const cxxs: string[] = if (cxx) [`${lib}/libc++.a`, `${lib}/libc++abi.a`] else []
 	const archives: string[] = []
 	for (const f of if (c.release) []
-		else [...files, ...(if (mac) [] else [...cxxs, `${lib}/libunwind.a`, `${lib}/libclang_rt.builtins.a`])]) {
+		else [...files, ...(if (apple) [] else [...cxxs, `${lib}/libunwind.a`, `${lib}/libclang_rt.builtins.a`])]) {
 		// An object's unit, as one that stands for an archive, is named by its file's time and size.
 		const info = stat(f)
 		const name = `${f}@${info.modified}.${info.size}`
@@ -2358,16 +2364,22 @@ function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool
 	}
 }
 
-/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: on macOS
-/// a text stub of the SDK's, named by its install name; of C, C++ and what lldb needs, loaded if the image binds in it.
+/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: on
+/// Apple's a text stub of the SDK's, named by its install name; of C, C++ and, on macOS, what lldb needs, loaded if the
+/// image binds in it.
 function libraries(l: Linker) {
-	const dylibs = ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A", "libcompression"]
-	const frameworks = ["CoreFoundation", "Foundation", "CoreServices", "Security"]
-	for (const f of if (mac) [...dylibs.map(n => `usr/lib/${n}.tbd`),
+	// On iOS of C and C++ only, as lldb runs on macOS.
+	const dylibs = ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A"]
+	const frameworks: string[] = []
+	if (mac) {
+		dylibs.push("libcompression")
+		frameworks.push(...["CoreFoundation", "Foundation", "CoreServices", "Security"])
+	}
+	for (const f of if (apple) [...dylibs.map(n => `usr/lib/${n}.tbd`),
 		...frameworks.map(f => `System/Library/Frameworks/${f}.framework/${f}.tbd`)] else ["usr/lib/libc.so"]) {
 		const bytes = mapFile(`${sysroot}/${f}`)
 		const at = indexOf(bytes, "install-name:") + 13
-		const name = if (mac) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else "libc.so"
+		const name = if (apple) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else "libc.so"
 		l.library(name, format.exports(`${sysroot}/${f}`, bytes))
 	}
 }
@@ -2379,7 +2391,7 @@ function lazy(l: Linker, archives: string[]) {
 		const all: [string[], () => Object throws CompileError][] = []
 		for (const f of archives) {
 			for (const [member, b, names] of members(f, mapFile(f))) {
-				all.push([if (mac) names.map(named) else names, () => format.read(member, b, l.sink)])
+				all.push([if (apple) names.map(named) else names, () => format.read(member, b, l.sink)])
 			}
 		}
 		return all
@@ -2762,6 +2774,50 @@ function executable(p: Program, mains: i32[], files: string[], at: string, main:
 	remove(at)
 	ld([...objects, ...files], exe)
 	return exe
+}
+
+/// The static library of main, a release build's for iOS, build/<target>/<name>.a, of the program of mains of p, whose
+/// app owns main: of the object file that the image at, removed once read, holds of each of its modules, as executable
+/// links, of the objects of what links links and the members of its archives, and of an object of bober_init
+/// (src/rt.h), which calls main's entry, which returns once main did, and ends the call into Bober it began.
+function library(p: Program, mains: i32[], links: [string[], bool], at: string, main: string): string {
+	const [files, cxx] = links
+	if (cxx) {
+		throw new CompileError(`${main}: an iOS library of C++ libraries is not yet built`)
+	}
+	const out = `${dir}/${name(main)}.a`
+	const b = new LLVM(out)
+	const f = b.function("bober_init", b.fn(b.int(32), [b.int(32), b.ptr()]), false)
+	b.at(b.block(f))
+	const start = b.fn(b.int(32), [b.int(32), b.ptr(), b.int(32)])
+	const status = b.call(start, b.function(entry(p, p.module(normal(main)), false), start, false),
+		[b.param(f, 0), b.param(f, 1), b.constInt(b.int(32), -1)])
+	const end = b.fn(b.void(), [b.ptr()])
+	b.call(end, b.function("bober_call_out", end, false), [b.constZero(b.ptr())])
+	b.ret(status)
+	b.emit(`${out}.init.o`, false)
+	const objects: [string, string][] = [["init.o", mapFile(`${out}.init.o`)]]
+	remove(`${out}.init.o`)
+	const l = new Linker(machine, format, new Bytes(mapFile(at)))
+	for (const m of program(p, mains)) {
+		objects.push([`${name(main)}.${m}.o`, l.sections("bober_obj", `${p.modules[m].path}^R`)[0]])
+	}
+	remove(at)
+	for (const file of files) {
+		if (!endsWith(file, ".a")) {
+			objects.push([base(file), mapFile(file)])
+			continue
+		}
+		for (const [member, bytes, _] of members(file, mapFile(file))) {
+			objects.push([member, bytes])
+		}
+	}
+	const archived: [string, string, string[]][] = []
+	for (const [member, bytes] of objects) {
+		archived.push([member, bytes, defines(member, bytes)])
+	}
+	save(out, appleArchive(archived))
+	return out
 }
 
 /// The symbol of mark h (src/bc/file.bob's Abi.marks): ~, or ~~ of one derived, and its bytes in base64url, which unit
