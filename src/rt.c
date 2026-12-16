@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -27,7 +26,9 @@
 #include <unistd.h>
 #include <unwind.h>
 #ifdef __APPLE__
-#include <libproc.h>
+#include <mach/mach.h>
+#else
+#include <sys/random.h>
 #endif
 #include "trace.h"
 
@@ -53,6 +54,17 @@ static int argc_;
 static char **argv_;
 static bool tests;
 static _Thread_local uint64_t seed;  // random's state
+
+/// Fills p's n bytes from the system's random source; 0, or -errno. Apple's arc4random_buf, on macOS and iOS alike, has
+/// no limit and cannot fail; getentropy takes 256 bytes at a time.
+static long entropy(void *p, long n) {
+#ifdef __APPLE__
+  arc4random_buf(p, n);
+#else
+  for (long i = 0; i < n; i += 256) if (getentropy((char *)p + i, n - i < 256 ? n - i : 256)) return -errno;
+#endif
+  return 0;
+}
 
 // In tests, now starts when Obergefell v. Hodges made same-sex marriage a right in all of the US, and random is seeded
 // with the day Stonewall began.
@@ -398,7 +410,9 @@ static void unhold(void) {
 void *bober_caught(void) { return &caught->tag; }
 
 void bober_start(int argc, char **argv, int32_t tested) {
-  in_init = true;
+  static bool started;
+  if (started) bober_trap("bober_init called twice", 0, -1);
+  started = in_init = true;
   bober_gc_start(*(void ***)__builtin_frame_address(0));  // the frame pointer of the entry, which calls this
   bober_fibers_init();
   argc_ = argc, argv_ = argv, tests = tested;
@@ -412,7 +426,7 @@ void bober_start(int argc, char **argv, int32_t tested) {
     if (!j || sscanf(j, "%d %d", jobs, jobs + 1) != 2) pool(jobs, 0);
     held = take(true), atexit(unhold);
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_PASSED");  // not for the programs tests run
-  } else getentropy(&seed, sizeof seed);
+  } else entropy(&seed, sizeof seed);
   home = getenv("BOBER_HOME") ? strdup(getenv("BOBER_HOME")) : 0;
   unsetenv("BOBER_HOME");  // not for the programs it runs
   signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
@@ -446,7 +460,7 @@ static void add(Level *l, const char *s, size_t n, bool esc) {
   for (size_t i = 0; i < n; i++) {
     unsigned char c = s[i];
     if (esc && (c == '"' || c == '\\')) *p++ = '\\';
-    if (esc && c < 0x20) p += sprintf(p, c == '\n' ? "\\n" : c == '\t' ? "\\t" : "\\u%04x", c);
+    if (esc && c < 0x20) p += snprintf(p, 7, c == '\n' ? "\\n" : c == '\t' ? "\\t" : "\\u%04x", c);
     else *p++ = c;
   }
   l->n = p - l->kids;
@@ -501,8 +515,12 @@ static long next, from, to;  // the next subtest of the test, and those this pro
 /// would stay so in the fork, as LLVM's threads' may.
 static int threads(void) {
 #ifdef __APPLE__
-  struct proc_taskinfo t;
-  return proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &t, sizeof t) == sizeof t ? t.pti_threadnum : 0;
+  thread_act_array_t list;
+  mach_msg_type_number_t n;
+  if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return 0;
+  for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), list[i]);
+  vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
+  return n;
 #else
   char b[4096], *p;
   int fd = open("/proc/self/status", O_RDONLY);
@@ -736,7 +754,7 @@ uint64_t bober_random(void) {
 
 long bober_entropy(unsigned char *p, long n) {
   if (tests) for (long i = 0; i < n; i++) p[i] = bober_random();
-  else for (long i = 0; i < n; i += 256) if (getentropy(p + i, n - i < 256 ? n - i : 256)) return -errno;
+  else return entropy(p, n);
   return 0;
 }
 
@@ -931,7 +949,7 @@ static void *isolate_main(void *arg) {
   bober_fibers_init();
   bober_io_spawned(s->level);
   if (tests) seed = STONEWALL;
-  else getentropy(&seed, sizeof seed);
+  else entropy(&seed, sizeof seed);
 
   int status = 1;
   sigjmp_buf here;

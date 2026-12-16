@@ -703,9 +703,10 @@ long bober_io_readlink(const char *path, void *buf, unsigned long n) {
 long bober_io_exe(char *buf) {
   bober_taint();
 #ifdef __APPLE__
-  int proc_pidpath(int pid, void *buf, uint32_t size);  // of <libproc.h>: rooted, wherever the program is by now
-  char path[PATH_MAX];
-  if (proc_pidpath(getpid(), path, sizeof path) <= 0) return result(-1);
+  const char *_dyld_get_image_name(uint32_t);  // of <mach-o/dyld.h>
+  // The program's as dyld started it, rooted, on macOS and iOS alike: not where it was moved to since.
+  const char *path = _dyld_get_image_name(0);
+  if (!path) return result(-1);
 #else
   const char *path = "/proc/self/exe";
 #endif

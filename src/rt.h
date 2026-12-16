@@ -3,8 +3,10 @@
 
 #include <stdint.h>
 
-/// The operating system and CPU this is built for, as std/os names them.
-#if defined(__APPLE__)
+/// The operating system and CPU this is built for, as std/os names them: iOS's simulator is iOS.
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+#define BOBER_OS "ios"
+#elif defined(__APPLE__)
 #define BOBER_OS "macos"
 #elif defined(__FreeBSD__)
 #define BOBER_OS "freebsd"
@@ -137,9 +139,20 @@ void bober_wake_signaled(uint64_t f);
 /// then, as nothing else takes turns from it.
 void bober_yield(int8_t nice);
 
-// A native event loop called from main can drive this isolate on its first fiber. Call all four functions on that
-// fiber. A callback may start async work but must not park. A nested async call still starts eagerly; when the child
-// parks, yields or finishes, the host gets control before the parent continues.
+// A native event loop called from main, or an app's after bober_init returned, can drive this isolate on its first
+// fiber. Call all four functions on that fiber. A callback may start async work but must not park. A nested async call
+// still starts eagerly; when the child parks, yields or finishes, the host gets control before the parent continues.
+
+/// A library's start, which an app that owns main calls once, on the thread that will call into Bober: it starts the
+/// runtime, initializes the top-level consts and lets and runs main if the program has one, returning its status, else
+/// 0. Every export (@C) and these four may then be called on that thread, from any depth; a throw an export does not
+/// catch traps, and a call on another thread does, as does a second bober_init. Async work main or an export started
+/// runs only as the app steps it, once it opened the host loop; an export the app calls that parks blocks the app
+/// till it is woken, or traps if hosted.
+int bober_init(int argc, char **argv);
+/// Where a call from outside Bober begins on the running thread, and ends, given what bober_call_in gave (src/gc.c).
+void **bober_call_in(void);
+void bober_call_out(void **was);
 
 /// Enters hosted mode and returns a borrowed descriptor. Watch it for readability; never read or close it.
 /// Opening twice, from another fiber or under logical test time traps.
