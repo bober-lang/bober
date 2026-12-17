@@ -77,6 +77,7 @@ static _Thread_local int32_t testAt;        // where in it the statement running
 static int cap = -1, saved[2] = {1, 2};  // in tests, the file the output and errors go to, and where they went
 static const char *tmp;  // in tests, the directory in which each gets one of its own, by number, if any: BOBER_TMP
 static const char *plan; // in declaration order, skip, pass or run each test (passing in src/bober.bob)
+static bool explain_cache;  // report why a test was tainted in place of null
 static char *home;       // the directory the paths of modules are relative to, if not the one it runs in: BOBER_HOME
 /// What src/io.c knows of the tests: the running one's directory, the files they read and whether they are tainted.
 extern char bober_tmp[], *bober_reads;
@@ -423,6 +424,8 @@ void bober_start(int argc, char **argv, int32_t tested) {
     dup2(cap, 1), dup2(cap, 2);
     tmp = getenv("BOBER_TMP") ? realpath(getenv("BOBER_TMP"), 0) : 0;
     plan = getenv("BOBER_TEST_PLAN") ? strdup(getenv("BOBER_TEST_PLAN")) : 0;
+    explain_cache = getenv("BOBER_EXPLAIN_CACHE") != 0;
+    unsetenv("BOBER_EXPLAIN_CACHE");
     const char *j = getenv("BOBER_JOBS");
     if (!j || sscanf(j, "%d %d", jobs, jobs + 1) != 2) pool(jobs, 0);
     held = take(true), atexit(unhold);
@@ -662,8 +665,12 @@ static void spawn(Child *c) {
   _exit(all.failed);
 }
 
-/// Adds the n bytes of paths at p, each ended by a NUL, to l as a JSON array, or the reason if tainted.
+/// Adds the n bytes of paths at p, each ended by a NUL, to l as a JSON array, or null if tainted unless explained.
 static void paths(Level *l, const char *p, long n, int tainted) {
+  if (tainted && !explain_cache) {
+    raw(l, "null");
+    return;
+  }
   if (tainted) {
     const char *why = bober_taint_reason(tainted);
     raw(l, "\""), add(l, why, strlen(why), true), raw(l, "\"");
@@ -728,7 +735,7 @@ void bober_subtest(const char *name, uint64_t f) { run(name, *(void (**)(void *)
 void bober_mark(int32_t at) { testAt = at; }
 
 /// Prints the report of the tests, a JSON object of their entries, in their order, a line of the files each that ran
-/// read, a JSON object of arrays, a reason string if tainted (src/io.c), null if it crashed, and a line of
+/// read, a JSON object of arrays, null if tainted or crashed, or the taint reason with -explain-cache, and a line of
 /// those the module's initialization read, which each depends on too; whether one failed.
 int32_t bober_tested(void) {
   Level reads = {0};
