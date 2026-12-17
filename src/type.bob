@@ -71,7 +71,7 @@ export class Type {
 	fallback: Type | null = null
 	/// Of a distinct type ([Type aliases]), its base's copy: the class standing for its alias, of its args.
 	alias: Type | null = null
-	/// A function's errors, those its type lists, in a union's order ([Function types]).
+	/// A function's or future's errors, those its type lists, in a union's order ([Function types]).
 	errors: Type[] | null = null
 	/// This without the errors its function types list, once asked for (bare).
 	bare: Type | null = null
@@ -292,7 +292,7 @@ export class Type {
 			case "literal": return s.base!.fits(t)
 			case "int": return t.kind == "int" && (s.n == 0 || t.n > s.n && (t.signed || !s.signed))
 			case "float": return t.kind == "float" && (s.n == 0 || t.n > s.n)
-			case "async": return t.kind == "async" && s.base!.fits(t.base!)
+			case "async": return t.kind == "async" && s.base!.fits(t.base!) && s.errorsFit(t)
 			case "array": return t.kind == "array" && s.params![0].fits(t.params![0]) && (s.isLoose() || s != plain(s))
 			case "fixed": return t.kind == "fixed" && s.n == t.n && s.isLoose() && s.base!.fits(t.base!)
 			case "tuple":
@@ -316,7 +316,7 @@ export class Type {
 					|| s.n > t.n
 					|| s.rest != t.rest
 					|| r != null && t.base != null && !r.fits(t.base!)
-					|| strict && !(s.errors ?? noTypes).every(e => (t.errors ?? noTypes).some(x => e.fits(x)))) {
+					|| !s.errorsFit(t)) {
 					return false
 				}
 				for (const i of 0 ... ts.length - 1) {
@@ -329,6 +329,11 @@ export class Type {
 				&& fitsRecursive(s, t)
 		}
 		return false
+	}
+
+	private errorsFit(target: Type): bool {
+		return !strict
+			|| (this.errors ?? noTypes).every(error => (target.errors ?? noTypes).some(listed => error.fits(listed)))
 	}
 
 	/// Whether a value of this fits t with the errors of function types counted: each fits one the target's lists, and
@@ -350,6 +355,8 @@ export class Type {
 		if (t != null && this.kind == "function" && b.kind == "function") {
 			return Type.function(t.types ?? noTypes, t.base, t.n, t.rest, t.params ?? noTypes,
 				[...this.errors ?? noTypes, ...b.errors ?? noTypes])
+		} else if (t != null && this.kind == "async" && b.kind == "async") {
+			return Type.async(t.base!, [...this.errors ?? noTypes, ...b.errors ?? noTypes])
 		} else if (t != null) {
 			return t
 		}
@@ -383,7 +390,7 @@ export class Type {
 		}
 		switch (this.kind) {
 			case "literal", "fixed": return [this.base!, ...this.params ?? noTypes]
-			case "async": return [this.base!]
+			case "async": return [this.base!, ...this.errors ?? noTypes]
 			case "tuple", "union": return this.types ?? noTypes
 			case "function":
 				const ts = this.types ?? noTypes
@@ -405,7 +412,7 @@ export class Type {
 			case "array": return Type.array(f(this.params![0]))
 			case "fixed": return if (this.params == null) Type.fixed(f(this.base!), this.n)
 				else Type.sized(f(this.base!), f(this.params![0]))
-			case "async": return Type.async(f(this.base!))
+			case "async": return Type.async(f(this.base!), (this.errors ?? noTypes).map(f))
 			case "literal": return if (this.params == null) this
 				else Type.literal("", this.base!, [f(this.params![0])])
 			case "tuple": return Type.tuple((this.types ?? noTypes).map(f), this.rest)
@@ -570,6 +577,10 @@ export class Type {
 				if (open.length == 1 && rest.length > 0) {
 					open[0].unify(Type.union(rest), params, found)
 				}
+			case "async": if (v.kind == "async") {
+				this.base!.unify(v.base!, params, found)
+				this.unifyErrors(v, params, found)
+			}
 			case "function": if (v.kind == "param" && v.text == "methods" && v.base?.kind == "function") {
 				this.unify(v.base!, params, found)
 			} else if (perInstance(v)) {
@@ -597,14 +608,7 @@ export class Type {
 				if (v.base != null) {
 					this.base!.unify(v.base, params, found)
 				}
-				// the one param among its errors as those of v it does not list otherwise
-				const es = this.errors ?? noTypes
-				const open = es.filter(e => params.includes(e))
-				if (open.length == 1) {
-					const i = params.indexOf(open[0])
-					const rest = (v.errors ?? noTypes).filter(e => !es.some(x => x != open[0] && e.fits(x)))
-					found[i] = Type.union([found[i] ?? Empty, ...rest])
-				}
+				this.unifyErrors(v, params, found)
 			}
 			case "fixed": if (v.kind == "fixed") {
 				// T[N]'s N as v's length
@@ -613,6 +617,17 @@ export class Type {
 			default: if (v.kind == this.kind && (v.generic == this.generic || v.generic == this || v == this.generic)) {
 				unifyAll(this.parts(), v.parts(), params, found)
 			}
+		}
+	}
+
+	private unifyErrors(value: Type, params: Type[], found: (Type | null)[]) {
+		const errors = this.errors ?? noTypes
+		const open = errors.filter(error => params.includes(error))
+		if (open.length == 1) {
+			const index = params.indexOf(open[0])
+			const rest = (value.errors
+				?? noTypes).filter(error => !errors.some(other => other != open[0] && error.fits(other)))
+			found[index] = Type.union([found[index] ?? Empty, ...rest])
 		}
 	}
 
@@ -627,7 +642,8 @@ export class Type {
 			ts[ts.length - 1] = "..." + ts[ts.length - 1]
 		}
 		// An element's union or function in parens, as `[]` and `async` bind tighter.
-		const elem = (e: Type) => if (e.kind == "union" || e.kind == "function") `(${show(e)})` else show(e)
+		const elem = (e: Type) => if (e.kind == "union" || e.kind == "function" || e.kind == "async") `(${show(e)})`
+			else show(e)
 		switch (this.kind) {
 			case "int": return if (this.n == 0) "untyped int" else `${if (this.signed) "i" else "u"}${this.n}`
 			case "float": return if (this.n == 0) "untyped float" else `f${this.n}`
@@ -640,7 +656,8 @@ export class Type {
 			case "fixed":
 				const n = if (this.params != null) show(this.params![0]) else if (this.n < 0) "_" else `${this.n}`
 				return `${elem(this.base!)}[${n}]`
-			case "async": return "async " + elem(this.base!)
+			case "async": return if (this.errors == null) "async " + elem(this.base!)
+				else `async (${elem(this.base!)} throws ${this.errors!.map(show).join(" | ")})`
 			case "tuple": return `[${ts.join(", ")}]`
 			case "union": return if (ts.length == 0) "never" else ts.join(" | ")
 			case "function":
@@ -764,7 +781,13 @@ export class Type {
 		t.arrayOf ??= Array.instantiate([t])
 		return t.arrayOf!
 	}
-	static async(t: Type): Type { return intern(on("async", t)) }
+
+	static async(t: Type, errors: Type[] = noTypes): Type {
+		const future = on("async", t)
+		future.errors = nonEmpty(Type.union(errors).alternatives())
+		return intern(future)
+	}
+
 	static fixed(t: Type, len: i32): Type {
 		const f = on("fixed", t)
 		f.n = len
@@ -1401,6 +1424,7 @@ function bare(t: Type): Type {
 			else if (t.generic != null && t.alias == null) t.generic!.instantiate((t.params ?? noTypes).map(bare))
 			else t.map(bare)
 		t.bare = if (u.kind == "function") Type.function(u.types ?? noTypes, u.base, u.n, u.rest, u.params ?? noTypes)
+			else if (u.kind == "async") Type.async(u.base!)
 			else u
 	}
 	return t.bare!
