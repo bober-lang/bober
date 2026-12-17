@@ -1,10 +1,10 @@
 //! The I/O of src/rt.h, through the libc of the target: the subset of POSIX that Linux, macOS and FreeBSD share, and
-//! epoll or kqueue. Only sockets wait: they are non-blocking, a call on one that would block gives BOBER_IO_AGAIN, and
-//! bober_io_ready parks its fiber until the kernel finds the socket ready; once no fiber is ready, bober_park asks it
-//! (bober_io_wait). The kernel watches a descriptor from its first wait until its close, edge-triggered both ways, so a
-//! wait costs no system call: an edge marks it ready that way until a call on it would block, and a wait that finds it
-//! marked has the kernel look again, as the edge may be stale. Without src/fiber.c, as in boot, the weak bober_park below
-//! asks in place.
+//! epoll or kqueue. A fiber may wait for a file sync, a child or a socket. A call on a socket that would block
+//! gives BOBER_IO_AGAIN, and bober_io_ready parks its fiber until the kernel finds the socket ready. Once no fiber is
+//! ready, bober_park asks the kernel (bober_io_wait). The kernel watches a socket from its first wait until its close,
+//! edge-triggered both ways, so a wait costs no system call: an edge marks it ready that way until a call on it would
+//! block, and a wait that finds it marked has the kernel look again, as the edge may be stale. Without src/fiber.c, as
+//! in boot, the weak bober_park below asks in place.
 
 #define _GNU_SOURCE  // statx
 #include "rt.h"
@@ -121,24 +121,59 @@ int64_t bober_mono(void) {
   return l >= 0 ? l : (clock_gettime(CLOCK_MONOTONIC, &t), t.tv_sec * 1000000000 + t.tv_nsec);
 }
 
-/// A fiber parked until fd is ready, on its stack: done once it is, -1 if its deadline passed first; at its index in
-/// the heap of deadlines, if it has one; how many waits parked before it; how deep in subtests it parked.
-typedef struct Wait { uint64_t fiber; int fd, write, done; long deadline, at, nth, level; struct Wait *next; } Wait;
+/// A wait on the parked fiber's stack. The heap orders deadlines by subtest depth, time and then parking order.
+/// If the deadline comes first, cancel takes the wait off its queue.
+typedef struct Wait {
+  uint64_t fiber;
+  long deadline, at, nth, level, result;  // at: index in the heap, if a deadline is set
+  void (*cancel)(struct Wait *);
+  bool done;
+} Wait;
+typedef struct FdWait { Wait wait; int fd, write; struct FdWait *next; } FdWait;
 /// A descriptor's, by way, read then write: who waits, in order, and whether it was ready since a call would block;
 /// whether the kernel watches it.
-typedef struct { Wait *waits[2]; char ready[2], watched; } Fd;
+typedef struct { FdWait *waits[2]; char ready[2], watched; } Fd;
+/// A child's registration, kept off the stack so a trap can forget it even after unwinding the wait.
+typedef struct Child { struct Child *next; Wait *wait; pid_t pid; int id; } Child;
+
+/// On its isolate's list until delivered or canceled, and on the pool's queue until taken. Only the isolate follows
+/// next and wait. The worker needs neither the isolate's stack nor its thread-local storage.
+typedef struct Job {
+  struct Job *next, *queued;
+  Wait *wait;
+  int (*call)(int);
+  int fd, wake;
+  long result;
+  bool done;
+} Job;
+
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t ready;
+  Job *head, *tail;
+  int workers, pending;
+} Pool;
+#define EMPTY_POOL {.mu = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER}
+static Pool pool = EMPTY_POOL;
 
 typedef struct Io {
   Fd *fds;
+  Child *children;
+  Job *jobs, *completed;
+  int polling;  // how many children the kernel cannot watch
   Wait **heap;  // the soonest deadline of the deepest level first
   long nfds, deadlines, room, waiting, until, nth, level;  // level: how deep in subtests it runs, and its spawns
   int q, wake[2], idle;  // in tests, idle: 1 till it runs again, -1 if then stalled
   int signaled;          // whether a signal came to a subscription of it since it last looked
-  bool inited;
+  bool inited, spawned;
   struct Io *next;  // the next idle
 } Io;
 
 static _Thread_local Io io;  // this isolate's
+// The main isolate makes its wake pipe before starting any others. A spawned isolate that ends with waits still
+// outstanding hands the children back to it, so their exit statuses get collected after the fibers are gone.
+static int main_wake = -1;
+static Child *abandoned;
 
 /// The signals one subscribes to, by index, which std/process's Sig names in this order.
 static const int signals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH};
@@ -159,6 +194,11 @@ static inline void ready_io(void) {
 }
 
 static void edge(int fd, int write);
+static void check_children(int id);
+static void finish_children(void);
+static void adopt_children(void);
+static void finish_jobs(bool cancel);
+static void wake(Wait *w, long result);
 
 /// Has the kernel watch fd (ADD), look at it again (MOD), or forget it (DEL): 0, or -1 if it cannot, as epoll cannot a file.
 enum { ADD, MOD, DEL };
@@ -167,6 +207,8 @@ static bool drain_wake(void) {
   char buf[64];
   bool any = false;
   while (read(io.wake[0], buf, sizeof buf) > 0) any = true;
+  if (io.jobs) finish_jobs(false);
+  if (!io.spawned && __atomic_load_n(&abandoned, __ATOMIC_RELAXED)) adopt_children(), any = true;
   return bober_signals_deliver() || any;
 }
 
@@ -174,18 +216,137 @@ static bool drain_wake(void) {
 #include <linux/fs.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 static int queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
 static int watch(int fd, int how) {
   struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLET, {.fd = fd}};
   return epoll_ctl(io.q, how == ADD ? EPOLL_CTL_ADD : how == MOD ? EPOLL_CTL_MOD : EPOLL_CTL_DEL, fd, &e);
 }
 
-/// Gives edge what the kernel finds ready within ms, -1 for no limit.
-static void events(long ms) {
+static int watch_child(pid_t pid) {
+#ifdef SYS_pidfd_open
+  int fd = syscall(SYS_pidfd_open, pid, 0);
+  if (fd >= 0) {
+    struct epoll_event e = {EPOLLIN, {.fd = ~fd}};  // negative to distinguish it from a socket or wake pipe
+    if (!epoll_ctl(io.q, EPOLL_CTL_ADD, fd, &e)) return fd;
+    close(fd);
+  }
+#endif
+  return -1;
+}
+
+static void unwatch_child(int fd) { watch(fd, DEL), close(fd); }
+
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#endif
+#ifdef IORING_FEAT_SINGLE_MMAP
+/// One ring per isolate, with at most one sync per bit, even after the kernel takes the submissions. Thus all
+/// completions fit at once. The kernel gets only a slot number, never a pointer into a fiber.
+enum { RING_SIZE = 64 };
+typedef struct {
+  int fd;
+  bool disabled;
+  char *map;
+  size_t size;
+  unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, cq_mask;
+  struct io_uring_sqe *sqes;
+  struct io_uring_cqe *cqes;
+  uint64_t busy;
+  Wait *wait[RING_SIZE];
+} Ring;
+static _Thread_local Ring ring;
+
+static bool open_ring(void) {
+  ring.disabled = true;
+  if (bober_io_queue() < 0) return false;
+  struct io_uring_params p = {0};
+  int fd = syscall(SYS_io_uring_setup, RING_SIZE, &p);
+  if (fd < 0) return false;
+  if (!(p.features & IORING_FEAT_SINGLE_MMAP) || p.sq_entries != RING_SIZE || p.cq_entries < RING_SIZE)
+    return close(fd), false;
+  size_t size = p.sq_off.array + RING_SIZE * sizeof(unsigned);
+  size_t cq = p.cq_off.cqes + p.cq_entries * sizeof *ring.cqes;
+  if (cq > size) size = cq;
+  char *map = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQ_RING);
+  if (map == MAP_FAILED) return close(fd), false;
+  size_t bytes = RING_SIZE * sizeof *ring.sqes;
+  struct io_uring_sqe *sqes = mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQES);
+  if (sqes == MAP_FAILED) return munmap(map, size), close(fd), false;
+  struct epoll_event e = {EPOLLIN, {.fd = fd}};
+  if (epoll_ctl(io.q, EPOLL_CTL_ADD, fd, &e) < 0)
+    return munmap(sqes, bytes), munmap(map, size), close(fd), false;
+  for (unsigned i = 0; i < RING_SIZE; i++) ((unsigned *)(map + p.sq_off.array))[i] = i;
+  ring = (Ring){.fd = fd, .map = map, .size = size, .sqes = sqes, .cq_mask = p.cq_entries - 1,
+                .cqes = (void *)(map + p.cq_off.cqes),
+                .sq_head = (void *)(map + p.sq_off.head), .sq_tail = (void *)(map + p.sq_off.tail),
+                .cq_head = (void *)(map + p.cq_off.head), .cq_tail = (void *)(map + p.cq_off.tail)};
+  return true;
+}
+
+static bool sync_ring(int fd, Wait *w) {
+  if (ring.disabled || (!ring.map && !open_ring()) || ring.busy == UINT64_MAX) return false;
+  unsigned slot = __builtin_ctzll(~ring.busy), tail = *ring.sq_tail;
+  ring.sqes[tail % RING_SIZE] = (struct io_uring_sqe){.opcode = IORING_OP_FSYNC, .fd = fd, .user_data = slot};
+  __atomic_store_n(ring.sq_tail, tail + 1, __ATOMIC_RELEASE);
+  // No SQPOLL: only this enter can take the entry. Fall back only if the kernel left it untouched.
+  for (;;) {
+    long n = syscall(SYS_io_uring_enter, ring.fd, 1, 0, 0, 0, 0);
+    if (n == 1 || __atomic_load_n(ring.sq_head, __ATOMIC_ACQUIRE) != tail) break;
+    if (n < 0 && errno == EINTR) continue;
+    __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
+    ring.disabled = n < 0 && errno != EAGAIN && errno != EBUSY;
+    return false;
+  }
+  // Even an immediate completion waits for this isolate to poll, by which time w is parked.
+  ring.wait[slot] = w, ring.busy |= UINT64_C(1) << slot;
+  return true;
+}
+
+static void drain_ring(void) {
+  unsigned head = *ring.cq_head, tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
+  while (head != tail) {
+    struct io_uring_cqe c = ring.cqes[head & ring.cq_mask];
+    __atomic_store_n(ring.cq_head, ++head, __ATOMIC_RELEASE);
+    Wait *w = ring.wait[c.user_data];
+    ring.wait[c.user_data] = 0, ring.busy &= ~(UINT64_C(1) << c.user_data);
+    wake(w, c.res);
+  }
+}
+
+static bool syncing(void) { return ring.busy != 0; }
+
+/// Forget waits without following them on reset. A fork leaves the parent's queue and completions untouched,
+/// but the child's copies of the waiting fibers must still wake.
+static void close_ring(bool forked) {
+  ring.disabled = false;
+  if (!ring.map) return;
+  if (!forked) watch(ring.fd, DEL);
+  munmap(ring.sqes, RING_SIZE * sizeof *ring.sqes), munmap(ring.map, ring.size), close(ring.fd);
+  ring.map = 0, ring.busy = 0;
+  if (forked)
+    for (int i = 0; i < RING_SIZE; i++)
+      if (ring.wait[i]) wake(ring.wait[i], -ECANCELED);
+  ring = (Ring){0};
+}
+#endif
+
+/// Dispatches what the kernel finds ready within ms, -1 for no limit.
+static void kernel_events(long ms) {
   struct epoll_event e[256];
   int n = epoll_wait(io.q, e, 256, ms);
   if (n < 0 && errno != EINTR) perror("epoll_wait"), exit(1);
   for (int i = 0; i < n; i++) {
+#ifdef IORING_FEAT_SINGLE_MMAP
+    if (ring.map && e[i].data.fd == ring.fd) {
+      drain_ring();
+      continue;
+    }
+#endif
+    if (e[i].data.fd < 0) {
+      check_children(~e[i].data.fd);
+      continue;
+    }
     if (e[i].data.fd == io.wake[0]) {
       drain_wake();
       continue;
@@ -204,12 +365,28 @@ static int watch(int fd, int how) {  // close forgets it; adding again looks aga
   return how == DEL ? 0 : kevent(io.q, k, 2, 0, 0, 0);
 }
 
-static void events(long ms) {
+static int watch_child(pid_t pid) {
+  struct kevent k;
+  EV_SET(&k, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
+  return kevent(io.q, &k, 1, 0, 0, 0) < 0 ? -1 : pid;
+}
+
+static void unwatch_child(int pid) {
+  struct kevent k;
+  EV_SET(&k, pid, EVFILT_PROC, EV_DELETE, 0, 0, 0);
+  kevent(io.q, &k, 1, 0, 0, 0);
+}
+
+static void kernel_events(long ms) {
   struct kevent e[256];
   struct timespec t = {ms / 1000, ms % 1000 * 1000000};
   int n = kevent(io.q, 0, 0, e, 256, ms < 0 ? 0 : &t);
   if (n < 0 && errno != EINTR) perror("kevent"), exit(1);
   for (int i = 0; i < n; i++) {
+    if (e[i].filter == EVFILT_PROC) {
+      check_children(e[i].ident);
+      continue;
+    }
     if ((int)e[i].ident == io.wake[0]) {
       drain_wake();
       continue;
@@ -219,31 +396,48 @@ static void events(long ms) {
 }
 #endif
 
+#ifndef IORING_FEAT_SINGLE_MMAP
+static bool syncing(void) { return false; }
+static bool sync_ring(int fd, Wait *w) { return false; }
+static void close_ring(bool forked) {}
+#endif
+
+/// Without a kernel watch, look again within 10 ms of real time, even in a test or a host loop.
+#define CHILD_MS 10
+static void events(long ms) {
+  kernel_events(io.polling && (ms < 0 || ms > CHILD_MS) ? CHILD_MS : ms);
+  if (io.polling) check_children(-1);
+}
+
 /// The write end of this isolate's wakeup pipe, created and watched on first use.
 int bober_io_wake_fd(void) {
+  int err;
   ready_io();
   if (io.wake[1] < 0) {
-    if (pipe(io.wake) < 0) return -1;
-    for (int i = 0; i < 2; i++) {
-      fcntl(io.wake[i], F_SETFD, FD_CLOEXEC);
-      fcntl(io.wake[i], F_SETFL, O_NONBLOCK);
-    }
-    if (io.q < 0) io.q = queue();
+    if (bober_io_queue() < 0 || pipe(io.wake) < 0) return -1;
+    for (int i = 0; i < 2; i++)
+      if (fcntl(io.wake[i], F_SETFD, FD_CLOEXEC) < 0 || fcntl(io.wake[i], F_SETFL, O_NONBLOCK) < 0) goto fail;
 #if defined(__linux__)
     struct epoll_event e = {EPOLLIN, {.fd = io.wake[0]}};
-    epoll_ctl(io.q, EPOLL_CTL_ADD, io.wake[0], &e);
+    if (epoll_ctl(io.q, EPOLL_CTL_ADD, io.wake[0], &e) < 0) goto fail;
 #else
     struct kevent k;
     EV_SET(&k, io.wake[0], EVFILT_READ, EV_ADD, 0, 0, 0);
-    kevent(io.q, &k, 1, 0, 0, 0);
+    if (kevent(io.q, &k, 1, 0, 0, 0) < 0) goto fail;
 #endif
+    if (!io.spawned) main_wake = io.wake[1];
   }
   return io.wake[1];
+fail:
+  err = errno;
+  close(io.wake[0]), close(io.wake[1]);
+  io.wake[0] = io.wake[1] = -1, errno = err;
+  return -1;
 }
 
 static void poke(int fd) {
   char b = 1;
-  if (fd >= 0) (void)write(fd, &b, 1);
+  if (fd >= 0) while (write(fd, &b, 1) < 0 && errno == EINTR) {}
 }
 
 /// How many isolates run and, in tests, the idle ones, each till logical time is its until (0 for none) or a spawn of
@@ -295,6 +489,9 @@ void bober_io_signal(int fd) {
 
 void bober_io_finish(void) {
   if (!io.inited) return;
+  close_ring(false);
+  finish_jobs(true);
+  finish_children();
   if (io.q >= 0) close(io.q);
   if (io.wake[0] >= 0) close(io.wake[0]);
   if (io.wake[1] >= 0) close(io.wake[1]);
@@ -302,20 +499,32 @@ void bober_io_finish(void) {
   io = (Io){0};
 }
 
+/// A subtest helper cannot take its parent's child statuses or I/O completions.
+int bober_io_can_fork(void) {
+  return !syncing() && !io.jobs && !io.children && !__atomic_load_n(&abandoned, __ATOMIC_RELAXED);
+}
+
 /// In a process just forked: a queue and wake pipe of its own, its parent's left to it; of the subscriptions to
 /// signals, only its own, as no other isolate runs in it.
 void bober_io_forked(void) {
+  pool = (Pool)EMPTY_POOL;  // neither workers nor locks carry over
   bool mine = false;
   inside = 0;  // of handlers that ran on threads not forked
   for (Sub *s = subs; s < subs + 64; s++)
     if (s->io == &io) mine = true;
     else if (s->io) unsubscribe(s);
   if (!io.inited) return;
+  close_ring(true);
   close(io.q), close(io.wake[0]), close(io.wake[1]);
   io.wake[0] = io.wake[1] = -1, io.q = queue();
   for (long i = 0; i < io.nfds; i++)
     if (io.fds[i].watched) watch(i, ADD);
-  if (mine) bober_io_wake_fd();
+  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("pipe"), exit(1);
+  if (io.jobs) {
+    for (Job *j = io.jobs; j; j = j->next)
+      if (!j->done) j->result = -ECANCELED, j->done = true;
+    poke(io.wake[1]);
+  }
 }
 
 /// p, an array of *n items of size bytes, grown to hold item i, zero.
@@ -349,14 +558,9 @@ static void unheap(Wait *w) {
   w->deadline = 0;
 }
 
-/// Wakes w, done, taking it from its descriptor's waits and the heap.
-static void wake(Wait *w, int done) {
-  if (w->fd >= 0) {
-    Wait **p = &io.fds[w->fd].waits[w->write];
-    while (*p != w) p = &(*p)->next;
-    *p = w->next;
-  }
-  unheap(w), w->done = done, io.waiting--, bober_wake(w->fiber);
+/// Once taken off what it waits on, w wakes with result, its deadline forgotten.
+static void wake(Wait *w, long result) {
+  unheap(w), w->result = result, w->done = true, io.waiting--, bober_wake(w->fiber);
 }
 
 /// The soonest deadline set in the subtest this isolate runs, 0 if none: one set outside it comes once it ended.
@@ -373,12 +577,27 @@ void bober_io_subtest(int begins) {
 
 /// How deep in subtests this isolate runs, which bober_io_spawned gives one it spawns.
 long bober_io_level(void) { return io.level; }
-void bober_io_spawned(long level) { io.level = level; }
+void bober_io_spawned(long level) { io.level = level, io.spawned = true; }
+
+/// Unlinks a wait whose deadline came. The array of descriptors may have moved since it parked.
+static void cancel_fd(Wait *w) {
+  FdWait *f = (FdWait *)w, **p = &io.fds[f->fd].waits[f->write];
+  while (*p != f) p = &(*p)->next;
+  *p = f->next;
+}
+
+/// Wakes a descriptor's readers or writers in order.
+static void wake_fd(FdWait **p) {
+  while (*p) {
+    FdWait *f = *p;
+    *p = f->next, wake(&f->wait, 0);
+  }
+}
 
 /// fd has been ready to read or write: what waits for that wakes.
 static void edge(int fd, int write) {
   Fd *f = &io.fds[fd];
-  for (f->ready[write] = 1; f->waits[write];) wake(f->waits[write], 1);
+  f->ready[write] = 1, wake_fd(&f->waits[write]);
 }
 
 void net_edge(int fd, int write) {
@@ -396,14 +615,93 @@ static long result_on(int fd, int write, long r) {
   return result(r);
 }
 
-/// Parks until w, waiting, is done or timeout passes: 0, or -ETIMEDOUT.
+/// Parks on w, initially zero but for an optional cancel, until wake gives its result or timeout passes.
 static long park(Wait *w, long timeout) {
   long t = bober_mono();  // a deadline past the largest long saturates to it, which never comes
+  w->fiber = bober_self();
   w->deadline = !timeout ? 0 : timeout > LONG_MAX - t ? LONG_MAX : t + timeout, w->nth = io.nth++, io.waiting++;
   w->level = io.level;
   if (w->deadline) io.heap = fit(io.heap, &io.room, io.deadlines, sizeof *io.heap), sift(w, io.deadlines++);
   while (!w->done) bober_park();
-  return w->done < 0 ? -ETIMEDOUT : 0;
+  return w->result;
+}
+
+static void free_job(Job *j) { close(j->fd), free(j); }
+
+/// Publish and poke under the same lock that withdraws the wake pipe. A full pipe already has a wake pending.
+/// A worker never takes test_mu: an isolate with work outstanding waits on the kernel even in tests.
+static void *worker(void *unused) {
+  pthread_mutex_lock(&pool.mu);
+  for (;;) {
+    while (!pool.head) pthread_cond_wait(&pool.ready, &pool.mu);
+    Job *j = pool.head;
+    if (!(pool.head = j->queued)) pool.tail = 0;
+    pthread_mutex_unlock(&pool.mu);
+    long r = result(j->call(j->fd));
+    pthread_mutex_lock(&pool.mu);
+    pool.pending--;
+    if (j->wake >= 0) j->result = r, j->done = true, poke(j->wake);
+    else {
+      pthread_mutex_unlock(&pool.mu);
+      free_job(j);
+      pthread_mutex_lock(&pool.mu);
+    }
+  }
+  return 0;
+}
+
+/// A worker needs its own descriptor as the caller may close the file before the worker runs.
+static long queue_job(int fd, int (*call)(int), Wait *w) {
+  int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (copy < 0) return -errno;
+  if (bober_io_wake_fd() < 0) {
+    long r = -errno;
+    return close(copy), r;
+  }
+  Job *j = malloc(sizeof *j);
+  if (!j) return close(copy), -ENOMEM;
+  *j = (Job){.next = io.jobs, .wait = w, .call = call, .fd = copy, .wake = io.wake[1]};
+  pthread_mutex_lock(&pool.mu);
+  if (pool.workers < 4 && pool.pending >= pool.workers) {
+    pthread_t thread;
+    int err = pthread_create(&thread, 0, worker, 0);
+    if (!err) pthread_detach(thread), pool.workers++;
+    else if (!pool.workers) return pthread_mutex_unlock(&pool.mu), free_job(j), -err;
+  }
+  if (pool.tail) pool.tail->queued = j;
+  else pool.head = j;
+  pool.tail = io.jobs = j, pool.pending++;
+  pthread_cond_signal(&pool.ready);
+  pthread_mutex_unlock(&pool.mu);
+  return 0;
+}
+
+/// After draining the pipe, take completions for this isolate. On reset, take queued jobs too and leave calls
+/// already running to their workers, with the wake pipe withdrawn. Only the isolate ever follows a wait.
+static void finish_jobs(bool cancel) {
+  if (!io.jobs && !io.completed) return;
+  pthread_mutex_lock(&pool.mu);
+  if (cancel) {
+    pool.tail = 0;
+    for (Job **p = &pool.head; *p;) {
+      Job *j = *p;
+      if (j->wake == io.wake[1]) *p = j->queued, j->done = true, pool.pending--;
+      else pool.tail = j, p = &j->queued;
+    }
+  }
+  for (Job **p = &io.jobs; *p;) {
+    Job *j = *p;
+    if (j->done) *p = j->next, j->next = io.completed, io.completed = j;
+    else if (cancel) *p = j->next, j->wake = -1;
+    else p = &j->next;
+  }
+  pthread_mutex_unlock(&pool.mu);
+  // Keep the list reachable across wake, which can trap.
+  while (io.completed) {
+    Job *j = io.completed;
+    if (!cancel) wake(j->wait, j->result);
+    io.completed = j->next, free_job(j);
+  }
 }
 
 long bober_io_ready(int fd, int write, long timeout) {
@@ -418,18 +716,24 @@ long bober_io_ready(int fd, int write, long timeout) {
     if (watch(fd, f->watched ? MOD : ADD)) return errno == EPERM || errno == EBADF ? 0 : -errno;
     f->watched = 1, f->ready[write] = 0;
   }
-  Wait **p = &f->waits[write];
+  FdWait w = {{.cancel = cancel_fd}, fd, write};
+  FdWait **p = &f->waits[write];
   while (*p) p = &(*p)->next;
-  return park(*p = &(Wait){bober_self(), fd, write}, timeout);
+  *p = &w;
+  return park(&w.wait, timeout);
 }
 
 void bober_io_sleep(long ns) {
-  if (ns > 0) park(&(Wait){bober_self(), -1}, ns);
+  if (ns > 0) park(&(Wait){0}, ns);
 }
 
 /// Wakes those whose deadline came.
 static void expire(void) {
-  for (long t = bober_mono(), soonest; (soonest = due()) && soonest <= t;) wake(io.heap[0], -1);
+  for (long t = bober_mono(), soonest; (soonest = due()) && soonest <= t;) {
+    Wait *w = io.heap[0];
+    if (w->cancel) w->cancel(w);
+    wake(w, -ETIMEDOUT);
+  }
 }
 
 /// In tests, idles this isolate till logical time is until, a spawn of its ends or a socket of the kernel is ready to a
@@ -453,17 +757,18 @@ int bober_io_wait(void) {
   if (bober_spawn_poll()) return 1;
   int spawns = bober_spawn_pending();
   if (!io.waiting && !spawns) return 0;
-  if (io.q < 0) io.q = queue();  // which no wait made if none was on a kernel socket
+  if (io.q < 0) io.q = queue();  // which a wait on a timer alone has not made
   long t = bober_mono(), soonest = due(), before = io.waiting;
   // In ms rounded up, at most an int's; a later deadline is waited for again.
   long ms = !soonest ? -1 : soonest <= t ? 0 : (soonest - t - 1) / 1000000 + 1;
   events(logical() >= 0 ? 0 : ms > INT_MAX ? INT_MAX : ms);
   if (bober_spawn_poll()) return 1;
-  // Logical time waits for nothing: once no socket is ready, the isolate idles till its soonest deadline or the timer of
-  // the network, or with neither, till a spawn ends, or with none, never.
+  // A child or a sync keeps this isolate running, so logical time stands still. Otherwise it idles till its soonest
+  // deadline or the timer of the network, or with neither, till a spawn ends, or with none, never.
   if (logical() >= 0) {
     long timer = NETWORK ? bober_net.poll() : 0;
     if (io.waiting == before) {
+      if ((io.children || io.jobs || syncing()) && (!soonest || soonest > t)) return events(-1), 1;
       if (timer && (!soonest || timer < soonest)) soonest = timer;
       if (soonest == LONG_MAX) soonest = 0;
       if (!soonest && !spawns) return 0;
@@ -491,10 +796,15 @@ long bober_io_timeout(void) {
   ready_io();
   if (__atomic_load_n(&io.signaled, __ATOMIC_RELAXED)) return 0;
   long soonest = due(), left = soonest - bober_mono();
+  if (io.polling && (!soonest || left > CHILD_MS * 1000000L)) return CHILD_MS * 1000000L;
   return !soonest ? -1 : left > 0 ? left : 0;
 }
 
 void bober_io_cancel(void) {
+  // Forget waits without following them: a trap may have unwound the first fiber's stack already.
+  if (syncing()) close_ring(false);
+  finish_jobs(true);
+  for (Child *c = io.children; c; c = c->next) c->wait = 0;
   for (long i = 0; i < io.nfds; i++) io.fds[i].waits[0] = io.fds[i].waits[1] = 0;
   pthread_mutex_lock(&test_mu);
   for (Sub *s = subs; s < subs + 64; s++)
@@ -639,8 +949,7 @@ long bober_io_open(const char *path, const char *mode) {
 
 /// Wakes what waits on fd, ended or closed, at once: before the peer's answer to it, and another descriptor's number.
 static void ended(int fd) {
-  for (int w = 0; w < 2 && (unsigned)fd < io.nfds; w++)
-    while (io.fds[fd].waits[w]) wake(io.fds[fd].waits[w], 1);
+  for (int w = 0; w < 2 && (unsigned)fd < io.nfds; w++) wake_fd(&io.fds[fd].waits[w]);
 }
 
 long bober_io_close(int fd) {
@@ -710,7 +1019,13 @@ long bober_io_copy(int fd, const char *path, unsigned long n) {
   return result(to);
 }
 
-long bober_io_sync(int fd) { return result(fsync(fd)); }
+long bober_io_sync(int fd) {
+  if (fd < 0) return -EBADF;
+  Wait w = {0};
+  // The kernel holds the file once it takes the submission, so only the worker path needs a duplicate.
+  long r = sync_ring(fd, &w) ? 0 : queue_job(fd, fsync, &w);
+  return r ? r : park(&w, 0);
+}
 long bober_io_isatty(int fd) { return isatty(fd); }
 long bober_io_lock(int fd, int shared, int wait) {
   if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | (wait ? 0 : LOCK_NB)) == 0) return 1;
@@ -936,11 +1251,74 @@ void bober_io_ip_text(const unsigned char *ip, int n, char *text) {
   inet_ntop(n == 4 ? AF_INET : AF_INET6, ip, text, BOBER_IO_HOST);
 }
 
-static long reap(long pid) {
+static long reap(pid_t pid, int options) {
   int status;
-  while (waitpid(pid, &status, 0) < 0)
+  pid_t r;
+  while ((r = waitpid(pid, &status, options)) < 0)
     if (errno != EINTR) return -errno;
+  if (!r) return BOBER_IO_AGAIN;
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static void forget_child(Child **p) {
+  Child *c = *p;
+  if (c->id < 0) io.polling--;
+  else unwatch_child(c->id);
+  *p = c->next, free(c);
+}
+
+/// Registers before looking, as the child may already have exited or may exit as the watch is installed.
+static long register_child(Child *c) {
+  for (Child *p = io.children; p; p = p->next)
+    if (c->pid > 0 && p->pid == c->pid) return free(c), -ECHILD;  // only one wait can take its status
+  c->next = io.children, io.children = c;
+  c->id = c->pid > 0 ? watch_child(c->pid) : -1;
+  if (c->id < 0) io.polling++;
+  long r = reap(c->pid, WNOHANG);
+  if (r != BOBER_IO_AGAIN) forget_child(&io.children);
+  return r;
+}
+
+static void finish_children(void) {
+  if (!io.children) return;
+  if (!io.spawned) {
+    while (io.children) forget_child(&io.children);
+    return;
+  }
+  Child *last = io.children;
+  for (Child *c = io.children; c; c = c->next) {
+    if (c->id >= 0) unwatch_child(c->id);
+    c->wait = 0, last = c;
+  }
+  Child *head = __atomic_load_n(&abandoned, __ATOMIC_RELAXED);
+  do last->next = head;
+  while (!__atomic_compare_exchange_n(&abandoned, &head, io.children, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+  bober_io_signal(main_wake);
+}
+
+static void adopt_children(void) {
+  Child *c = __atomic_exchange_n(&abandoned, 0, __ATOMIC_ACQUIRE);
+  for (Child *next; c; c = next) next = c->next, register_child(c);
+}
+
+/// Checks the child the kernel reported (by pidfd or pid), or all without a watch for -1.
+static void check_children(int id) {
+  for (Child **p = &io.children; *p;) {
+    Child *c = *p;
+    if (c->id != id) {
+      p = &c->next;
+      continue;
+    }
+    long r = reap(c->pid, WNOHANG);
+    if (r != BOBER_IO_AGAIN) {
+      Wait *w = c->wait;
+      forget_child(p);
+      if (w) wake(w, r);
+    } else if (id < 0) p = &c->next;
+    // NOTE_EXIT may come before waitpid can take the status. The event will not come again.
+    else unwatch_child(id), c->id = -1, io.polling++;
+    if (id >= 0) return;
+  }
 }
 
 long bober_io_start(const char *file, char *const *argv, const char *out, int detached) {
@@ -960,18 +1338,23 @@ long bober_io_start(const char *file, char *const *argv, const char *out, int de
   int err;
   if (!detached) err = posix_spawnp(&pid, file, &fa, &at, argv, environ);
   else if (!(pid = fork())) _exit(posix_spawnp(&pid, file, &fa, &at, argv, environ));
-  else err = pid < 0 ? errno : reap(pid), pid = 0;
+  else err = pid < 0 ? errno : reap(pid, 0), pid = 0;
   posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&fa);
   return err ? -err : pid;
 }
 
-/// fn(arg), which blocks; src/rt.c's parks only the calling fiber meanwhile, this one, for boot, blocks them all.
-long __attribute__((weak)) bober_aside(long (*fn)(long), long arg) { return fn(arg); }
-
-long bober_io_reap(long pid) { return bober_aside(reap, pid); }
+long bober_io_reap(long pid) {
+  if (bober_io_queue() < 0) return -errno;
+  Wait w = {0};
+  Child *c = malloc(sizeof *c);
+  if (!c) return -ENOMEM;
+  *c = (Child){.wait = &w, .pid = pid};
+  long r = register_child(c);
+  return r == BOBER_IO_AGAIN ? park(&w, 0) : r;
+}
 
 long bober_io_run(const char *file, char *const *argv, const char *out) {
   long pid = bober_io_start(file, argv, out, 0);
-  return pid < 0 ? pid : bober_io_reap(pid);
+  return pid < 0 ? pid : reap(pid, 0);
 }

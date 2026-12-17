@@ -16,7 +16,7 @@ SHA = $(PSA)/drivers/builtin/src/sha256.c $(PSA)/platform/platform_util.c
 # With the run time's C, src/io.c, exported so that bober code finds it as C functions, and the host's LLVM, which
 # src/backend/llvm.bob calls.
 $(B)/boot: interp.c ast.h $(B)/parse.c $(B)/lex.c ../src/io.c ../src/rt.h ../src/net.h $(SHA)
-	$(CC) $(CFLAGS) -rdynamic -o $@ interp.c $(B)/parse.c $(B)/lex.c ../src/io.c $(SHA) -lm -lffi -lgc \
+	$(CC) $(CFLAGS) -pthread -rdynamic -o $@ interp.c $(B)/parse.c $(B)/lex.c ../src/io.c $(SHA) -lm -lffi -lgc \
 		-I$(PSA)/include -I$(PSA)/core -I$(PSA)/drivers/builtin/include -L$(LLVM) -Wl,-rpath,$(LLVM) $(KEEP) -lLLVM
 
 $(B)/parse.c: parse.y ast.h

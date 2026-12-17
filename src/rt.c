@@ -535,6 +535,7 @@ static int threads(void) {
 }
 
 static void forked(void);
+int bober_io_can_fork(void);
 
 /// A subtest of a subtest is its parent's; of a test, once this process is past those it claimed last, it claims the
 /// next not claimed, twice as many as last if those took it less than a millisecond, so that claims cost little next to
@@ -546,7 +547,7 @@ int32_t bober_claim(void) {
   long i = next++;
   if (i >= to) {
     if (!helper && !alone && nhelpers < 64 && take(false)) {
-      FILE *res = threads() == 1 ? tmpfile() : 0;
+      FILE *res = threads() == 1 && bober_io_can_fork() ? tmpfile() : 0;
       pid_t pid = res ? (fflush(0), fork()) : -1;
       if (pid < 0) give(), res && fclose(res);
       else if (!pid) helper = true, saved[0] = fileno(res), forked();
@@ -846,8 +847,6 @@ typedef struct { bober_union u; const char *file; int32_t at; void *show; } Spaw
 typedef struct SpawnState SpawnState;
 typedef struct Spawn {
   SpawnEntry fn;
-  long (*aside)(long);  // of bober_aside, run in place of fn on arg, which then holds its result
-  long arg;
   SpawnSlot *args;
   uint8_t *given;
   int64_t nargs;
@@ -1031,9 +1030,10 @@ static void ended(Spawn *s, int status) {
   bober_io_isolates(-1);  // once it woke its parent
 }
 
-/// Starts run(s) on a thread of its own, counted as an isolate running till it calls ended(s): nonzero if it could not.
-static int launch(Spawn *s, void *(*run)(void *)) {
+/// Starts an isolate on a thread of its own, counted as running till it calls ended: nonzero if it could not.
+static int launch(Spawn *s) {
   SpawnState *st = get_spawn_state();
+  if (st->wake_fd < 0) return -1;  // ended would treat the parent as gone
   pthread_mutex_lock(&st->mu);
   st->refs++, st->pending++;
   pthread_mutex_unlock(&st->mu);
@@ -1044,7 +1044,7 @@ static int launch(Spawn *s, void *(*run)(void *)) {
   pthread_attr_setstacksize(&attr, 8 << 20);  // the main thread's, as its first fiber runs on it
   pthread_t th;
   bober_io_isolates(1);
-  int rc = pthread_create(&th, &attr, run, s);
+  int rc = pthread_create(&th, &attr, isolate_main, s);
   pthread_attr_destroy(&attr);
   if (rc) {
     bober_io_isolates(-1);
@@ -1075,7 +1075,7 @@ uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int
       s->args[i].u = v[i].u;
     }
   }
-  if (launch(s, isolate_main)) free_spawn(s), bober_trap("cannot start isolate", file, at);
+  if (launch(s)) free_spawn(s), bober_trap("cannot start isolate", file, at);
   return (uint64_t)(uintptr_t)s;
 }
 
@@ -1120,21 +1120,4 @@ int32_t bober_spawn_join(uint64_t handle, void *out, void *err, void *trap_out) 
   }
   free_spawn(s);
   return status - 1;
-}
-
-static void *aside(void *arg) {
-  Spawn *s = arg;
-  s->arg = s->aside(s->arg), ended(s, 1);
-  return 0;
-}
-
-/// fn(arg), which blocks, run on a thread of its own, which parks only the calling fiber and, as an isolate running,
-/// keeps logical time still.
-long bober_aside(long (*fn)(long), long arg) {
-  Spawn *s = calloc(1, sizeof *s);
-  if (!s) bober_trap("out of memory", 0, -1);
-  s->aside = fn, s->arg = arg;
-  long r = launch(s, aside) ? fn(arg) : (joined(s), s->arg);
-  free_spawn(s);
-  return r;
 }
