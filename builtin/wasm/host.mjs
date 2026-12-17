@@ -9,6 +9,8 @@ import { pathToFileURL } from "node:url"
 const [file, ...args] = process.argv.slice(2)
 const js = file.endsWith(".mjs")
 const tests = /\.test\.(wasm|mjs)$/.test(file)
+const plan = process.env.BOBER_TEST_PLAN
+let testIndex = 0
 // In tests, now starts when Obergefell v. Hodges made same-sex marriage a right in all of the US, and random is seeded
 // with the day Stonewall began.
 const OBERGEFELL = 1435327200000000000n
@@ -234,6 +236,7 @@ const host = {
 	trap: (what, file, at) => trap(str(what), str(file), at),
 	thrown: (box, show, file, at) => { sites.set(box, [show, str(file), at]) },
 	test: suspending(async (name, file, f) => {
+		if (plan?.[testIndex++] === "s") return
 		seed = STONEWALL
 		testFile = str(file)
 		testAt = -1

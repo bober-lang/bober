@@ -76,12 +76,13 @@ static _Thread_local const char *testFile;  // the running test's source
 static _Thread_local int32_t testAt;        // where in it the statement running is, -1 before the first
 static int cap = -1, saved[2] = {1, 2};  // in tests, the file the output and errors go to, and where they went
 static const char *tmp;  // in tests, the directory in which each gets one of its own, by number, if any: BOBER_TMP
-static char *passed;     // in tests, the names of those not to run, as they pass, each ended by a newline: BOBER_PASSED
+static const char *plan; // in declaration order, skip, pass or run each test (passing in src/bober.bob)
 static char *home;       // the directory the paths of modules are relative to, if not the one it runs in: BOBER_HOME
 /// What src/io.c knows of the tests: the running one's directory, the files they read and whether they are tainted.
 extern char bober_tmp[], *bober_reads;
 extern long bober_nreads;
 extern int bober_tainted;
+const char *bober_taint_reason(int why);
 /// Reserves the heap (src/gc.c), before any code runs that may store to it; at is the frame pointer of the program's
 /// entry, whose frames the collector walks up to.
 void bober_gc_start(void **at);
@@ -421,11 +422,11 @@ void bober_start(int argc, char **argv, int32_t tested) {
     seed = STONEWALL, bober_logical = 1, cap = f ? fileno(f) : -1, saved[0] = dup(1), saved[1] = dup(2);
     dup2(cap, 1), dup2(cap, 2);
     tmp = getenv("BOBER_TMP") ? realpath(getenv("BOBER_TMP"), 0) : 0;
-    passed = getenv("BOBER_PASSED") ? strdup(getenv("BOBER_PASSED")) : 0;
+    plan = getenv("BOBER_TEST_PLAN") ? strdup(getenv("BOBER_TEST_PLAN")) : 0;
     const char *j = getenv("BOBER_JOBS");
     if (!j || sscanf(j, "%d %d", jobs, jobs + 1) != 2) pool(jobs, 0);
     held = take(true), atexit(unhold);
-    unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_PASSED");  // not for the programs tests run
+    unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN");  // not for the programs tests run
   } else entropy(&seed, sizeof seed);
   home = getenv("BOBER_HOME") ? strdup(getenv("BOBER_HOME")) : 0;
   unsetenv("BOBER_HOME");  // not for the programs it runs
@@ -585,7 +586,8 @@ static void run(const char *name, void (*f)(void *), void *env) {
   trap_jmp = up, level = l.up, seed = s, bober_io_subtest(0);
   __atomic_store_n(&bober_logical, t, __ATOMIC_RELAXED);
   if (helper && level == &all) {
-    put(saved[0], all.failed ? "1" : "0", 1), put(saved[0], bober_tainted ? "1" : "0", 1);
+    char result[] = {all.failed ? '1' : '0', bober_tainted};
+    put(saved[0], result, 2);
     put(saved[0], bober_reads, bober_nreads), give(), _exit(0);
   }
   flush();
@@ -608,7 +610,8 @@ static bool helped(void) {
     char *r = slurp(helpers[i].res, &n);
     if (n < 2) give(), failed = true;
     else {
-      failed |= r[0] == '1', bober_tainted |= r[1] == '1';
+      failed |= r[0] == '1';
+      if (!bober_tainted) bober_tainted = r[1];
       bober_reads = bober_realloc(bober_reads, bober_nreads + n - 2);
       memcpy(bober_reads + bober_nreads, r + 2, n - 2), bober_nreads += n - 2;
     }
@@ -653,17 +656,23 @@ static void spawn(Child *c) {
   dup2(cap, 1), dup2(cap, 2);
   run(c->name, (void (*)(void *))c->f, 0);
   bool redo = helped() || nhelpers && all.failed;
-  put(saved[0], redo ? "\nr" : bober_tainted ? "\n1" : "\n0", 2), put(saved[0], bober_reads, bober_nreads);
+  char result[] = {'\n', redo ? 'r' : bober_tainted};
+  put(saved[0], result, 2), put(saved[0], bober_reads, bober_nreads);
   if (!redo) give();  // a redo's its own
   _exit(all.failed);
 }
 
-/// Adds the n bytes of paths at p, each ended by a NUL, to l as a JSON array, or null if tainted.
-static void paths(Level *l, const char *p, long n, bool tainted) {
-  raw(l, tainted ? "null" : "[");
-  for (long i = 0; !tainted && i < n; i += strlen(p + i) + 1)
+/// Adds the n bytes of paths at p, each ended by a NUL, to l as a JSON array, or the reason if tainted.
+static void paths(Level *l, const char *p, long n, int tainted) {
+  if (tainted) {
+    const char *why = bober_taint_reason(tainted);
+    raw(l, "\""), add(l, why, strlen(why), true), raw(l, "\"");
+    return;
+  }
+  raw(l, "[");
+  for (long i = 0; i < n; i += strlen(p + i) + 1)
     raw(l, i ? ",\"" : "\""), add(l, p + i, strlen(p + i), true), raw(l, "\"");
-  raw(l, tainted ? "" : "]");
+  raw(l, "]");
 }
 
 /// Waits for a child to exit, child i if i >= 0, else any, if wait, and takes its entry, its taint and the files it read,
@@ -684,7 +693,7 @@ static bool reap(int i, bool wait) {
     return true;
   }
   if (nl && nl + 1 < r + n && WIFEXITED(status)) {
-    add(&c->entry, r, nl - r, false), paths(&c->reads, nl + 2, r + n - nl - 2, nl[1] == '1');
+    add(&c->entry, r, nl - r, false), paths(&c->reads, nl + 2, r + n - nl - 2, nl[1]);
     all.failed |= WEXITSTATUS(status) != 0;
   } else {
     char how[32];
@@ -700,11 +709,10 @@ static bool reap(int i, bool wait) {
 /// Runs the test name in a child (spawn), as many at once as tokens of the pool are free, unless it passed. Those that
 /// exited are reaped first, so that only the files of those running stay open.
 void bober_test(const char *name, const char *file, void (*f)(void)) {
+  char action = plan && *plan ? *plan++ : 'r';
+  if (action == 's') return;
   Child c = {0, name, file, f};
-  size_t n = strlen(name);
-  bool ok = false;
-  for (char *p = passed; p && *p && !ok; p = strchr(p, '\n') + 1) ok = !strncmp(p, name, n) && p[n] == '\n';
-  if (ok) key(&c.entry, name), raw(&c.entry, "\"ok\"");
+  if (action == 'p') key(&c.entry, name), raw(&c.entry, "\"ok\"");
   else {
     while (running && reap(-1, false)) {}
     while (!held && !take(!running)) reap(-1, true);
@@ -720,7 +728,7 @@ void bober_subtest(const char *name, uint64_t f) { run(name, *(void (**)(void *)
 void bober_mark(int32_t at) { testAt = at; }
 
 /// Prints the report of the tests, a JSON object of their entries, in their order, a line of the files each that ran
-/// read, a JSON object of arrays, each null if it did what else its result may depend on (src/io.c), and a line of
+/// read, a JSON object of arrays, a reason string if tainted (src/io.c), null if it crashed, and a line of
 /// those the module's initialization read, which each depends on too; whether one failed.
 int32_t bober_tested(void) {
   Level reads = {0};

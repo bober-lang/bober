@@ -23,13 +23,14 @@ import { appendFile, exists, found, glob, mapFile, mkdirAll, open, readDir, read
 import { base, dir as parent, isAbs, join, rel } from "../std/fs/path"
 import { HashMap } from "../std/collections/hashmap"
 import { max, min } from "../std/math"
+import * as regex from "../std/regex"
 import { Set } from "../std/collections/set"
 import { isDigit, isLower } from "../std/ascii"
 import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
 import { apple, arch, cross, host, os, targetName } from "./target"
-import { codePoint, lower as lowercase, replace, split, trim, utf8 } from "../std/string"
+import { codePoint, lower as lowercase, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import { Bodies, Reached, abi, header, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
@@ -150,6 +151,10 @@ class Install @optarg.Cc {
 /// run a file's tests, or each file's here and below
 class Test @optarg.Cc {
 	compile: ...Compile
+	/// run top-level tests whose names match any given regular expression
+	name: string[] = []
+	/// explain each test's cache hit, miss or reason it cannot be saved, on stderr
+	explain: bool @optarg.Name["explain-cache"] = false
 	/// run at most this many tests at once, by default the processors, but one where CI is not set
 	j: i32 = 0
 	args: string[] @optarg.Rest = []
@@ -416,10 +421,18 @@ function command(c: Command): i32 {
 		case Test:
 			const jobs = bober_jobs(c.j)
 			const main = given(if (c.args.length == 0) "." else c.args[0])
-			if (exists(main) && stat(main).isDirectory) {
-				return testAll(main, c.compile, jobs)
+			const directory = exists(main) && stat(main).isDirectory
+			const names = new TestNames(c.name)
+			const files = if (directory) testFiles(main, names) else [main]
+			if (!directory && c.name.length > 0) {
+				hasTests(main, names)
 			}
-			const [status, report] = runTests([main], c.args.slice(1, c.args.length), c.compile)[0]()
+			names.check()
+			if (directory) {
+				return testAll(files, c.compile, jobs, names, c.explain)
+			}
+			const rest = c.args.slice(1, c.args.length)
+			const [status, report] = runTests(files, rest, c.compile, 0, names.selected, c.explain)[0]()
 			stdout.write(yamlOf(report))
 			return status
 		case Build:
@@ -651,18 +664,17 @@ function init(name: string) {
 	save(given("bober.pkg"), `{\n\t"name": ${quoted(n)}\n}\n`)
 }
 
-/// Runs the tests of testFiles(d) as test without main.bob prints them; 0 if all passed. A failed file's YAML starts
+/// Runs the tests of files as test without main.bob prints them; 0 if all passed. A failed file's YAML starts
 /// with a line for each of its directories, of which those the last failed file printed are left out. Each file starts
 /// once compiled, at most jobs at once (runTests), their initializations and tests taking turns by the tokens of one
 /// pool (bober_jobs), and is reported once all are started; under GitHub Actions, GITHUB_STEP_SUMMARY is given a line
 /// each of how much of the checks, the compiling and the tests their caches kept (loads, compiles, runs).
-function testAll(d: string, f: Compile, jobs: i32): i32 {
-	const files = testFiles(d)
-	clear = if (isatty(1) != 0) "\r\x1b[K" else ""
+function testAll(files: string[], f: Compile, jobs: i32, names: TestNames, explain: bool): i32 {
+	clear = if (!explain && isatty(1) != 0) "\r\x1b[K" else ""
 	if (clear != "") {
 		checking = path => stdout.write(`${clear}checking ${split(path, ": ")[0]}`)
 	}
-	const started = runTests(files, [], f, jobs) // what waits for each file, in order
+	const started = runTests(files, [], f, jobs, names.selected, explain) // what waits for each file, in order
 	let dirs: string[] = [] // of the last failed file
 	let failed = 0
 	for (const i of 0 ... files.length - 1) {
@@ -704,15 +716,15 @@ let runs = [0, 0]
 let clear = ""
 
 /// The files that have tests in d and below, but in build/, hidden directories and builtin/, which no program tests.
-function testFiles(d: string): string[] {
+function testFiles(d: string, names: TestNames): string[] {
 	const files: string[] = []
 	const es = readDir(d)
 	sortBy(es, (a, b) => a.name < b.name)
 	for (const e of es) {
 		const p = join(d, e.name)
 		if (e.isDirectory && e.name != "build" && !startsWith(e.name, ".")) {
-			files.push(...testFiles(p))
-		} else if (endsWith(e.name, ".bob") && !builtin(p) && hasTests(p)) {
+			files.push(...testFiles(p, names))
+		} else if (endsWith(e.name, ".bob") && !builtin(p) && hasTests(p, names)) {
 			files.push(p)
 		}
 	}
@@ -786,9 +798,10 @@ class TestCache {
 /// each once the one started jobs before it exited, if jobs > 0: what waits for each, giving its exit status and its
 /// report, the JSON object src/rt.c prints, ended by the exit status if a crash cut it off, or else what failed as a
 /// JSON string.
-export function runTests(mains: string[], args: string[], f: Compile, jobs = 0): (() => [i32, string])[] {
+export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
+	names = new HashMap[string, Set[string]](), explain = false): (() => [i32, string])[] {
 	const code = if (f.wasm || f.js) "" else [`${compilerId()}`, ...f.headers.I, "--", ...args].map(quoted).join(" ")
-	const held = mains.map(main => hold(main, code))
+	const held = mains.map(main => hold(main, code, names.get(main), explain))
 	const command = together(held.filter(h => h instanceof Held).map(h => (h as Held).main), f)
 	const started: (() => [i32, string])[] = []
 	return held.map(x => {
@@ -797,21 +810,22 @@ export function runTests(mains: string[], args: string[], f: Compile, jobs = 0):
 		}
 		const h = x
 		try {
-			const cmd = [...command(h.main), ...args]
+			const cmd = command(h.main)
 			const files = built
 			const tests = hashes
-			const passed = passing(h.kept, files, tests)
-			runs[0] += passed.length
-			runs[1] += tests.length - passed.length
-			if (tests.length > 0 && passed.length == tests.length) {
+			const [passed, plan] = passing(h, files, tests)
+			if (h.kept != null && tests.length > 0 && indexOf(plan, "r") < 0) {
+				if (!f.release && code != "") {
+					unlink(cmd[cmd.length - 2]) // the image pin the launcher would remove
+				}
 				return () => tested(null, h, code, files, tests, passed)
 			}
 			if (jobs > 0 && started.length >= jobs) {
 				started[started.length - jobs]()
 			}
 			setenv("BOBER_TMP", `${dir}/tmp/${flat(h.main)}`, 1)
-			setenv("BOBER_PASSED", passed.map(t => `${t[0]}\n`).join(""), 1)
-			const p = process.start(cmd, `${dir}/tmp/${flat(h.main)}.log`)
+			setenv("BOBER_TEST_PLAN", plan, 1)
+			const p = process.start([...cmd, ...args], `${dir}/tmp/${flat(h.main)}.log`)
 			let r: [i32, string] | null = null
 			const wait = () => {
 				r ??= tested(p, h, code, files, tests, passed)
@@ -836,18 +850,32 @@ class Held {
 	lock: File
 	since: i64
 	kept: TestCache | null
+	miss: string
+	selected: Set[string] | null
+	explain: bool
 
-	constructor(main: string, lock: File, since: i64, kept: TestCache | null) {
+	constructor(main: string, lock: File, since: i64, kept: TestCache | null, miss: string,
+		selected: Set[string] | null, explain: bool) {
 		this.main = main
 		this.lock = lock
 		this.since = since
 		this.kept = kept
+		this.miss = miss
+		this.selected = selected
+		this.explain = explain
 	}
+}
+
+/// A report of just the tests selected, all passing.
+function passedReport(tests: string[]): string { return `{${tests.map(t => `${quoted(t)}:"ok"`).join(",")}}` }
+
+function explainTest(main: string, name: string, why: string) {
+	stderr.write(`${main}: ${quoted(name)}: ${why}\n`)
 }
 
 /// main's tests, made to run, with their directory made anew, unless their report is kept by code, which is then what
 /// gives it, or what could not be done.
-function hold(main: string, code: string): Held | (() => [i32, string]) {
+function hold(main: string, code: string, selected: Set[string] | null, explain: bool): Held | (() => [i32, string]) {
 	let lock: File | null = null
 	try {
 		const tmp = `${dir}/tmp/${flat(main)}`
@@ -856,20 +884,41 @@ function hold(main: string, code: string): Held | (() => [i32, string]) {
 		lock = l
 		l.lock(false, true)
 		let kept: TestCache | null = null
+		let miss = if (code == "") "caching disabled for JS/Wasm" else "no previous result"
 		try {
 			const k = decodeJson[TestCache](readFile(`${dir}/kept/${flat(main)}`))
-			if (code != "" && k.code == code && k.report != "" && k.files.every(unchanged)) {
-				l.close()
-				runs[0] += k.passed.length
-				return () => [0, k.report]
+			if (code != "" && k.code == code) {
+				kept = k
+				// A subset can be complete even when the file has no whole report yet.
+				const hits = if (selected == null) k.passed else k.passed.filter(t => selected!.has(t[0]))
+				const complete = if (selected == null) k.report != "" else hits.length == selected.size
+				if (complete && k.files.every(unchanged)) {
+					l.close()
+					runs[0] += hits.length
+					if (explain) {
+						for (const t of hits) {
+							explainTest(main, t[0], "cached")
+						}
+					}
+					const report = if (selected == null) k.report else passedReport(selected.values().toArray())
+					return () => [0, report]
+				}
+			} else if (code != "") {
+				miss = if (split(k.code, " ")[0] != split(code, " ")[0]) "compiler changed"
+					else "include paths or test arguments changed"
 			}
-			kept = if (code != "" && k.code == code) k else null
-		} catch (e: IoError | ParseError) {}
+		} catch (e: IoError | ParseError) {
+			if (code != "" && e instanceof ParseError) {
+				miss = "invalid cache entry"
+			} else if (code != "" && e instanceof IoError && e.kind != "NotFound") {
+				miss = `cannot read cache entry (${e.kind})`
+			}
+		}
 		if (exists(tmp)) {
 			removeAll(tmp)
 		}
 		mkdirAll(tmp)
-		return new Held(main, l, stat(tmp).modified, kept)
+		return new Held(main, l, stat(tmp).modified, kept, miss, selected, explain)
 	} catch (e: IoError) {
 		lock?.close()
 		return () => failure(e)
@@ -898,18 +947,46 @@ function together(mains: string[], f: Compile): (main: string) => string[] throw
 	}
 }
 
-/// The tests of kept k that pass still, by tests, each the name of one and the hash of the code it runs: of the same
-/// hash, while the files it read are as they were, and those the initialization read, and those of the build's files
-/// that are not bober's sources or are builtin/'s.
-function passing(k: TestCache | null, built: string[], tests: [string, string][]): [string, string, string[]][] {
+/// Keep every still valid result, including those outside the selection. In declaration order, tell the runtime
+/// which tests to skip (s), report as passed (p), or run (r).
+function passing(h: Held, built: string[], tests: [string, string][]):
+	[[string, string, string[]][], string] {
+	const k = h.kept
 	const files = new HashMap[string, bool]()
 	for (const f of k?.files ?? []) {
 		files.set(f[0], unchanged(f))
 	}
-	const same = (x: string) => files.get(x) ?? false
-	const other = built.filter(x => !endsWith(x, ".bob") || builtin(x))
-	return if (k == null || ![...other, ...k.init].every(same)) []
-		else k.passed.filter(t => tests.some(x => x[0] == t[0] && x[1] == t[1]) && t[2].every(same))
+	const changed = (x: string) => !(files.get(x) ?? false)
+	const other = built.find(x => (!endsWith(x, ".bob") || builtin(x)) && changed(x))
+	const init = k?.init.find(changed)
+	const common = if (k == null) h.miss else if (other != null) `build input changed (${other})`
+		else if (init != null) `initialization input changed (${init})` else ""
+	const passed: [string, string, string[]][] = []
+	const prior = new HashMap[string, [string, string, string[]]]()
+	for (const t of k?.passed ?? []) {
+		prior.set(t[0], t)
+	}
+	let plan = ""
+	for (const [name, hash] of tests) {
+		const t = prior.get(name)
+		const input = t?.[2].find(changed)
+		const why = if (common != "") common else if (t == null) "no previous passing result"
+			else if (t[1] != hash) "reachable code changed" else if (input != null) `input file changed (${input})`
+			else ""
+		if (why == "") {
+			passed.push(t!)
+		}
+		if (h.selected != null && !h.selected!.has(name)) {
+			plan += "s"
+			continue
+		}
+		plan += if (why == "") "p" else "r"
+		runs[if (why == "") 0 else 1]++
+		if (h.explain) {
+			explainTest(h.main, name, if (why == "") "cached" else `rerun: ${why}`)
+		}
+	}
+	return [passed, plan]
 }
 
 /// Kept k's files by path.
@@ -922,7 +999,7 @@ function byPath(k: TestCache | null): HashMap[string, [string, string, string]] 
 }
 
 /// What runTests gives of the tests p runs, held as h, built of files, kept by code unless code is "": of tests, each
-/// its name and the hash of the code it runs, all but those passed, which pass still, or none if p is null.
+/// its name and the hash of the code it runs. The report covers the selection, the cache all valid results.
 function tested(p: process.Process | null, h: Held, code: string, files: string[], tests: [string, string][],
 	passed: [string, string, string[]][]): [i32, string] {
 	const out = `${dir}/tmp/${flat(h.main)}.log`
@@ -930,7 +1007,8 @@ function tested(p: process.Process | null, h: Held, code: string, files: string[
 		const status = p?.wait() ?? 0
 		// The report, which a crash cuts off after the key of the test it was in, then the files each test read, and
 		// those the initialization read.
-		const text = if (p == null) `{${tests.map(t => `${quoted(t[0])}:"ok"`).join(",")}}\n{}\n${encode(h.kept!.init)}`
+		const text = if (p == null) passedReport(h.selected?.values().toArray() ?? tests.map(t => t[0]))
+				+ `\n{}\n${encode(h.kept!.init)}`
 			else trim(readFile(out))
 		const nl = indexOf(text, "\n")
 		const report = if (nl < 0) text else text.slice(0, nl)
@@ -946,12 +1024,17 @@ function tested(p: process.Process | null, h: Held, code: string, files: string[
 					for (const [name, reads] of decodeJson[Keys](lines[0]).all) {
 						const t = tests.find(x => x[0] == name)
 						const ok = entries.some(e => e[0] == name && e[1].text == `"ok"`)
-						if (t != null && reads.text != "null" && ok && indexOf(name, "\n") < 0) {
-							// as BOBER_PASSED lists them
+						if (t != null && startsWith(reads.text, "[") && ok) {
 							k.passed.push([name, t[1], decodeJson[string[]](reads.text)])
+						} else if (h.explain) {
+							const why = if (reads.text == "null") "test crashed" else if (!ok) "test failed"
+								else decodeJson[string](reads.text)
+							explainTest(h.main, name, `not cached: ${why}`)
 						}
 					}
-					k.report = if (status == 0 && k.passed.length == tests.length) r else ""
+					if (status == 0 && k.passed.length == tests.length) {
+						k.report = if (h.selected == null) r else passedReport(tests.map(t => t[0]))
+					}
 					const all = [...files, ...k.init]
 					for (const t of k.passed) {
 						all.push(...t[2])
@@ -964,6 +1047,16 @@ function tested(p: process.Process | null, h: Held, code: string, files: string[
 						return [x, stamp,
 							if (f != null && f[1] == stamp && f[2] != "changed") f[2] else hashOf(x, stamp, h.since)]
 					})
+					if (h.explain) {
+						const changed = new Set[string](k.files.filter(f => f[2] == "changed").map(f => f[0]))
+						const init = k.init.find(x => changed.has(x))
+						for (const [name, _, inputs] of k.passed) {
+							const path = init ?? inputs.find(x => changed.has(x))
+							if (path != null && (h.selected?.has(name) ?? true)) {
+								explainTest(h.main, name, `not cached: input changed during run (${path})`)
+							}
+						}
+					}
 					mkdirAll(`${dir}/kept`)
 					save(`${dir}/kept/${flat(h.main)}`, encode(k))
 				}
@@ -1019,16 +1112,64 @@ function unchanged(f: [string, string, string]): bool {
 	return if (stamp == f[1]) f[2] != "changed" else hashOf(f[0], stamp) == f[2]
 }
 
-/// Whether the file at path declares a test, or does not parse, which its test run then reports.
-function hasTests(path: string): bool {
+/// Match each -name during discovery, so a typo fails before starting any tests.
+class TestNames {
+	patterns: string[]
+	private expressions: regex.Regex[] = []
+	private found = new Set[string]()
+	selected = new HashMap[string, Set[string]]()
+	malformed = false
+
+	constructor(patterns: string[]) {
+		this.patterns = patterns
+		for (const pattern of patterns) {
+			try {
+				this.expressions.push(regex.compile(pattern))
+			} catch (e: ParseError) {
+				throw new CompileError(`test: invalid -name regular expression ${quoted(pattern)}: ${e}`)
+			}
+		}
+	}
+
+	discover(path: string, name: string) {
+		for (const i of 0 ... this.patterns.length - 1) {
+			if (this.expressions[i].test(name)) {
+				this.found.add(this.patterns[i])
+				if (!this.selected.has(path)) {
+					this.selected.set(path, new Set[string]())
+				}
+				this.selected.get(path)!.add(name)
+			}
+		}
+	}
+
+	check() {
+		for (const pattern of this.patterns) {
+			if (!this.malformed && !this.found.has(pattern)) {
+				throw new CompileError(`test: no top-level test matches -name ${quoted(pattern)}`)
+			}
+		}
+	}
+}
+
+/// Whether path declares a selected test, or does not parse, which its test run then reports.
+function hasTests(path: string, names: TestNames): bool {
 	const p = new Parser(readFile(path))
 	try {
 		let t = p.parse()
-		while (t != null && t.kind != "test") {
+		while (t != null) {
+			if (t.kind == "test") {
+				if (names.patterns.length == 0) {
+					return true
+				}
+				const loc = t.parts![0].t.loc
+				names.discover(path, unquoted(p.src.slice(loc.pos, loc.end())))
+			}
 			t = p.parse()
 		}
-		return t != null
+		return names.selected.has(path)
 	} catch (e: SyntaxError) {
+		names.malformed = true
 		return true
 	}
 }
@@ -1043,8 +1184,8 @@ export function build(main: string, tests: bool, f: Compile, pin: bool): string[
 	return if (f.wasm || f.js) toTarget(main, tests, f) else programs([main], tests, f, pin)(main)
 }
 
-/// The files the program build built last, natively, is built of (inputs), by which its tests' results are kept
-/// (runTests), and its tests, each its name and the hash of the code it runs (Reached).
+/// The last build's inputs and tests in declaration order, each its name and the hash of the code it runs
+/// (Reached). JS and Wasm use just the names for selection, without input files or hashes.
 let built: string[] = []
 let hashes: [string, string][] = []
 /// The sources of the C the builds compiled or found current (newer, cmake).
@@ -1563,6 +1704,10 @@ function toTarget(main: string, tests: bool, f: Compile,
 	const p = lower([main], f.headers.I, [], targetSource(f.js))
 	const m = p.module(normal(main))
 	mono(p, m)
+	if (tests) {
+		built = []
+		hashes = p.modules[m].decls.filter(d => p.decls[d].kind == decl.Test).map(d => [p.strings[p.decls[d].name], ""])
+	}
 	mkdirAll(parent(file))
 	const host = rooted(join(root, if (packaged()) "lib/host.mjs" else "builtin/wasm/host.mjs"))
 	if (f.js) {
