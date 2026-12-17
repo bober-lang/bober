@@ -15,6 +15,7 @@
 #include "rt.h"
 #endif
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #define STACK (1 << 20)  // of address space, committed as used
@@ -37,6 +38,7 @@ typedef struct Fiber {
 typedef struct {
   Link ran, idle;  // those that ran since the last collection, the running one among them, and the others
   Fiber first, *running, *dead, **ready;  // ready: the heap of those ready
+  char *spare;
   long n, room, nth;  // of the heap: how many, room for, how many queued ever
   int hosted;
 } Fibers;
@@ -87,13 +89,17 @@ __asm__(".globl " SYM(bober_switch) "\n" SYM(bober_switch) ":\n"
 #define PUSHED_FP 5  // where among what it pushed rbp is
 #endif
 
-/// Runs fiber f, keeping where the running one parks; frees the stack of one that ended.
+/// Runs fiber f, keeping where the running one parks. Once off an ended fiber's stack, keeps at most one for reuse.
 static void to(Fiber *f) {
   Fiber *self = fb.running;
   fb.running = f;
   off(f), onto(f, &fb.ran);
   bober_switch(&self->sp, f->sp);
-  if (fb.dead) munmap(fb.dead->stack, STACK), free(fb.dead), fb.dead = 0;
+  if (fb.dead) {
+    if (fb.spare) munmap(fb.dead->stack, STACK);
+    else fb.spare = fb.dead->stack;
+    free(fb.dead), fb.dead = 0;
+  }
 }
 
 /// Whether a goes before b among those ready.
@@ -154,18 +160,24 @@ static void begin(void) {
 
 void bober_fiber(uint64_t f) {
   Fiber *n = calloc(1, sizeof *n);
-  n->stack = mmap(0, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-  // The guard faults, so that a fiber that overflows its stack stops rather than writes over the one below.
-  if (!n || n->stack == MAP_FAILED || mprotect(n->stack, GUARD, PROT_NONE)) bober_trap("out of memory", 0, -1);
+  if (!n) bober_trap("out of memory", 0, -1);
+  if (fb.spare) n->stack = fb.spare, fb.spare = 0;
+  else {
+    n->stack = mmap(0, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    // The guard faults, so that a fiber that overflows its stack stops rather than writes over the one below.
+    if (n->stack == MAP_FAILED || mprotect(n->stack, GUARD, PROT_NONE)) bober_trap("out of memory", 0, -1);
+  }
   void **top = (void **)(n->stack + STACK);
 #if defined(__aarch64__)
   extern char bober_enter[];
   n->sp = top - 20;  // x19 to x30 and d8 to d15, as bober_switch pops them
+  memset(n->sp, 0, 20 * sizeof *top);
   ((void **)n->sp)[0] = (void *)begin, ((void **)n->sp)[11] = bober_enter;
 #else
   *--top = 0;  // begin's return address
   *--top = (void *)begin;
   n->sp = top - 6;  // rbp, rbx and r12 to r15, as bober_switch pops them
+  memset(n->sp, 0, 6 * sizeof *top);
 #endif
   n->run = (void *)(uintptr_t)f, n->nice = fb.running->nice;
   onto(n, &fb.ran);
@@ -255,6 +267,7 @@ void bober_fibers_reset(void) {
     if (f != &fb.first) munmap(f->stack, STACK), f->dropped = 1;
   }
   if (fb.dead) munmap(fb.dead->stack, STACK), free(fb.dead), fb.dead = 0;
+  if (fb.spare) munmap(fb.spare, STACK), fb.spare = 0;
   free(fb.ready);
   fb.running = &fb.first, fb.first.at = fb.first.nice = 0, fb.ready = 0, fb.n = fb.room = 0;
   fb.hosted = 0;
