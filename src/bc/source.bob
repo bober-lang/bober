@@ -1,22 +1,69 @@
 //! A Program's module printed back as source, signatures from their types as written (Decl.spelled).
 
 import { fromBits } from "../../builtin/math"
-import { endsWith, indexOf, startsWith } from "../../std/algo"
+import { endsWith, indexOf, sortBy, startsWith } from "../../std/algo"
 import { backtick, dollar, isDigit, lbrace, minus, quote } from "../../std/ascii"
-import { codePoint, escape, formatInt, quoted, replace, utf8 } from "../../std/string"
+import { codePoint, escape, formatInt, quoted, replace, trim, utf8 } from "../../std/string"
 import { CompileError } from "../error"
+import { format } from "../format"
+import { SyntaxError } from "../lex"
 import { Shape, prec } from "../parse"
 import * as decl from "./decl"
 import * as kind from "./kind"
 import * as op from "./op"
-import { Code, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, ConstNull, ConstStr,
-	Program } from "./program"
-import { inner, param, qualified, showType } from "./show"
+import { Code, ConstBlob, ConstBool, ConstFloat, ConstInt, ConstNull, ConstStr, Program } from "./program"
+import { inner, param, qualified, showCode, showType } from "./show"
+
+/// Module m reconstructed from its bytecode. Keep the rest readable when a body cannot be expressed as source.
+export function source(p: Program, m: i32): string throws CompileError {
+	const mod = p.modules[m]
+	const lines = mod.comments.filter(c => startsWith(c.text, "!")).map(c => "//" + c.text)
+	for (const x of mod.imports) {
+		const names: string[] = []
+		for (const [d, n] of x.names) {
+			names.push(p.strings[p.decls[d].name] + (if (n == 0) "" else " as " + p.strings[n]))
+		}
+		const what = if (x.ns != 0) `* as ${p.strings[x.ns]}` else `{ ${names.join(", ")} }`
+		lines.push(`import ${what} from ${quoted(p.strings[x.spec])}`)
+	}
+	const ds = mod.decls.slice(0, mod.decls.length)
+	sortBy(ds, (a, b) => p.decls[a].pos < p.decls[b].pos)
+	for (const d of ds) {
+		lines.push(declaration(p, d))
+	}
+	const src = lines.join("\n") + "\n"
+	try {
+		return format(src)
+	} catch (e: SyntaxError) {
+		throw new CompileError(`${mod.path}: cannot format decompiled source at ${e.loc.pos}: ${e.msg}`)
+	}
+}
+
+function declaration(p: Program, d: i32): string throws CompileError {
+	const x = p.decls[d]
+	const doc = if (x.doc == 0) "" else "/// " + replace(p.strings[x.doc], "\n", "\n/// ") + "\n"
+	const head = doc + (if (x.kind == decl.Test) "test " + quoted(p.strings[x.name]) else signature(p, d, true, true))
+	if (x.kind == decl.Class || x.kind == decl.Interface) {
+		return head + " " + braced(x.members.map(y => declaration(p, y)))
+	}
+	if ((x.kind == decl.Function || x.kind == decl.Test) && x.coded()) {
+		try {
+			return head + " " + braced([body(p, d)])
+		} catch (why: string) {
+			return head + " " + braced([bytecode(p, x.code()!, why)])
+		}
+	}
+	return head
+}
+
+function bytecode(p: Program, c: Code, why: string): string {
+	return `// Bytecode (${why}):\n// ${replace(trim(showCode(p, c)), "\n", "\n// ")}`
+}
 
 /// Decl d's signature on one line: its mods, keyword, name, type params, params with their defaults, result, throws, a
 /// var's type and, if value, its value, supertypes and tags; a var's type as resolved if neither type nor value is
-/// written.
-export function signature(p: Program, d: i32, value = true): string throws CompileError {
+/// written. For a full module, keep multiline initializers and show the bytecode of one that does not print.
+export function signature(p: Program, d: i32, value = true, full = false): string throws CompileError {
 	const x = p.decls[d]
 	const at = x.module
 	const s = x.spelled
@@ -46,12 +93,15 @@ export function signature(p: Program, d: i32, value = true): string throws Compi
 				return `...${showType(p, x.type, at)}${tags}`
 			}
 			const e = if (value && x.code() != null) expr(p, x.code()!, 0, x.code()!.ops.length - 1, at) else ""
-			const v = if (indexOf(e, "\n") < 0) e else "" // but of more lines, as a closure's
+			const v = if (full || indexOf(e, "\n") < 0) e else ""
 			// Its type as written, else as resolved, a const's of one value its base, but of a value that says it.
 			const r = if (p.kind(x.type) == kind.Literal) p.a(x.type) else x.type
 			const t = if (s != 0) s else if (v != "" && says(x.code()!, r)) 0 else r
 			out += (if (top) (if ((x.mods & decl.Readonly) != 0) "const " else "let ") else "") + name
 				+ (if (t == 0) "" else `: ${showType(p, t, at)}`) + tags
+			if (full && v == "" && x.coded()) {
+				return out + "\n" + bytecode(p, x.code()!, "initializer")
+			}
 			return out + (if (v == "") "" else ` = ${v}`)
 		case decl.Alias: return `${out}type ${name}${params(p, d)}${tags} = ${showType(p, s, at)}`
 		case decl.Class, decl.Interface:
@@ -84,7 +134,7 @@ function params(p: Program, d: i32): string {
 	const at = p.decls[d].module
 	const ps = p.decls[d].params.filter(x => !endsWith(p.strings[x.name], "[readonly]"))
 	return if (ps.length == 0) ""
-		else `[${ps.map(x => p.strings[x.name] + (if (x.constraint == 0) "" else ` extends ${showType(p, x.constraint, at)}`) + (if (x.fallback == 0) "" else ` = ${showType(p, x.fallback, at)}`)).join(", ")}]`
+		else `[${ps.map(x => p.strings[x.name] + (if (x.constraint == 0) "" else ` extends ${showType(p, x.exactConstraint, at)}`) + (if (x.fallback == 0) "" else ` = ${showType(p, x.exactFallback, at)}`)).join(", ")}]`
 }
 
 /// The default of param i of function d, as expr prints it.
@@ -230,7 +280,7 @@ class Printer {
 	blocks: i32[] = []
 	/// Per local, whether it is declared: a param, a capture, or one whose declaration is printed.
 	declared: bool[] = []
-	/// Per temporary that keeps a compound assignment's object or index, that, else null.
+	/// Per temporary, the expression it keeps for a compound assignment, chained comparison or async call.
 	held: ([string, i32] | null)[] = []
 	/// The op printed next.
 	i = 0
@@ -321,9 +371,22 @@ class Printer {
 		return ts
 	}
 
-	/// Type t as source, parenthesized if tight and it is a union or function; throws where a local holds it.
+	/// Type t as source, parenthesized if tight and it is a union or function. A reflected type names its local.
 	private type(t: i32, tight = false): string throws string {
-		if (this.p.reflected(t) || numbered(this.p, t)) {
+		const p = this.p
+		if (p.kind(t) == kind.Array && p.reflected(t)) {
+			return `${this.type(p.a(t), true)}[]`
+		}
+		if (p.kind(t) == kind.Of) {
+			const n = this.c.locals[p.a(t)].name
+			if (n != 0) {
+				return p.strings[n] + (if (p.b(t) == 0) "" else "." + p.strings[p.b(t)])
+			}
+		}
+		if (p.kind(t) == kind.Member) {
+			return field(this.type(p.a(t), true), p.strings[p.b(t)])
+		}
+		if (p.reflected(t) || numbered(p, t)) {
 			throw "a type a local holds"
 		}
 		return if (tight) inner(this.p, t, this.at) else showType(this.p, t, this.at)
@@ -437,10 +500,15 @@ class Printer {
 			} else if (a == p.lang("show") || this.marked(i, op.Template) >= 0) {
 				// a template of just a value, or a piece's toString
 				this.push(piece(this.top()), Tpl)
+			} else if (a == p.lang("zero") && this.marked(i + 1, op.Unset) >= 0) {
+				this.push("", atom) // an uninitialized local, whose store prints just its declaration
 			} else if (lowered.some(n => a == p.lang(n))
 				&& p.decls[a].module != at
 				&& !p.modules[at].imports.some(x => x.names.some(e => e[0] == a))) {
-				throw `a call of ${p.strings[p.decls[a].name]}, which lower makes`
+				if (a != p.lang("wait") && a != p.lang("race")) {
+					throw `a call of ${p.strings[p.decls[a].name]}, which lower makes`
+				}
+				this.push(`await ${if (a == p.lang("race")) "..." else ""}${this.pop(prefix)}`, prefix)
 			} else if (a == p.lang("newArray")) {
 				this.push(`new ${this.type(p.lists[b][0], true)}[](${this.pop(0)})`, atom)
 			} else if (a == p.lang("pushBytes")) {
@@ -471,10 +539,14 @@ class Printer {
 				const args = this.take(a)
 				this.push(suffix(this.pop(atom), `(${args})`), atom)
 			case op.New:
-				if (p.kind(a) != kind.Named) {
+				// A type parameter constrained to be constructible takes no arguments.
+				if (p.kind(a) != kind.Named
+					&& p.kind(a) != kind.Param
+					&& p.kind(a) != kind.Of
+					&& p.kind(a) != kind.Member) {
 					throw "a New of no class"
 				}
-				const ctor = p.find(p.decls[p.a(a)].module, p.a(a), "constructor")
+				const ctor = if (p.kind(a) == kind.Named) p.find(p.decls[p.a(a)].module, p.a(a), "constructor") else -1
 				const args = this.take(if (ctor < 0) 0 else p.items(p.decls[ctor].type).length)
 				this.push(`new ${this.spelled(i, a)}(${args})`, atom)
 			case op.Array:
@@ -497,7 +569,26 @@ class Printer {
 						atom]
 				}
 				this.push(if (b == 0) "{}" else `{ ${this.take(b)} }`, atom)
-			case op.Closure: this.closure(a)
+			case op.Closure: if (c.ops[i + 1] == op.Call && c.a(i + 1) == p.lang("start") && p.decls[a].spelled == 0) {
+				// The caller evaluated the operands into temporaries captured by the deferred call.
+				const code = p.decls[a].code()!
+				const call = new Printer(p, code, at, 0)
+				const captures = c.items(c.c(i))
+				for (const j of 0 ... captures.length - 1) {
+					call.held[code.captures[j]] = this.held[captures[j]]
+				}
+				let end = 0
+				while (end < code.ops.length
+					&& code.ops[end] != op.Drop
+					&& code.ops[end] != op.Return
+					&& code.ops[end] != op.Unreachable) {
+					end++
+				}
+				this.push(`async ${text(call.value(end))}`, prefix)
+				this.i++
+			} else {
+				this.closure(a)
+			}
 			case op.Drop: this.line(this.pop(0))
 			case op.SetLocal: this.local(i, a)
 			case op.SetMember, op.SetField, op.SetSubscript, op.SetGlobal:
@@ -635,6 +726,10 @@ class Printer {
 			const t = this.marked(i, op.Spelled)
 			return this.line(`${this.declare([l])}${name}` + (if (t < 0) "" else `: ${this.type(t)}`)
 				+ (if (this.marked(i, op.Unset) >= 0) "" else ` = ${text(v)}`))
+		}
+		if (i > 0 && c.ops[i - 1] == op.Fresh && c.a(i - 1) == l) {
+			this.held[l] = this.top() // an async operand
+			return
 		}
 		switch ([op.Switch, op.Pattern, op.Spread, op.Kept].find(f => this.marked(i, f) >= 0) ?? 0) {
 			case op.Switch: this.cases(l)
@@ -861,7 +956,19 @@ class Printer {
 		const end = if (c.ops[e] == op.Else) c.next(e) else e
 		const cond = this.top()
 		this.blocks.push(Other)
-		if (t != kind.None) {
+		if (t == kind.Bool
+			&& cond[1] == 4
+			&& c.ops[i + 1] == op.Local
+			&& c.locals[c.a(i + 1)].name == 0
+			&& end == e + 2
+			&& c.ops[e + 1] == op.False
+			&& c.ops[i - 2] == op.Local
+			&& c.a(i - 2) == c.a(i + 1)) {
+			// A chained comparison reuses the middle operand. Continue printing from the comparison so far.
+			this.held[c.a(i + 1)] = [text(cond), atom]
+			const rest = this.value(e)
+			this.stack.push(rest)
+		} else if (t != kind.None) {
 			const x = this.value(e)
 			this.i = e + 1
 			const y = this.value(end)
@@ -921,24 +1028,24 @@ class Printer {
 		while (j < end && c.ops[j] != op.Loop && c.ops[j] != op.Each) {
 			j = if (op.opens[c.ops[j]]) this.close(j) + 1 else j + 1
 		}
-		if (j == end || this.close(j) != end - 1 || c.ops[end - 2] != op.Br && c.ops[j] == op.Loop) {
+		if (j == end || this.close(j) != end - 1) {
 			throw "a Block"
 		}
 		if (j == i + 1) {
-			// while: its condition negated to leave it, but of true
+			// A while may end in a return, throw or break instead of a branch back to its start.
+			const stop = if (c.ops[end - 2] == op.Br && c.a(end - 2) == 0) end - 2 else end - 1
 			this.blocks.append([Break, Continue])
 			let k = j + 1
-			while (k < end - 2 && c.ops[k] != op.BrIf) {
+			while (k < stop && c.ops[k] != op.BrIf) {
 				k = if (op.opens[c.ops[k]]) this.close(k) + 1 else k + 1
 			}
 			this.i = j + 1
-			if (k < end - 2 && c.ops[k - 1] != op.Not) {
+			if (k < stop && c.ops[k - 1] != op.Not) {
 				throw "a while"
 			}
-			const cond = if (k == end - 2) "true" else text(this.value(k - 1))
-			this.i = if (k == end - 2) j + 1 else k + 1
-			// to the Br back to its start, which lower leaves out after a break
-			const ls = this.statements(if (c.a(end - 2) == 0) end - 2 else end - 1)
+			const cond = if (k == stop) "true" else text(this.value(k - 1))
+			this.i = if (k == stop) j + 1 else k + 1
+			const ls = this.statements(stop)
 			this.blocks = this.blocks.slice(0, this.blocks.length - 2)
 			this.line(`while (${cond}) ${braced(ls)}`)
 			this.i = end + 1
