@@ -180,9 +180,9 @@ uint64_t bober_random(void);
 /// n bytes at p for keys, from the system's CSPRNG; in tests random's. 0, or -errno if that failed.
 long bober_entropy(unsigned char *p, long n);
 /// The time in ns since a fixed point, which nothing sets back or forward: for deadlines. In tests, bober_logical: it
-/// starts at 1, as 0 is none to deadlines, and only a wait moves it, once no isolate runs and no socket is ready, to the
-/// soonest deadline of theirs or timer of their network (src/net.h); what another process sends, or another isolate
-/// through the kernel, is not waited for.
+/// starts at 1, as 0 is none to deadlines. Once no isolate runs and no socket is ready, a wait moves it to the
+/// soonest deadline or network timer (src/net.h). A pending child wait or file sync keeps the isolate running.
+/// Waiting for data another process or isolate sends through the kernel does not.
 int64_t bober_mono(void);
 /// The logical time in tests, which the end of a subtest sets back to where it began, for isolates that still run too;
 /// -1 elsewhere. A subtest takes none of what runs around it: a deadline set outside it, by a fiber or an isolate
@@ -192,8 +192,8 @@ extern int64_t bober_logical;
 
 // I/O, through which std makes every system call, so that it needs no header of the system's: src/io.c translates
 // each for where it runs, through its libc. A call gives a result >= 0 or a failure < 0, which only bober_io_kind
-// reads. Only sockets wait: a call on one that would block gives BOBER_IO_AGAIN, and the caller parks until it is ready
-// (bober_io_ready) and calls again. No call parks, so buffers may be in the heap, which the collector moves meanwhile.
+// reads. A socket call that would block gives BOBER_IO_AGAIN. The caller parks until it is ready (bober_io_ready)
+// and calls again. Calls taking buffers never park, so the buffers may be in the moving heap.
 // Paths, hosts, modes and nets are C strings; a timeout is in ns, 0 for none.
 
 /// What a call on a socket gives that would block, below every failure.
@@ -208,15 +208,14 @@ const char *bober_io_kind(long r);
 long bober_io_ready(int fd, int write, long timeout);
 /// Parks for ns.
 void bober_io_sleep(long ns);
-/// Waits for the kernel to find a socket fibers wait on ready, or for their soonest deadline, and wakes those fibers;
-/// what bober_park does once no fiber is ready. 0, at once, if none waits: every fiber is parked, which bober_park then
-/// traps on.
+/// Waits for I/O, a child process to exit or the soonest deadline, and wakes the waiting fibers.
+/// Called by bober_park once no fiber is ready. Returns 0 if no event can wake a fiber.
 int bober_io_wait(void);
 /// What bober_io_wait does, but without waiting: for bober_yield.
 void bober_io_poll(void);
 /// This isolate's queue of the kernel, which bober_io_wait waits on, made if none is yet: its descriptor.
 int bober_io_queue(void);
-/// The ns till the soonest deadline of its fibers, 0 if it passed or a signal came to them, -1 if none has one.
+/// The ns till the next deadline or child poll, 0 if due or a signal came, -1 for no limit.
 long bober_io_timeout(void);
 /// Forgets the fibers waiting and ends the subscriptions to signals of this isolate, before its fibers are dropped.
 void bober_io_cancel(void);
@@ -237,6 +236,7 @@ long bober_io_size(int fd);
 /// A descriptor, to read and write, of a new file at path of fd's first n bytes, zeros past its end: copied by the
 /// kernel, which shares their blocks where the file system can, else copies its data only, its holes kept.
 long bober_io_copy(int fd, const char *path, unsigned long n);
+/// Parks the calling fiber until fsync finishes. Closing fd meanwhile leaves the submitted sync on the original file.
 long bober_io_sync(int fd);
 /// 1 if fd is a terminal, else 0.
 long bober_io_isatty(int fd);
