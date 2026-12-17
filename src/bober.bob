@@ -2288,8 +2288,23 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	const [files, cxx] = linking()
 	const cxxs: string[] = if (cxx) [`${lib}/libc++.a`, `${lib}/libc++abi.a`] else []
 	const archives: string[] = []
+	// All the glue files (glued) share a key. Unlink the ones no longer in use before linking their
+	// replacements, or an earlier weak definition wins, even across a change of the names imported.
+	const heldGlue = if (c.release) [] else l.holds(glueKey())
+	for (const h of heldGlue) {
+		if (!files.includes(h)) {
+			l.remove(h)
+		}
+	}
 	for (const f of if (c.release) []
 		else [...files, ...(if (apple) [] else [...cxxs, `${lib}/libunwind.a`, `${lib}/libclang_rt.builtins.a`])]) {
+		if (startsWith(f, `${glueKey()}@`)) {
+			parts.push(f)
+			if (!heldGlue.includes(f)) {
+				l.add(format.read(f, readFile(f), l.sink))
+			}
+			continue
+		}
 		// An object's unit, as one that stands for an archive, is named by its file's time and size.
 		const info = stat(f)
 		const name = `${f}@${info.modified}.${info.size}`
@@ -3168,23 +3183,49 @@ function launcher(out: string): string {
 	return exe
 }
 
-/// The archive out.a of c's sources, each compiled into out, with c's private headers and those of includes, where
-/// older than it, or all where pkg, its bober.pkg, or a header of c's is newer than the archive, by bobcc.
+/// An object's stamp and the paths it depends on with their stamps (stampOf).
+type Dependencies = [string, [string, string][]]
+
+/// The archive out.a of c's sources, each compiled into out with c's private headers and those of includes.
+/// Each object keeps the files bobcc looked for, including quoted includes beside a source or another header,
+/// and paths it tried before finding one. A header added there can change which file it includes.
 function archive(c: CLib, out: string, pkg: string, includes: string[]): string {
 	const a = `${out}.a`
 	const skip = globs(c.exclude)
-	const all = !newer(a, [pkg, ...globs([...c.include, ...c.private].map(d => `${d}/**/*.h`))])
 	const dirs = [...c.private, ...includes]
 	const objects: string[] = []
+	const stamps = new HashMap[string, string]()
+	const stamp = (f: string) => {
+		if (!stamps.has(f)) {
+			stamps.set(f, stampOf(f))
+		}
+		return stamps.get(f)!
+	}
 	for (const s of globs(c.sources).filter(s => !skip.includes(s))) {
 		const o = `${out}/${rel(c.src as string, s)!}.o`
-		// newer first, that made has s though all be compiled
-		if (!newer(o, [s]) || all) {
+		const deps = `${o}.d`
+		let current = false
+		if (newer(o, [pkg, s])) {
+			try {
+				const [version, reads] = decodeJson[Dependencies](readFile(deps))
+				current = version == stampOf(o) && reads.every(r => stamp(r[0]) == r[1])
+			} catch (e: IoError | ParseError) {}
+		}
+		if (!current) {
 			mkdirAll(parent(o))
-			object(sysroot, s, o, dirs, c.defines)
+			const reads: [string, string][] = []
+			object(sysroot, s, o, dirs, c.defines, f => {
+				if (f != s) {
+					reads.push([f, stamp(f)])
+				}
+			})
+			const tmp = `${deps}.${getpid()}`
+			save(tmp, encode([stampOf(o), reads] as Dependencies))
+			rename(tmp, deps)
 		}
 		objects.push(o)
 	}
+	made.push(...stamps.keys().toArray())
 	if (!newer(a, objects)) {
 		if (exists(a)) {
 			remove(a)
@@ -3315,10 +3356,13 @@ function newer(path: string, sources: string[]): bool {
 	return true
 }
 
+/// The key relink finds the glue objects by.
+function glueKey(): string { return `${dir}/glue` }
+
 /// The object of the C that defines the static functions of module m of p, if a C header's module, whose path is the header's and
-/// the names imported (src/check.bob, Modules.header), or null. Its files are named by the header's name and a hash of the
-/// module's path, as the names would make too long a file name, and a hash of its C, which names the compiler and the
-/// headers as bound, that it is compiled again only once that changed.
+/// the names imported (src/check.bob, Modules.header), or null. The object's name is also its unit's (relink):
+/// glue@, a hash of the module's path, as the names would make too long a file name, and a hash of its C with the
+/// compiler and the headers as bound, that it is compiled again only once that changed.
 function glued(p: Program, m: i32, includes: string[]): string | null {
 	const path = p.modules[m].path
 	const at = indexOf(path, ": ")
@@ -3332,7 +3376,7 @@ function glued(p: Program, m: i32, includes: string[]): string | null {
 	}
 	const f = `${dir}/${base(header)}.${hash(path)}`
 	const text = `// ${compilerId()} ${hash(bound.get(path)?.bytes(path) ?? "")} ${includes.join(" ")}\n${c}`
-	const o = `${f}.${hash(text)}.o`
+	const o = `${glueKey()}@${hash(path)}.${hash(text)}.o`
 	if (!exists(o)) {
 		const tmp = `${o}.${getpid()}` // its own, as another bober may be at it too
 		const source = `${f}.${hash(c)}.c` // by its text, as it names the object's FILE symbol
