@@ -207,6 +207,9 @@ export class Member {
 /// What a function or method may throw ([try, throw]): the types it lists, else those inferred from its body's sites.
 class Errors {
 	types: Type[]
+	owner: Decl | null = null
+	method: Member | null = null
+	solved = false
 	/// Whether types are listed, not inferred: as it lists them, or is exported or main and lists none, or once its
 	/// module's inferred them.
 	listed = false
@@ -1098,7 +1101,11 @@ class Linked {
 			case kind.FixedArray: return Type.fixed(this.type(a), b)
 			case kind.Sized: return Type.sized(this.type(a), this.type(b))
 			case kind.Union: return Type.union(ts())
-			case kind.Func, kind.Throws: return this.fn(t, [])
+			case kind.Func, kind.Throws:
+				if (k == kind.Throws && p.kind(a) == kind.Named) {
+					return Type.async(this.type(a).base!, p.items(b).map(error => this.type(error)))
+				}
+				return this.fn(t, [])
 			case kind.Tuple:
 				const es = p.items(t)
 				const rest = es.length > 0 && p.kind(es[es.length - 1]) == kind.Rest
@@ -1398,6 +1405,7 @@ class Checker {
 	/// one of them are not yet wanted as, but give the literal their shape ([Generics]).
 	private inferring: Type[] = []
 	private inferredArgs: (Type | null)[] = []
+	private inferringDeferred = false
 	/// The narrowings to undo, with what each binding was narrowed to before.
 	private undo: Narrowing[] = []
 	/// The bindings narrowing params that no name declares, as the type of each of `T.fields` ([Reflection]).
@@ -1415,8 +1423,9 @@ class Checker {
 	private frozen: [Member, Loc, string][] = []
 	/// The declarations settled and not yet handed on.
 	private settled: Decl[] = []
-	/// The call of an async or spawn being checked, whose errors are unchecked.
+	/// The call of an async or spawn being checked, whose errors belong to its future.
 	private deferred: Node | null = null
+	private pendingFutures: [Errors, Loc, Type[]][] = []
 	/// The declaration of C named last in the statement or declaration being checked, which a type inferred there may
 	/// come from ([C headers]); a C file's declaration names itself.
 	private c = ""
@@ -1506,14 +1515,13 @@ class Checker {
 	/// not list, once, where it first escapes, but in a test file; it is not added to its errors, so no caller is warned
 	/// of it again ([try, throw]). Then all are listed, so that no module checked after notes its calls of them (thrown).
 	private escapes() {
-		for (const e of this.throwing.filter(e => !e.listed)) {
-			for (const s of e.sites) {
-				for (const t of s.escaping()) {
-					this.escape(e, t)
-				}
+		this.propagate(this.throwing.filter(source => !source.listed && !source.solved))
+		const tests = endsWith(this.m.path, ".test.bob")
+		for (const [source, at, known] of this.pendingFutures) {
+			if (!tests && source.types.some(error => !known.some(listed => error.fits(listed)))) {
+				this.report(at, "list the deferred function's errors to break the inference cycle", true)
 			}
 		}
-		const tests = endsWith(this.m.path, ".test.bob")
 		for (const e of this.throwing.filter(e => e.listed && !tests)) {
 			const known = [...e.types]
 			for (const s of e.sites) {
@@ -1528,6 +1536,72 @@ class Checker {
 		}
 		for (const e of this.throwing) {
 			e.listed = true
+		}
+	}
+
+	private prepareErrors(source: Errors) {
+		const owner = source.owner
+		if (owner == null) {
+			return
+		}
+		if (owner.state == "new") {
+			this.settle(owner)
+		} else if (owner.state == "busy" && source.method?.decl != null) {
+			const method = source.method!
+			this.within(owner, () => this.apart(() => {
+				this.host = owner.nominal!
+				this.locals.enter()
+				this.typeParams(owner.node!, this.host!.params ?? noTypes, false)
+				this.methodBody(method.decl!.node!, method, this.host!, null, null)
+				this.locals.leave()
+			}))
+		}
+	}
+
+	private futureErrors(root: Errors, at: Loc): Type[] {
+		if (root.listed || root.solved) {
+			return root.types
+		}
+		const todo = [root]
+		const batch: Errors[] = []
+		const seen = new Set[u64]()
+		let complete = true
+		while (todo.length > 0) {
+			const source = todo.pop()!
+			if (source.listed || source.solved || !seen.add(idOf(source))) { continue }
+			this.prepareErrors(source)
+			if (source.listed || source.solved) { continue }
+			if (source.owner?.state == "busy") {
+				complete = false
+				continue
+			}
+			batch.push(source)
+			for (const site of source.sites) {
+				if (!site.from.listed) {
+					todo.push(site.from)
+				}
+			}
+		}
+		this.propagate(batch)
+		if (!complete) {
+			for (const source of batch) {
+				source.solved = false
+			}
+			this.pendingFutures.push([root, at, [...root.types]])
+		}
+		return root.types
+	}
+
+	private propagate(batch: Errors[]) {
+		for (const source of batch) {
+			source.solved = true
+		}
+		for (const source of batch) {
+			for (const site of source.sites) {
+				for (const error of site.escaping()) {
+					this.escape(source, error)
+				}
+			}
 		}
 	}
 
@@ -1556,7 +1630,7 @@ class Checker {
 		const todo = [e]
 		while (todo.length > 0) {
 			const x = todo.pop()!
-			if (!x.listed && add(x.types, t)) {
+			if (x.solved && add(x.types, t)) {
 				for (const s of x.callers) {
 					if (s.passes(t)) {
 						todo.push(s.in)
@@ -1612,6 +1686,9 @@ class Checker {
 		const names = patternNames(operands(n)[0])
 		const d = new Decl(this.src, n, names[0].t)
 		d.errors.listed = isTok(n.parts![0], "export") || this.text(names[0].t) == "main"
+		if (n.kind == "function") {
+			d.errors.owner = d
+		}
 		if (n.kind == "class") {
 			d.nominal = this.nominal(n, d)
 			n.type = d.nominal
@@ -1792,6 +1869,7 @@ class Checker {
 			d.warning = this.warning(n)
 		})
 		d.state = "done"
+		d.errors.owner = null
 		if (d.failed) {
 			if (handsOnFailed) {
 				this.modules.decl(n, this.m.path, this.src)
@@ -2767,6 +2845,14 @@ class Checker {
 			a.method = m.kind == "method"
 			f.method = a.method
 			a.errors.listed = isTok(n.parts![0], "export") && !a.hidden
+			if (a.method) {
+				a.errors.owner = this.owner
+				a.errors.method = a
+				if (after(m, "throws") != null) {
+					a.errors.types = f.type.errors ?? noTypes
+					a.errors.listed = true
+				}
+			}
 			a.warning = this.warning(m)
 			a.state = state
 			if (t.kind == "class" && this.wall < 0 && (f.static || m.kind == "method") && f.name != "constructor") {
@@ -2924,7 +3010,7 @@ class Checker {
 			this.self = if (has(m, "static")) null else selfOf(t) // of which a param's default may be typed
 			f.type = this.function(m, null, false)
 		} else if (ann != null) {
-			f.embedded = ann.kind == "unary"
+			f.embedded = ann.t.kind == "..."
 			f.type = if (f.embedded) this.typeExpr(ann) else this.annotation(ann, after(m, "="))
 			f.made = !f.embedded && !f.static && after(m, "=") == null && t.kind == "class" && !sets.includes(f.name)
 		} else if (after(m, "=") == null) {
@@ -3003,6 +3089,18 @@ class Checker {
 		}
 	}
 
+	private methodBody(node: Node, member: Member, host: Type, builds: Type | null, user: Decl | null) {
+		member.errors.method = null
+		const static = has(node, "static")
+		this.method = if (!static && builds == null) member else null
+		this.self = if (static) null else selfOf(host)
+		this.user = member.decl ?? user
+		this.apart(() => {
+			this.function(node, null, true, member.errors, builds)
+		})
+		member.errors.owner = null
+	}
+
 	/// Checks what a class's type leaves out: that it implements its interfaces, its methods' bodies, and its annotated
 	/// members' initializers.
 	private classBody(n: Node, t: Type) {
@@ -3032,13 +3130,11 @@ class Checker {
 			const static = has(m, "static")
 			const a = about(t, this.key(m.t), static)
 			const builds = if (!static && this.key(m.t) == "constructor") t else null
-			this.method = if (m.kind == "method" && !static && builds == null) a else null // a constructor's is new
+			this.method = null
 			if (m.kind == "method") {
-				this.self = if (static) null else selfOf(t)
-				this.user = a.decl ?? user
-				this.apart(() => {
-					this.function(m, null, true, a.errors, builds)
-				})
+				if (a.errors.method != null) {
+					this.methodBody(m, a, t, builds, user)
+				}
 			} else if (fs.length == ms.length
 				&& after(m, ":") != null
 				&& after(m, "=") != null
@@ -3717,8 +3813,9 @@ class Checker {
 	/// nor an error of the function is warned of, once per function, where it first escapes, and is not among the
 	/// function's errors after, so that its callers are not warned of it again. A call of a function value, a nested
 	/// function, or a method the receiver's type does not declare itself (of a union, a type param, an embedded or
-	/// extended type) has the errors its type lists ([Function types]). Errors of a type param, the errors of `async c`
-	/// and `spawn c`, tests, a test file's functions and top-level initializers are unchecked.
+	/// extended type) has the errors its type lists ([Function types]). A deferred call's errors are checked at each
+	/// `await` ([Deferred computation]). Errors of a type param, tests, a test file's functions and top-level
+	/// initializers are unchecked.
 	///
 	/// ```
 	/// try { s = 1 + f() } catch (e: i32) { s = e }
@@ -4381,23 +4478,28 @@ class Checker {
 					const each = fs.kind == "array" && !fs.parts!.some(f => f.kind == "unary" && f.t.kind == "...")
 					for (const f of if (each) fs.parts! else [x]) {
 						const t = this.expr(f, null)
-						ts.push(this.awaited(if (f == x) elementOf(t)! else t, f))
+						ts.push(this.awaited(if (f == x) elementOf(t)! else t, f, n.t.loc))
 					}
 					return Type.tuple([I32, Type.union(ts)], false)
 				}
-				return this.awaited(this.expr(x, null), x)
+				return this.awaited(this.expr(x, null), x, n.t.loc)
 			case "async", "spawn":
 				if (x.kind != "call") {
 					throw this.error(start(x), `expected a call after ${op}`)
 				}
 				const deferred = this.deferred
 				this.deferred = x
-				const r = this.expr(x, null)
-				this.deferred = deferred
-				if (op == "spawn") {
-					this.crossing(x, r)
+				try {
+					const result = this.expr(x, null)
+					if (op == "spawn") {
+						this.crossing(x, result)
+					}
+					const errors = this.futureErrors(this.errorsOf(x.parts![0]), n.t.loc)
+					const trap = if (op == "spawn") this.prelude.get("Trap")?.type else null
+					return Type.async(result, if (trap == null) errors else [...errors, trap])
+				} finally {
+					this.deferred = deferred
 				}
-				return Type.async(r)
 			case "...":
 				const t = this.expr(x, want)
 				if (t.kind != "array" && based(t) != String) {
@@ -4416,6 +4518,11 @@ class Checker {
 	/// *fiber* and yields a *future*, an `async T`, where `T` is the call's result type. `await x` suspends the current
 	/// fiber until `x` finishes, then yields its result or rethrows what it threw. Any function may suspend. A call
 	/// runs to completion whether or not its future is awaited.
+	///
+	/// The errors of evaluating the callee and arguments are the caller's at once. The call's own errors belong to
+	/// the future: `async (T throws E)` yields `T` or throws `E` at each `await`. A plain `async T` lists none.
+	/// Error lists fit and infer as on function types ([Function types]). A race may throw any of its futures' errors.
+	/// A `spawn` future also lists `Trap`, for a trap in the spawned isolate.
 	///
 	/// `await ...fs` races the futures of an array. It suspends until at least one has finished and yields `[i, v]`,
 	/// the lowest finished index and its result, or rethrows what that call threw. Each completion wakes all its
@@ -4451,9 +4558,12 @@ class Checker {
 	/// const x = spawn work(new Point())   // the Point is copied
 	/// const y = spawn sum(points)         // error: a Point[] holds references to Points
 	/// ```
-	private awaited(t: Type, p: Node): Type {
+	private awaited(t: Type, p: Node, at: Loc): Type {
 		if (t.kind != "async") {
 			throw this.error(start(p), `expected an async, got ${show(t)}`)
+		}
+		if (t.errors != null) {
+			this.thrown(at, new Errors(t.errors!, true), t.errors!)
 		}
 		return t.base!
 	}
@@ -4940,7 +5050,7 @@ class Checker {
 			case "postfix": this.concrete(a, o.nonNull())
 			case "member": this.field(o, n.parts![1], assigned, isTok(a, "this"), reflectionView(a), selected)
 			case "index": this.index(o, n, assigned, want)
-			default: this.call(o.called() ?? o, a, n.parts!.slice(1, n.parts!.length), n.t, want)
+			default: this.call(o.called() ?? o, n, want)
 		}
 		if (n.kind == "call" && n != this.deferred) {
 			this.thrown(n.t.loc, this.errorsOf(a), a.type!.errors ?? noTypes)
@@ -5283,7 +5393,10 @@ class Checker {
 
 	/// The result of calling callee, of type f, with args, where want is wanted. The callee takes the type of f as
 	/// instantiated for the call.
-	private call(f: Type, callee: Node, args: Node[], at: Tok, want: Type | null): Type {
+	private call(f: Type, call: Node, want: Type | null): Type {
+		const callee = call.parts![0]
+		const args = call.parts!.slice(1, call.parts!.length)
+		const at = call.t
 		if (f.kind != "function") {
 			throw this.error(at.loc, `cannot call ${show(f)}`)
 		}
@@ -5294,7 +5407,7 @@ class Checker {
 			return Null
 		}
 		const known: (Type | null)[] = []
-		callee.targs = if (f.params != null) this.infer(f, args, at, known, want) else null
+		callee.targs = if (f.params != null) this.infer(f, args, call, known, want) else null
 		const g = if (callee.targs == null) f else f.instantiate(callee.targs!)
 		this.naming(() => this.args(g, args, at, known), true) // which type the result only through inference
 		callee.type = g
@@ -5523,7 +5636,7 @@ class Checker {
 			return null
 		}
 		const c = g.member("constructor")
-		p.targs = this.infer(returning(if (c?.kind == "function") c! else Type.function([], Null), g, ps), args, n.t,
+		p.targs = this.infer(returning(if (c?.kind == "function") c! else Type.function([], Null), g, ps), args, n,
 			known, want)
 		p.type = g.instantiate(p.targs!)
 		return p.type
@@ -5733,6 +5846,11 @@ class Checker {
 					add(es, e)
 				}
 			}
+			if (this.inferringDeferred && w?.errors?.some(error => this.inferring.includes(error)) == true) {
+				for (const error of this.futureErrors(f.errors!, n.t.loc)) {
+					add(es, error)
+				}
+			}
 			t = returning(sig, r, [], es)
 			this.c = if (f.c != "") f.c else this.c
 		} finally {
@@ -5747,7 +5865,7 @@ class Checker {
 		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
 		}
-		if (w != null && w.errors?.some(e => this.inferring.includes(e)) == true) {
+		if (!this.inferringDeferred && w != null && w.errors?.some(e => this.inferring.includes(e)) == true) {
 			// the errors inferred in its module, after, are those of the call it is passed to for a type param's, but
 			// those its type lists, which the param gets, and those the others the param's type lists catch
 			this.throwing.push(f.errors!)
@@ -5902,7 +6020,7 @@ class Checker {
 				const ts: Type[] = []
 				let rest = false
 				for (const q of p.parts!) {
-					rest = q.kind == "unary"
+					rest = q.t.kind == "..."
 					ts.push(this.typeExpr(q))
 				}
 				return Type.tuple(ts, rest)
@@ -5955,7 +6073,8 @@ class Checker {
 						this.inferredFromC(start(p), this.source(p), c)
 					}
 					return v
-				case "async": return Type.async(this.typeExpr(a))
+				case "async": return Type.async(this.typeExpr(a),
+					this.listing(if (a.kind == "paren") after(a, "throws") else null))
 				case "...": return this.typeExpr(a)
 			}
 			case "member":
@@ -6042,7 +6161,8 @@ class Checker {
 	/// The type args of generic function f that args give, else their defaults ([Generics]). Each arg is checked once,
 	/// its type kept in known: plain ones first, then those their context shapes, with what want and the others give,
 	/// then arrows, whose params the others type, then empty literals, which give nothing.
-	private infer(f: Type, args: Node[], at: Tok, known: (Type | null)[], want: Type | null): Type[] {
+	private infer(f: Type, args: Node[], call: Node, known: (Type | null)[], want: Type | null): Type[] {
+		const at = call.t
 		const ps = f.params ?? noTypes
 		const found: (Type | null)[] = []
 		for (const p of ps) {
@@ -6077,14 +6197,17 @@ class Checker {
 				const w = if (phase == 0) null else Type.union(ms.map(m => this.partly(m, ps, found, open)))
 				const inferring = this.inferring
 				const inferredArgs = this.inferredArgs
+				const inferringDeferred = this.inferringDeferred
 				this.inferring = ps
 				this.inferredArgs = found
+				this.inferringDeferred = call == this.deferred || f.base?.kind == "async"
 				try {
 					known[i] = this.expr(a,
 						if (w != null && (a.kind == "arrow" || a.kind == "array" || !w.mentions(ps))) w else null)
 				} finally {
 					this.inferring = inferring
 					this.inferredArgs = inferredArgs
+					this.inferringDeferred = inferringDeferred
 				}
 				p.unify(known[i]!, ps, found)
 			}

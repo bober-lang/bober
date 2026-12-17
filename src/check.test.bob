@@ -403,7 +403,8 @@ test "async takes a call, and await an async" {
 test "spawn takes a call to a top-level function" {
 	const lib = "export function g(x: i32): i32 { return x }"
 	assert errors("import * as m from \"./lib\"\nfunction f[T](x: T): T { return x }\n"
-		+ "function ok(): async i32 { const a = spawn m.g(1); return spawn f(2) }", ["lib.bob", lib]) == ""
+		+ "function ok(): async (i32 throws Trap) { const a = spawn m.g(1); return spawn f(2) }", ["lib.bob", lib])
+		== ""
 	assert errors("function f(): i32 { return 1 }\nconst a = spawn 1") == "47: expected a call after spawn"
 	const top = "spawn expects a top-level function"
 	assert errors("class C { m(): i32 { return 1 }; static s(): i32 { return 2 } }\nfunction bad(c: C) {\n"
@@ -1052,6 +1053,17 @@ function lowered(src: string, files: string[], bundle: HashMap[string, string]):
 /// The bundle of the modules at paths and of those they import, made by the compiler whose hash is compiler.
 function bundled(paths: string[], files: string[], compiler = compilerId()): HashMap[string, string] {
 	return unbundle(bundle(lower(paths, [], [], path => source(path, "", files)), compiler))
+}
+
+test "future errors survive a module boundary" {
+	const files = ["lib.bob",
+		`function fail(): i32 throws string { throw "bad" }
+export function start(): async (i32 throws string) { return async fail() }`]
+	const src = `import { start } from "./lib"
+export function run(): i32 { return await start() }`
+	const out = lowered(src, files, new HashMap[string, string]())
+	assert startsWith(out, `${indexOf(src, "await")}: warning: string is neither caught nor listed`)
+	assert lowered(src, [], bundled(["lib.bob"], files)) == out
 }
 
 test "a module of the bundle, linked once if this compiler made it, checks and lowers what imports it as from source" {
@@ -1740,6 +1752,89 @@ test "a generic's error param is inferred from its function argument" {
 		+ "export function e(xs: string[]): i32[] { return map(xs, x => q(x)) }")
 		== "345: warning: P is neither caught "
 			+ "nor listed; 483: warning: P is neither caught nor listed; 637: warning: Q is neither caught nor listed"
+}
+
+test "async defers a generic call's inferred callback errors but not errors evaluating its operands" {
+	const decls = thrown + "function inferred(): i32 { throw new Q() }\n"
+		+ "function apply[Error](fn: () => i32 throws Error): i32 throws Error { return fn() }\n"
+		+ "function pass(value: i32): i32 { return value }\n"
+		+ "function choose(): () => i32 throws P { throw new P() }\n"
+	assert errors(decls + "export function caught(): i32 {\n" + "\tconst job = async apply(() => inferred())\n"
+		+ "\ttry { return await job } catch (reason: Q) { return 0 }\n}") == ""
+	const nested = decls + "export function launch() { const job = async pass(apply(() => inferred())) }"
+	assert errors(nested) == `${indexOf(nested, "=> inferred()")}: warning: Q is neither caught nor listed`
+	const callee = decls + "export function launch() { const job = async choose()() }"
+	assert errors(callee) == `${indexOf(callee, "choose()()") + 6}: warning: P is neither caught nor listed`
+	const uncaught = decls + "export function run(): i32 { return await async apply(() => inferred()) }"
+	assert errors(uncaught) == `${indexOf(uncaught, "await")}: warning: Q is neither caught nor listed`
+	const wrapper = decls
+		+ "function start[E](fn: () => i32 throws E): async (i32 throws E) { return async fn() }\n"
+		+ "export function read(): i32 { const job = start(() => inferred()); return await job }"
+	assert errors(wrapper) == `${indexOf(wrapper, "await")}: warning: Q is neither caught nor listed`
+}
+
+test "await checks a future's errors independently of the launch and earlier awaits" {
+	const stored = thrown
+		+ `export function read(): i32 {
+	const job = async parse("")
+	try { return await job } catch (reason: P) {}
+	return await job
+}`
+	assert errors(stored) == `${indexOf(stored, "\n\treturn await") + 9}: warning: P is neither caught nor listed`
+	const start = thrown + `function start(): async (i32 throws P) throws Q { return async parse("") }\n`
+	const run = start + "export function read(): i32 throws Q { return await start() }"
+	assert errors(run) == `${indexOf(run, "await")}: warning: P is neither caught nor listed`
+	const launch = start + "export function launch() { const job = start() }"
+	assert errors(launch) == `${indexOf(launch, "= start()") + 7}: warning: Q is neither caught nor listed`
+	const lost = thrown + `const job: async i32 = async parse("")`
+	assert errors(lost)
+		== `${indexOf(lost, "async parse")}: warning: expected async i32, got async (i32 throws P), whose errors differ`
+	const field = thrown
+		+ `class Pending { job: async (i32 throws P) = async parse("") }
+export function read(): i32 {
+	const jobs: [async (i32 throws P)] = [new Pending().job]
+	return await jobs[0]
+}`
+	assert errors(field) == `${indexOf(field, "await")}: warning: P is neither caught nor listed`
+}
+
+test "await checks errors inferred through forward calls, recursion and catches" {
+	const src = thrown
+		+ `export function read(): i32 { return await async first() }
+function first(): i32 { return second() }
+function second(): i32 {
+	try { return parse("") } catch (reason: P) {}
+	if (true) { throw new Q() }
+	return first()
+}`
+	assert errors(src) == `${indexOf(src, "await")}: warning: Q is neither caught nor listed`
+	const method = thrown
+		+ `export class Reader[T] {
+	read(value: T): i32 { const job = async this.parseLater(value); return await job }
+	private parseLater(value: T): i32 { return parse("") }
+}`
+	assert errors(method) == `${indexOf(method, "await")}: warning: P is neither caught nor listed`
+	const cycle = thrown + `function loop(): i32 { const job = async loop(); return parse("") }`
+	assert errors(cycle) == `${indexOf(cycle, "async")}: warning: list the deferred function's errors to break the inference cycle`
+}
+
+test "races include all deferred errors and spawn also lists Trap" {
+	const decls = thrown + `function other(): i32 throws Q { throw new Q() }\n`
+	for (const race of [`const jobs = [async parse(""), async other()]; const pair = await ...jobs`,
+		`const pair = await ...[async parse(""), async other()]`]) {
+		const src = decls + `export function read() throws P { ${race} }`
+		assert errors(src) == `${indexOf(src, "await")}: warning: Q is neither caught nor listed`
+	}
+	const spawnJob = decls + "export function read(): i32 throws Q { return await spawn other() }"
+	assert errors(spawnJob) == `${indexOf(spawnJob, "await")}: warning: Trap is neither caught nor listed`
+}
+
+test "generic wait infers the future's result and errors" {
+	const decls = thrown + "function wait[T, E](job: async (T throws E)): T throws E { return await job }\n"
+	const src = decls + `export function read(): i32 { return wait(async parse("")) }`
+	assert errors(src) == `${indexOf(src, "wait(") + 4}: warning: P is neither caught nor listed`
+	assert errors(decls + "function ok(): i32 { return 1 }\nexport function read(): i32 { return wait(async ok()) }")
+		== ""
 }
 
 test "a stored arrow keeps the errors of its body in its type" {
