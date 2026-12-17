@@ -49,6 +49,25 @@ For a source-level stack trace of an uncaught throw, run `bober run -Og main.bob
 
 The compiler and [standard library](std/) are written in Bober and [bootstrapped](boot/README.md).
 
+## Exploring the standard library
+
+The installed compiler can list modules, search their documentation and reconstruct Bober source directly from the bytecode bundle.
+
+```sh
+bober ls                         # List import paths in std and builtin
+bober doc std/fs                 # Read the public API
+bober grep -in 'readfile|writefile'  # Ignore case and show line numbers
+bober grep -l 'decode' std/encoding/
+bober grep -source -nC2 'readAll' std/fs
+bober decompile std/fs           # Include imports, private declarations and bodies
+```
+
+`bober grep [options] pattern [paths...]` searches the signatures and documentation printed by `bober doc`. Use `-source` to search the output of `bober decompile`. A trailing slash selects a directory when it shares a module's name, as in `bober ls std/fs/`. Local files and directories work too.
+
+Search uses regular expressions by default. Use `-F` for literals, `-w` for whole words, `-v` to invert the match, and `-e` to supply multiple patterns. Use `-n` for line numbers, `-C2` for two lines of context, `-c` for counts, or `-l` for module names alone. Searches across modules show names automatically. Use `-H` to force names or `-h` to hide them. Run `bober grep --help` for all options.
+
+Decompiled source keeps documentation comments. Formatting and inferred types can differ from the original, and the bundle omits tests. If a body cannot be reconstructed, its bytecode appears in a comment.
+
 ## Deterministic and Fast Testing
 
 Tests are built into the language (`test` blocks and value-diffing `assert`) and run in a deterministic virtual environment by default. Clocks use logical time, so sleeping or waiting on a timeout never burns wall-clock time: once all fibers are parked, time jumps straight to the next deadline. TCP and UDP sockets run in-process over an embedded lwIP loopback stack driven by that same logical clock, so network and HTTP tests do not touch OS sockets or collide on ports. Randomness (including `std/crypto/random`) is seeded deterministically, environment variables are hidden, and each test gets its own temporary directory.

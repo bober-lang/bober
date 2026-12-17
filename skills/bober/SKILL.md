@@ -109,7 +109,9 @@ test "inc increments on every call" {
 
 ## Standard library
 
-`bober doc std` lists the modules; `bober doc std/fs` prints one module's exports with their docs. The methods of strings and arrays are in `bober doc builtin/string` and `bober doc builtin/array`.
+Use `bober ls` for import paths in `std` and `builtin`, or `bober doc std` for summaries. Search exported signatures and docs with `bober grep -n 'readFile|writeFile'`. Add a module or directory to narrow the search, as in `bober grep -il 'decode' std/encoding/`. The trailing slash selects the directory. Read one module with `bober doc std/fs`. String and array methods are in `builtin/string` and `builtin/array`.
+
+Use `bober decompile std/fs` to see the implementation from the installed bytecode and `bober grep -source -nC2 'readAll' std/fs` to search it. Use `-n` for line numbers in the displayed docs or reconstructed source, `-F` for literal matches and `-C2` for two lines of context. See `bober grep --help` for more options.
 
 ## Reporting
 

@@ -1,0 +1,154 @@
+//! Search the lines printed by doc or decompile, one module at a time.
+
+import { Name, Rest, Short } from "../std/encoding/optarg"
+import { maxOf } from "../std/limits"
+import { max, min } from "../std/math"
+import { Regex, compile } from "../std/regex"
+import { replace, split, stripSuffix } from "../std/string"
+import { ParseError } from "../std/types"
+import { source } from "./bc/source"
+import { modules, reference } from "./doc"
+import { CompileError } from "./error"
+import { lower } from "./lower"
+
+/// search docs with grep [options] pattern [module or directory ...], by default in std and builtin
+export class Grep {
+	/// search decompiled source, including private declarations and bodies (also -source)
+	source = false
+	/// number lines from one within each module
+	number: bool @Short["n"] @Name["line-number"] = false
+	/// ignore case
+	ignoreCase: bool @Short["i"] @Name["ignore-case"] = false
+	/// select non-matching lines
+	invert: bool @Short["v"] @Name["invert-match"] = false
+	/// match literal strings
+	fixed: bool @Short["F"] @Name["fixed-strings"] = false
+	/// match regular expressions (the default)
+	extended: bool @Short["E"] @Name["extended-regexp"] = false
+	/// match whole words
+	word: bool @Short["w"] @Name["word-regexp"] = false
+	/// match whole lines
+	whole: bool @Short["x"] @Name["line-regexp"] = false
+	/// select lines matching any of the given patterns
+	patterns: string[] @Short["e"] @Name["regexp"] = []
+	/// print only the matching parts of each line
+	only: bool @Short["o"] @Name["only-matching"] = false
+	/// print only the number of selected lines per module
+	count: bool @Short["c"] = false
+	/// print only the names of modules with selected lines
+	list: bool @Short["l"] @Name["files-with-matches"] = false
+	/// print only the names of modules without selected lines
+	without: bool @Short["L"] @Name["files-without-match"] = false
+	/// report success by exit status alone
+	quiet: bool @Short["q"] = false
+	/// stop after this many selected lines per module
+	limit: i32 @Short["m"] @Name["max-count"] = maxOf[i32]()
+	/// print this many lines before each match
+	before: i32 | null @Short["B"] @Name["before-context"] = null
+	/// print this many lines after each match
+	after: i32 | null @Short["A"] @Name["after-context"] = null
+	/// print this many lines before and after each match
+	context: i32 @Short["C"] = 0
+	/// always prefix lines with the module name
+	names: bool @Short["H"] @Name["with-filename"] = false
+	/// omit module names
+	hide: bool @Short["h"] @Name["no-filename"] = false
+	/// include subdirectories (the default)
+	recursive: bool @Short["r"] = false
+	args: string[] @Rest = []
+}
+
+/// Whether any line was selected, independently of what -q, -c or -L prints.
+export function grep(g: Grep): [bool, string[]] throws CompileError | IoError {
+	if (g.limit < 0 || g.context < 0 || (g.before ?? 0) < 0 || (g.after ?? 0) < 0) {
+		throw new CompileError("grep: counts must be nonnegative")
+	}
+	if (g.fixed && g.extended) {
+		throw new CompileError("grep: -F and -E conflict")
+	}
+	const re = expression(g, if (g.patterns.length == 0) [g.args[0]] else g.patterns)
+	const paths = if (g.patterns.length == 0) g.args.slice(1, g.args.length) else g.args
+	const files = modules(paths)
+	const showName = !g.hide && (g.names || g.recursive || files.length > 1 || files[0].fromDirectory)
+	const p = lower(files.map(f => f.path))
+	const out: string[] = []
+	let matched = false
+	for (const f of files) {
+		const m = p.module(f.path)
+		const text = if (g.source) source(p, m) else reference(f.name, p, m)
+		const lines = if (text == "") [] else split(stripSuffix(text, "\n") ?? text, "\n")
+		const name = if (showName) f.name else ""
+		const hits: i32[] = []
+		for (const i of 0 ... lines.length - 1) {
+			if (hits.length == g.limit) { break }
+			if (re.test(lines[i]) != g.invert) {
+				if (g.quiet) {
+					return [true, []]
+				}
+				matched = true
+				hits.push(i)
+				if (g.list || g.without) { break }
+			}
+		}
+		if (g.quiet) { continue }
+		if (g.list || g.without) {
+			if ((hits.length == 0) == g.without) {
+				out.push(f.name)
+			}
+		} else if (g.count) {
+			out.push(`${if (name == "") "" else name + ":"}${hits.length}`)
+		} else {
+			selected(g, re, name, lines, hits, out)
+		}
+	}
+	return [matched, out]
+}
+
+/// Emit overlapping context ranges once, with a separator between disjoint groups.
+function selected(g: Grep, re: Regex, name: string, lines: string[], hits: i32[], out: string[]) {
+	const before = g.before ?? g.context
+	const after = g.after ?? g.context
+	const prefix = (i: i32, sep: string) => (if (name == "") "" else name + sep)
+		+ (if (g.number) `${i + 1}${sep}` else "")
+	let next = 0
+	for (const j of 0 ... hits.length - 1) {
+		const i = hits[j]
+		if (g.only) {
+			if (!g.invert) {
+				for (const match of re.findAll(lines[i])) {
+					if (match[1] > match[0]) {
+						out.push(prefix(i, ":") + lines[i].slice(match[0], match[1]))
+					}
+				}
+			}
+			continue
+		}
+		const first = max(next, i - before)
+		if ((before > 0 || after > 0) && out.length > 0 && (j == 0 || first > next)) {
+			out.push("--")
+		}
+		for (const k of first ... i - 1) {
+			out.push(prefix(k, "-") + lines[k])
+		}
+		out.push(prefix(i, ":") + lines[i])
+		const until = hits.at(j + 1) ?? lines.length
+		next = i + 1 + min(after, until - i - 1)
+		for (const k of i + 1 ... next - 1) {
+			out.push(prefix(k, "-") + lines[k])
+		}
+	}
+}
+
+function expression(g: Grep, patterns: string[]): Regex throws CompileError {
+	let s = patterns.map(p => if (g.fixed) "\\Q" + replace(p, "\\E", "\\E\\\\E\\Q") + "\\E" else p).join("|")
+	if (g.whole) {
+		s = `^(?:${s})$`
+	} else if (g.word) {
+		s = `\\b(?:${s})\\b`
+	}
+	try {
+		return compile((if (g.ignoreCase) "(?i)" else "") + s)
+	} catch (e: ParseError) {
+		throw new CompileError(`grep: invalid regular expression: ${e}`)
+	}
+}
