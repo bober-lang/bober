@@ -58,7 +58,31 @@ long bober_nreads;
 int bober_tainted;
 static pthread_mutex_t test_mu = PTHREAD_MUTEX_INITIALIZER;  // of what isolates share
 
-void bober_taint(void) { __atomic_store_n(&bober_tainted, 1, __ATOMIC_RELAXED); }
+// A byte passed back by each test and its helpers (src/rt.c). Keep the first cause across isolates.
+enum { FOREIGN = 1, PATH_UNKNOWN, WRITE_OUTSIDE, SPECIAL_FILE, READ_STDIN, METADATA, LIST, EXE, SOCKET_IO, PROCESS };
+
+static void taint(int why) {
+  int clean = 0;
+  __atomic_compare_exchange_n(&bober_tainted, &clean, why, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+void bober_taint(void) { taint(FOREIGN); }
+
+const char *bober_taint_reason(int why) {
+  switch (why) {
+  case FOREIGN: return "called C without @Deterministic";
+  case PATH_UNKNOWN: return "could not track a file path";
+  case WRITE_OUTSIDE: return "write outside temporary directory";
+  case SPECIAL_FILE: return "opened a non-regular or untracked file";
+  case READ_STDIN: return "read stdin";
+  case METADATA: return "read file metadata outside temporary directory";
+  case LIST: return "listed a directory outside temporary directory";
+  case EXE: return "queried executable path";
+  case SOCKET_IO: return "used a host socket";
+  case PROCESS: return "started an external process";
+  default: return "untracked external operation";
+  }
+}
 
 /// Whether path is outside the running test's directory, as every path is when none runs.
 static int outside(const char *path) {
@@ -67,18 +91,18 @@ static int outside(const char *path) {
 }
 
 /// Taints the tests where path is outside the running one's directory.
-static void reach(const char *path) { if (outside(path)) bober_taint(); }
+static void reach(const char *path) { if (outside(path)) taint(WRITE_OUTSIDE); }
 
 /// Notes, in tests, that the running test read the file at path, which is regular or none, unless it did before.
 static void note(const char *path) {
   char cwd[PATH_MAX] = "", full[2 * PATH_MAX];
   if (path[0] != '/' && !getcwd(cwd, sizeof cwd)) {
-    bober_taint();
+    taint(PATH_UNKNOWN);
     return;
   }
   size_t n = snprintf(full, sizeof full, "%s%s%s", cwd, cwd[0] ? "/" : "", path) + 1;
   if (n > sizeof full) {  // cut, so it would name another file
-    bober_taint();
+    taint(PATH_UNKNOWN);
     return;
   }
   pthread_mutex_lock(&test_mu);
@@ -607,7 +631,8 @@ long bober_io_open(const char *path, const char *mode) {
   long fd = result(open(path, flags | O_CLOEXEC, 0666));
   if (logical() < 0 || !outside(path)) return fd;
   struct stat s;
-  if (strcmp(mode, "r") || (fd >= 0 && (fstat(fd, &s) || !S_ISREG(s.st_mode)))) bober_taint();
+  if (strcmp(mode, "r")) taint(WRITE_OUTSIDE);
+  else if (fd >= 0 && (fstat(fd, &s) || !S_ISREG(s.st_mode))) taint(SPECIAL_FILE);
   else note(path);
   return fd;
 }
@@ -627,7 +652,7 @@ long bober_io_close(int fd) {
   return result(close(fd));
 }
 long bober_io_read(int fd, void *buf, unsigned long n) {
-  if (fd == 0) bober_taint();
+  if (fd == 0) taint(READ_STDIN);
   return NET(fd) ? bober_net.read(fd, buf, n) : result_on(fd, 0, read(fd, buf, n));
 }
 long bober_io_map(int fd, void *at, unsigned long n) {
@@ -697,11 +722,12 @@ long bober_io_chmod(const char *path, unsigned mode) { return reach(path), resul
 long bober_io_symlink(const char *target, const char *path) { return reach(path), result(symlink(target, path)); }
 
 long bober_io_readlink(const char *path, void *buf, unsigned long n) {
-  return reach(path), result(readlink(path, buf, n));
+  if (outside(path)) taint(METADATA);
+  return result(readlink(path, buf, n));
 }
 
 long bober_io_exe(char *buf) {
-  bober_taint();
+  taint(EXE);
 #ifdef __APPLE__
   const char *_dyld_get_image_name(uint32_t);  // of <mach-o/dyld.h>
   // The program's as dyld started it, rooted, on macOS and iOS alike: not where it was moved to since.
@@ -726,7 +752,7 @@ static const char *kind(unsigned mode) {
 static long ns(long s, long n) { return s * 1000000000 + n; }
 
 bober_stat bober_io_stat(const char *path, int follow) {
-  reach(path);
+  if (outside(path)) taint(METADATA);
 #if defined(__linux__)  // only statx tells when a file was born
   struct statx x;
   if (statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &x)) return (bober_stat){-errno};
@@ -746,7 +772,7 @@ bober_stat bober_io_stat(const char *path, int follow) {
 }
 
 long bober_io_list(const char *path, char *buf, unsigned long n) {
-  reach(path);
+  if (outside(path)) taint(LIST);
   DIR *d = opendir(path);
   if (!d) return -errno;
   unsigned long at = 0;
@@ -814,7 +840,7 @@ long bober_io_dial(const char *net, const char *host, int port) {
   socklen_t n = address(host, port, &sa);
   if (!n) return -EINVAL;
   if (NETWORK && sa.ss_family != AF_UNIX) return bober_net.dial(net, host, port);
-  bober_taint();
+  taint(SOCKET_IO);
   long fd = unblocked(socket(sa.ss_family, strcmp(net, "udp") ? SOCK_STREAM : SOCK_DGRAM, 0));
   return fd >= 0 && connect(fd, (void *)&sa, n) && errno != EINPROGRESS ? failed(fd) : fd;
 }
@@ -832,7 +858,7 @@ long bober_io_listen(const char *net, const char *host, int port, int backlog) {
   if (!n) return -EINVAL;
   int stream = strcmp(net, "udp"), ip = sa.ss_family != AF_UNIX, on = 1, off = 0;
   if (NETWORK && ip) return bober_net.listen(net, host, port);
-  bober_taint();
+  taint(SOCKET_IO);
   long fd = unblocked(socket(sa.ss_family, stream ? SOCK_STREAM : SOCK_DGRAM, 0));
   // A v6 socket takes v4 too, whatever net.ipv6.bindv6only says. SO_REUSEADDR on UDP would let any user share the
   // port, so only a stream listener has it. SO_REUSEPORT lets the user's sockets share a port, so it is only for one
@@ -919,7 +945,7 @@ static long reap(long pid) {
 
 long bober_io_start(const char *file, char *const *argv, const char *out, int detached) {
   extern char **environ;
-  bober_taint();
+  taint(PROCESS);
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
   if (out)

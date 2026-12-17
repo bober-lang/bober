@@ -72,7 +72,17 @@ Decompiled source keeps documentation comments. Formatting and inferred types ca
 
 Tests are built into the language (`test` blocks and value-diffing `assert`) and run in a deterministic virtual environment by default. Clocks use logical time, so sleeping or waiting on a timeout never burns wall-clock time: once all fibers are parked, time jumps straight to the next deadline. TCP and UDP sockets run in-process over an embedded lwIP loopback stack driven by that same logical clock, so network and HTTP tests do not touch OS sockets or collide on ports. Randomness (including `std/crypto/random`) is seeded deterministically, environment variables are hidden, and each test gets its own temporary directory.
 
-Because tests are deterministic, `bober test` caches passing results automatically. The runtime tracks every file a test reads outside its temporary directory and taints tests that depend on external side effects; untainted passing tests are cached by their compiled code hash and read-file hashes, so unchanged tests are skipped on subsequent runs. Tests that do need to run execute in parallel across cores.
+Use `-name` to search top-level test names with a regular expression. Anchor the pattern with `^` and `$` for an exact match. Each selected test runs with all its subtests. Repeat `-name` to select tests matching any of the patterns. Each pattern must match at least one test in the requested file or directory.
+
+```sh
+bober test -name '^decode is strict$' std/encoding/json.test.bob
+bober test -name '^encode' -name '^decode' std/encoding
+bober test -explain-cache -name 'decode' std/encoding/json.test.bob
+```
+
+Native tests share a cache across filtered and full runs. Bober reuses a passing result while the code it runs and the files it reads stay unchanged. Tests that need to run execute in parallel across cores.
+
+`-explain-cache` writes cache decisions to stderr. It shows which tests were cached, why others ran again, and what prevented a result from being saved, such as a write outside the test's temporary directory or starting an external process. JavaScript and WebAssembly tests run without result caching.
 
 ## Interop
 
