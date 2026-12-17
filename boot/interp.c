@@ -1466,6 +1466,20 @@ static Val bi_mapped(Val self, Val *a, int n, Node *site) {
   return pread(a[0].i, s->p, s->len, 0) == s->len ? S(s) : I(K_I64, -1);
 }
 
+static Val bi_showUint(Val self, Val *a, int n, Node *site) {
+  if (!n || !isint(a[0].k)) trap(site, "not an integer");
+  return S(tostr(I(K_U64, a[0].i)));
+}
+
+static Val bi_fromSlice(Val self, Val *a, int n, Node *site) {
+  if (n != 3 || a[0].k != K_ARR || !isint(a[1].k) || !isint(a[2].k) ||
+      a[1].i < 0 || a[1].i > a[2].i || a[2].i > a[0].a->len) trap(site, "slice out of range");
+  Str *s = mkstr("", 0);
+  s->p = alloc(s->len = a[2].i - a[1].i);
+  for (int i = 0; i < s->len; i++) s->p[i] = a[0].a->v[a[1].i + i].i;
+  return S(s);
+}
+
 static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
   if (n && a[0].k != K_ARR) {  // the n bytes at an address
     char *p = (char *)(intptr_t)a[0].i;
@@ -1474,10 +1488,7 @@ static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
     return S(mkstr(p, n > 1 ? a[1].i : 0));
   }
   if (!n) trap(site, "not an array");
-  Str *s = mkstr("", 0);
-  s->p = alloc(s->len = a[0].a->len);
-  for (int i = 0; i < s->len; i++) s->p[i] = a[0].a->v[i].i;
-  return S(s);
+  return bi_fromSlice(self, (Val[]){a[0], I(K_I32, 0), I(K_I32, a[0].a->len)}, 3, site);
 }
 
 static void rapid_mum(uint64_t *a, uint64_t *b) {
@@ -1786,6 +1797,8 @@ static void init(void) {
   Mod *str = alloc(sizeof(Mod));  // String, as a namespace of its static fromBytes
   builtin(str, "fromBytes", bi_fromBytes);
   global(prelude, intern("String", 6), 0, (Val){K_MOD, .m = str});
+  builtin(prelude, "fromSlice", bi_fromSlice);
+  builtin(prelude, "showUint", bi_showUint);
   builtin(prelude, "mapped", bi_mapped);
   builtin(prelude, "fromC", bi_fromC);
   builtin(prelude, "copy", bi_copyat);
