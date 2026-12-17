@@ -20,8 +20,7 @@ function main() {
 - Generics use `[]`: `Box[f32]`, `HashMap[string, i32]`.
 - No `unknown` or `undefined`; the only absent value is `null`.
 - No `===`; equality is `==`. Only lossless implicit conversions (no casting to strings).
-- `async` is not part of a function's type; any call can be made async:
-  `const job = async fib(7); await job`. `await ...jobs` waits for the first one to finish and gives `[index, result]`.
+- Any call can run on a fiber. `const job = async fib(7)` starts it and `await job` gives its result or rethrows its error.
 - Objects have a fixed shape and are not dictionaries: no `obj[key]`, no `Record`. Use `HashMap` from std, or a list of tuples:
 
 ```bober
@@ -32,6 +31,53 @@ ages.set("ada", 36)
 assert ages.get("ada") == 36
 
 const pairs: [string, i32][] = [["ada", 36], ["alan", 41]]
+```
+
+## Racing jobs and cancellation
+
+`await ...jobs` waits for any job to finish and returns `[index, result]`. The lowest ready index wins.
+Every waiter can observe the same completion, so remove each winner to process it once. A failed job throws
+at the await, before you get an index.
+
+```bober
+import { millisecond, sleep } from "std/time"
+
+function job(ms: i32): i32 {
+    sleep(ms * millisecond)
+    return ms
+}
+
+function main() {
+    const jobs = [async job(20), async job(10)]
+    while (jobs.length > 0) {
+        const [i, result] = await ...jobs
+        jobs.remove(i)
+        print(`${result}`)
+    }
+}
+```
+
+For cooperative cancellation, share one throwing future across workers. Race it first at each cancellation
+point so it wins ties. Cancelling a wait leaves the other job running.
+
+```bober
+import { Signal } from "builtin/fiber"
+import { CancelledException } from "std/fiber"
+import { second, sleep } from "std/time"
+
+function cancelled(stop: Signal) throws CancelledException {
+    stop.wait()
+    throw new CancelledException()
+}
+
+test "cancel a wait" {
+    const stop = new Signal()
+    const cancel = async cancelled(stop)
+    const work = async sleep(second)
+    stop.wake()
+    assert (await ...[cancel, work]) throws new CancelledException()
+    await work
+}
 ```
 
 ## Interfaces

@@ -1,6 +1,7 @@
 //! Deferred computation (§6.10): futures and races.
 
 import { Signal } from "../builtin/fiber"
+import { CancelledException } from "../std/fiber"
 import { millisecond, monotonic, sleep } from "../std/time"
 
 class Oops { toString(): string { return "oops" } }
@@ -70,15 +71,18 @@ function failing(go: Signal): i32 {
 	throw new Oops()
 }
 
-test "a race takes futures in the order they finish" {
+test "a race can observe the same completion again until the caller removes it" {
 	const go = [new Signal(), new Signal(), new Signal()]
 	const jobs = [async later(go[0], 10), async later(go[1], 11), async later(go[2], 12)]
 	go[2].wake()
 	assert await ...jobs == [2, 12]
+	assert await ...jobs == [2, 12]
+	jobs.remove(2)
 	go[0].wake()
 	assert await ...jobs == [0, 10]
+	jobs.remove(0)
 	go[1].wake()
-	assert await ...jobs == [1, 11]
+	assert await ...jobs == [0, 11]
 }
 
 test "of several finished, a race takes the lowest index" {
@@ -86,8 +90,9 @@ test "of several finished, a race takes the lowest index" {
 	const jobs = [async later(go[0], 10), async later(go[1], 11), async later(go[1], 12)]
 	go[1].wake()
 	assert await ...jobs == [1, 11]
-	assert await ...jobs == [2, 12]
+	assert await ...jobs == [1, 11]
 	go[0].wake()
+	assert await jobs[0] == 10
 	assert await ...jobs == [0, 10]
 	assert await ...[async now(1), async now(2)] == [0, 1]
 }
@@ -98,47 +103,45 @@ function named(go: Signal, s: string): string {
 	return s
 }
 
-test "futures of different types race as one of their results, each taken once" {
+test "races of different types can share a finished future" {
 	const go = new Signal()
 	const a = async later(go, 1)
 	const b = async named(go, "b")
 	assert await ...[async now(2), b] == [0, 2]
 	go.wake()
 	const first = await ...[a, b]
-	assert first == [0, 1] && await ...[a, b] == [1, "b"] && await a == 1
+	assert first == [0, 1] && await ...[a, b] == first && await a == 1
+	assert await b == "b" && await ...[b, a] == [0, "b"]
 }
 
-test "a race rethrows what the future it takes threw" {
+test "a race rethrows the same error on every await" {
 	const go = new Signal()
-	const jobs = [async later(go, 1), async failing(go)]
+	const jobs = [async failing(go), async later(go, 1)]
 	go.wake()
-	assert await ...jobs == [0, 1]
-	let threw = false
-	try {
-		const r = await ...jobs
-	} catch (e: Oops) {
-		threw = true
-	}
-	assert threw
+	assert (await ...jobs) throws new Oops()
+	assert (await ...jobs) throws new Oops()
+	assert (await jobs[0]) throws new Oops()
+	assert await jobs[1] == 1
 }
 
-test "a plain await of a taken future yields its result again, and takes nothing" {
+test "plain awaits and races observe the same result" {
 	const jobs = [async now(4), async now(5)]
 	assert await jobs[1] == 5
 	const [i, v] = await ...jobs
 	assert i == 0 && await jobs[i] == v
-	assert await ...jobs == [1, 5]
+	assert await ...jobs == [0, 4]
 }
 
-test "a race in a loop gives each future once" {
+test "removing the winner processes each job once" {
 	const go = new Signal()
 	const jobs = [async later(go, 0), async later(go, 1), async later(go, 2)]
 	go.wake()
 	let seen = 0
-	for (const _ of jobs) {
+	while (jobs.length > 0) {
 		const [i, v] = await ...jobs
-		assert v == i && (seen & 1 << i) == 0
-		seen |= 1 << i
+		jobs.remove(i)
+		assert (seen & 1 << v) == 0
+		seen |= 1 << v
 	}
 	assert seen == 7
 }
@@ -155,15 +158,38 @@ test "a race woken by two futures loses no other fiber" {
 
 function racing(fs: (async i32)[]): [i32, i32] { return await ...fs }
 
-test "fibers racing one array each take a different future" {
+test "a completion wakes every fiber racing the same future" {
 	const go = [new Signal(), new Signal()]
 	const jobs = [async later(go[0], 10), async later(go[1], 11)]
 	const x = async racing(jobs)
 	const y = async racing(jobs)
 	go[1].wake()
 	assert await x == [1, 11]
+	assert await y == [1, 11]
 	go[0].wake()
-	assert await y == [0, 10]
+	assert await jobs[0] == 10
+}
+
+function cancelled(stop: Signal) throws CancelledException {
+	stop.wait()
+	throw new CancelledException()
+}
+
+test "cancellation reaches current and later races and leaves the other job running" {
+	const stop = new Signal()
+	const cancel = async cancelled(stop)
+	const go = new Signal()
+	const work = async later(go, 42)
+	function worker() { await ...[cancel, work] }
+	const a = async worker()
+	const b = async worker()
+	stop.wake()
+	assert (await a) throws new CancelledException()
+	assert (await b) throws new CancelledException()
+	assert worker() throws new CancelledException()
+	go.wake()
+	assert await work == 42
+	assert worker() throws new CancelledException()
 }
 
 /// Notes name in log once ms of monotonic time passed.
@@ -177,8 +203,8 @@ test "sleepers wake by their deadlines, those of one in the order they slept, in
 	const t = monotonic()
 	const jobs = [async nap(30, log, "c"), async nap(10, log, "a"), async nap(20, log, "b"), async nap(10, log, "a2"),
 		async nap(10, log, "a3")]
-	for (const _ of jobs) {
-		await ...jobs
+	for (const job of jobs) {
+		await job
 	}
 	assert log.join(" ") == "a a2 a3 b c" && monotonic() - t == 30 * millisecond
 }
