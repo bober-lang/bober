@@ -268,7 +268,7 @@ static void release(uint32_t p, int n) {
   if (n > 1) {
     mmap(at(p), (int64_t)n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
     if (advice) madvise(at(p), (int64_t)n * PAGE, advice);
-  } else memset(at(p), 0, PAGE);
+  } else memset(at(p), 0, pages[p].kind == YOUNG ? pages[p].used : PAGE);  // a young page is zero past where it was bumped to
   memset(&refs[word(at(p)) / 64], 0, (int64_t)n * PAGE / 64);
   memset(&marks[cell(at(p)) / 64], 0, (int64_t)n * PAGE / 128);
   pthread_mutex_lock(&page_mu);
