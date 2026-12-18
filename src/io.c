@@ -153,8 +153,8 @@ typedef struct statx FileInfo;
 typedef struct stat FileInfo;
 #endif
 
-/// On its isolate's list until delivered or canceled, and on the pool's queue until taken. Only the isolate follows
-/// next and wait. The worker needs neither the isolate's stack nor its thread-local storage.
+/// Only the isolate follows wait. queued links jobs awaiting ring submission or a worker. Workers publish
+/// results and access the isolate's wake flag under pool.mu, until reset withdraws the wake pipe.
 typedef struct Job {
   struct Job *next, *queued, **prev;  // prev points to the link to this job once delivered
   struct Job *after;  // next in submission order, even after the caller closes the file
@@ -167,6 +167,7 @@ typedef struct Job {
   FileInfo *info;
   long result;
   bool done, regular;
+  bool *notified;  // worker wake pending for this isolate, only accessed under pool.mu while wake >= 0
   char data[];  // never loan the kernel or a worker a fiber's stack or shared read buffer
 } Job;
 
@@ -183,6 +184,9 @@ typedef struct Io {
   Fd *fds;
   Child *children;
   Job *jobs, *completed, *delivered;
+  Job *first, *last;  // worker jobs staged since the last scheduler turn
+  int staged;
+  bool notified;
   int polling;  // how many children the kernel cannot watch
   Wait **heap;  // the soonest deadline of the deepest level first
   long nfds, deadlines, room, waiting, until, nth, level;  // level: how deep in subtests it runs, and its spawns
@@ -225,6 +229,7 @@ static long submit(Job *j);
 static void free_job(Job *j);
 static void deliver(Job *j, long r);
 static void finish_jobs(bool cancel);
+static void flush_workers(void);
 static void wake(Wait *w, long result);
 
 /// Has the kernel watch fd (ADD), look at it again (MOD), or forget it (DEL): 0, or -1 if it cannot, as epoll cannot a file.
@@ -244,6 +249,7 @@ static bool drain_wake(void) {
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 static int queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
 static int watch(int fd, int how) {
   struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLET, {.fd = fd}};
@@ -268,9 +274,9 @@ static void unwatch_child(int fd) { watch(fd, DEL), close(fd); }
 #include <linux/io_uring.h>
 #endif
 #ifdef IORING_FEAT_SINGLE_MMAP
-/// One ring per isolate, with at most one job per bit, even after the kernel takes the submissions. Thus all
-/// completions fit at once. The kernel gets a slot number and, for transfers, job-owned bytes.
-enum { RING_SIZE = 64 };
+/// One ring per isolate. Keep at most one outstanding job per slot so every completion fits.
+/// Jobs beyond that limit stay parked on the isolate's FIFO until a completion returns a slot.
+enum { RING_SIZE = 256 };
 typedef struct {
   int fd;
   bool disabled;
@@ -279,7 +285,8 @@ typedef struct {
   unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, cq_mask;
   struct io_uring_sqe *sqes;
   struct io_uring_cqe *cqes;
-  uint64_t busy;
+  unsigned busy, slots[RING_SIZE];
+  Job *first, *last;
   Job *jobs[RING_SIZE];
   unsigned features;
 } Ring;
@@ -309,12 +316,30 @@ static bool open_ring(void) {
                 .cqes = (void *)(map + p.cq_off.cqes),
                 .sq_head = (void *)(map + p.sq_off.head), .sq_tail = (void *)(map + p.sq_off.tail),
                 .cq_head = (void *)(map + p.cq_off.head), .cq_tail = (void *)(map + p.cq_off.tail)};
+  for (unsigned i = 0; i < RING_SIZE; i++) ring.slots[i] = i;
   return true;
 }
 
 static bool submit_ring(Job *j) {
-  if (ring.disabled || (!ring.map && !open_ring()) || ring.busy == UINT64_MAX) return false;
-  unsigned slot = __builtin_ctzll(~ring.busy), tail = *ring.sq_tail;
+  // A mapping or a duplicate can keep a flock alive. Unlock and close together on a worker.
+  if (j->op == FILE_LIST || (j->op == FILE_CLOSE && j->flags)) return false;
+  if (ring.disabled || (!ring.map && !open_ring())) return false;
+  j->queued = 0;
+  if (ring.last) ring.last->queued = j;
+  else ring.first = j;
+  ring.last = j;
+  return true;
+}
+
+static Job *take_ring(void) {
+  Job *j = ring.first;
+  if (!(ring.first = j->queued)) ring.last = 0;
+  j->queued = 0;
+  return j;
+}
+
+static bool prepare(Job *j, unsigned tail) {
+  unsigned slot = ring.slots[ring.busy];
   struct io_uring_sqe sqe = {.fd = j->fd, .user_data = slot};
   switch (j->op) {
   case FILE_SYNC: sqe.opcode = IORING_OP_FSYNC; break;
@@ -340,8 +365,7 @@ static bool submit_ring(Job *j) {
     }
     break;
   case FILE_CLOSE:
-    // A mapped or duplicated file can keep a flock alive. Unlock and close together on a worker.
-    if (j->flags || !(ring.features & IORING_FEAT_RW_CUR_POS)) return false;
+    if (!(ring.features & IORING_FEAT_RW_CUR_POS)) return false;
     sqe.opcode = IORING_OP_CLOSE;
     break;
 #endif
@@ -362,19 +386,52 @@ static bool submit_ring(Job *j) {
   default: return false;
   }
   ring.sqes[tail % RING_SIZE] = sqe;
-  __atomic_store_n(ring.sq_tail, tail + 1, __ATOMIC_RELEASE);
-  // No SQPOLL: only this enter can take the entry. Fall back only if the kernel left it untouched.
-  for (;;) {
-    long n = syscall(SYS_io_uring_enter, ring.fd, 1, 0, 0, 0, 0);
-    if (n == 1 || __atomic_load_n(ring.sq_head, __ATOMIC_ACQUIRE) != tail) break;
-    if (n < 0 && errno == EINTR) continue;
-    __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
-    ring.disabled = n < 0 && errno != EAGAIN && errno != EBUSY;
-    return false;
-  }
-  // Even an immediate completion waits for this isolate to poll, by which time the caller is parked.
-  ring.jobs[slot] = j, ring.busy |= UINT64_C(1) << slot;
+  ring.jobs[slot] = j, ring.busy++;
   return true;
+}
+
+static Job *release_slot(unsigned slot) {
+  Job *j = ring.jobs[slot];
+  ring.jobs[slot] = 0, ring.slots[--ring.busy] = slot;
+  return j;
+}
+
+static void fallback(Job *j) {
+  long r = queue_job(j);
+  if (r) deliver(j, r);
+}
+
+/// Only wait inside enter when no socket, timer, worker, child or spawn can also wake this isolate.
+static bool ring_alone(long waiting) {
+  return waiting == ring.busy && !io.children && !io.jobs && !bober_spawn_pending();
+}
+
+/// Only the isolate publishes SQEs. Without SQPOLL the kernel can advance the head only inside enter.
+/// A partial submission leaves a suffix to submit again. Never replay a consumed open, close or write.
+static void flush_ring(bool wait) {
+  if (!ring.first || ring.busy == RING_SIZE) return;
+  unsigned head = *ring.sq_tail, tail = head;
+  while (ring.first && ring.busy < RING_SIZE) {
+    Job *j = take_ring();
+    if (!ring.disabled && prepare(j, tail)) tail++;
+    else fallback(j);
+  }
+  if (head == tail) return;
+  __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
+  bool only = wait && ring_alone(io.waiting);
+  while (head != tail) {
+    long n = syscall(SYS_io_uring_enter, ring.fd, tail - head, only, only ? IORING_ENTER_GETEVENTS : 0, 0, 0);
+    unsigned taken = __atomic_load_n(ring.sq_head, __ATOMIC_ACQUIRE);
+    if (taken != head || (n < 0 && errno == EINTR)) {
+      head = taken;
+      continue;
+    }
+    __atomic_store_n(ring.sq_tail, head, __ATOMIC_RELEASE);
+    ring.disabled = n < 0 && errno != EAGAIN && errno != EBUSY;
+    while (head != tail) fallback(release_slot(ring.sqes[head++ % RING_SIZE].user_data));
+    if (ring.disabled) while (ring.first) fallback(take_ring());
+    break;
+  }
 }
 
 static void drain_ring(bool cancel) {
@@ -382,8 +439,7 @@ static void drain_ring(bool cancel) {
   while (head != tail) {
     struct io_uring_cqe c = ring.cqes[head & ring.cq_mask];
     __atomic_store_n(ring.cq_head, ++head, __ATOMIC_RELEASE);
-    Job *j = ring.jobs[c.user_data];
-    ring.jobs[c.user_data] = 0, ring.busy &= ~(UINT64_C(1) << c.user_data);
+    Job *j = release_slot(c.user_data);
     // Take ownership before cancellation can discard the result. Never retry a completed close by number.
     if (j->op == FILE_OPEN && c.res >= 0) j->fd = c.res;
     if (j->op == FILE_CLOSE) j->fd = -1;
@@ -406,7 +462,7 @@ static void drain_ring(bool cancel) {
   }
 }
 
-static bool ring_busy(void) { return ring.busy != 0; }
+static bool ring_busy(void) { return ring.busy || ring.first; }
 
 static void unmap_ring(void) {
   munmap(ring.sqes, RING_SIZE * sizeof *ring.sqes), munmap(ring.map, ring.size), close(ring.fd);
@@ -430,6 +486,11 @@ static void *reap_ring(void *saved) {
 static void close_ring(bool forked) {
   ring.disabled = false;
   if (!ring.map) return;
+  while (ring.first) {
+    Job *j = take_ring();
+    if (forked) deliver(j, -ECANCELED);
+    else free_job(j);
+  }
   if (!forked) {
     watch(ring.fd, DEL);
     drain_ring(true);
@@ -515,6 +576,7 @@ static void kernel_events(long ms) {
 
 #ifndef IORING_FEAT_SINGLE_MMAP
 static bool ring_busy(void) { return false; }
+static void flush_ring(bool wait) {}
 static bool submit_ring(Job *j) { return false; }
 static void close_ring(bool forked) {}
 #endif
@@ -522,6 +584,19 @@ static void close_ring(bool forked) {}
 /// Without a kernel watch, look again within 10 ms of real time, even in a test or a host loop.
 #define CHILD_MS 10
 static void events(long ms) {
+  long before = io.waiting;
+  flush_ring(ms < 0);
+  flush_workers();
+#ifdef IORING_FEAT_SINGLE_MMAP
+  // Cached metadata often completes inside enter. Consume it before making another system call.
+  if (ring.busy && *ring.cq_head != __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE)) {
+    bool only = ring_alone(before);
+    drain_ring(false);
+    if (only) return;
+    ms = 0;
+  }
+#endif
+  if (io.waiting != before) ms = 0;
   kernel_events(io.polling && (ms < 0 || ms > CHILD_MS) ? CHILD_MS : ms);
   if (io.polling) check_children(-1);
 }
@@ -624,6 +699,7 @@ int bober_io_can_fork(void) {
 /// In a process just forked: a queue and wake pipe of its own, its parent's left to it; of the subscriptions to
 /// signals, only its own, as no other isolate runs in it.
 void bober_io_forked(void) {
+  io.first = io.last = 0, io.staged = 0, io.notified = false;
   pool = (Pool)EMPTY_POOL;  // neither workers nor locks carry over
   bool mine = false;
   inside = 0;  // of handlers that ran on threads not forked
@@ -734,7 +810,7 @@ static long result_on(int fd, int write, long r) {
 
 /// Parks on w, initially zero but for an optional cancel, until wake gives its result or timeout passes.
 static long park(Wait *w, long timeout) {
-  long t = bober_mono();  // a deadline past the largest long saturates to it, which never comes
+  long t = timeout ? bober_mono() : 0;  // a deadline past the largest long saturates to it, which never comes
   w->fiber = bober_self();
   w->deadline = !timeout ? 0 : timeout > LONG_MAX - t ? LONG_MAX : t + timeout, w->nth = io.nth++, io.waiting++;
   w->level = io.level;
@@ -795,22 +871,39 @@ static long perform(Job *j) {
   abort();
 }
 
-/// Publish and poke under the same lock that withdraws the wake pipe. A full pipe already has a wake pending.
-/// A worker never takes test_mu: an isolate with work outstanding waits on the kernel even in tests.
+/// Take a short batch of directory or metadata requests per lock acquisition. Never hold another job
+/// behind a potentially blocking open. Publish under the lock that withdraws the isolate's wake pipe.
 static void *worker(void *unused) {
   pthread_mutex_lock(&pool.mu);
   for (;;) {
     while (!pool.head) pthread_cond_wait(&pool.ready, &pool.mu);
-    Job *j = pool.head;
-    if (!(pool.head = j->queued)) pool.tail = 0;
+    Job *batch[8];
+    int n = 0;
+    do {
+      Job *j = pool.head;
+      if (!(pool.head = j->queued)) pool.tail = 0;
+      batch[n++] = j;
+    } while (n < 8 && pool.head && (batch[0]->op == FILE_LIST || batch[0]->op == FILE_STAT)
+             && pool.head->op == batch[0]->op);
     pthread_mutex_unlock(&pool.mu);
-    long r = result(perform(j));
+    for (int i = 0; i < n; i++) batch[i]->result = result(perform(batch[i]));
     pthread_mutex_lock(&pool.mu);
-    pool.pending--;
-    if (j->wake >= 0) j->result = r, j->done = true, poke(j->wake);
-    else {
+    pool.pending -= n;
+    Job *discard = 0;
+    for (int i = 0; i < n; i++) {
+      Job *j = batch[i];
+      if (j->wake < 0) j->next = discard, discard = j;
+      else {
+        j->done = true;
+        if (!*j->notified) *j->notified = true, poke(j->wake);
+      }
+    }
+    if (discard) {
       pthread_mutex_unlock(&pool.mu);
-      free_job(j);
+      while (discard) {
+        Job *j = discard;
+        discard = j->next, free_job(j);
+      }
       pthread_mutex_lock(&pool.mu);
     }
   }
@@ -819,20 +912,42 @@ static void *worker(void *unused) {
 
 static long queue_job(Job *j) {
   if (bober_io_wake_fd() < 0) return -errno;
-  j->next = io.jobs, j->wake = io.wake[1];
+  // Let workers start on a wide directory while the isolate is still discovering siblings.
+  if (io.staged >= 16) flush_workers();
+  j->next = io.jobs, io.jobs = j;
+  j->wake = io.wake[1], j->notified = &io.notified, j->queued = 0;
+  if (io.last) io.last->queued = j;
+  else io.first = j;
+  io.last = j, io.staged++;
+  return 0;
+}
+
+/// Publish this turn's worker requests together. They are already on the isolate's cancellation list.
+static void flush_workers(void) {
+  if (!io.first) return;
   pthread_mutex_lock(&pool.mu);
-  if (pool.workers < 4 && pool.pending >= pool.workers) {
+  while (pool.workers < 4 && pool.pending + io.staged > pool.workers) {
     pthread_t thread;
     int err = pthread_create(&thread, 0, worker, 0);
     if (!err) pthread_detach(thread), pool.workers++;
-    else if (!pool.workers) return pthread_mutex_unlock(&pool.mu), -err;
+    else {
+      if (!pool.workers) {
+        for (Job *j = io.first; j; j = j->queued) j->done = true, j->result = -err;
+        io.first = io.last = 0, io.staged = 0;
+        pthread_mutex_unlock(&pool.mu);
+        finish_jobs(false);
+        return;
+      }
+      break;
+    }
   }
-  if (pool.tail) pool.tail->queued = j;
-  else pool.head = j;
-  pool.tail = io.jobs = j, pool.pending++;
-  pthread_cond_signal(&pool.ready);
+  if (pool.tail) pool.tail->queued = io.first;
+  else pool.head = io.first;
+  pool.tail = io.last, pool.pending += io.staged;
+  if (io.staged == 1) pthread_cond_signal(&pool.ready);
+  else pthread_cond_broadcast(&pool.ready);
+  io.first = io.last = 0, io.staged = 0;
   pthread_mutex_unlock(&pool.mu);
-  return 0;
 }
 
 static long submit(Job *j) { return submit_ring(j) ? 0 : queue_job(j); }
@@ -899,7 +1014,10 @@ static void finish_jobs(bool cancel) {
   }
   if (!io.jobs && !io.completed) return;
   pthread_mutex_lock(&pool.mu);
+  io.notified = false;
   if (cancel) {
+    for (Job *j = io.first; j; j = j->queued) j->done = true;
+    io.first = io.last = 0, io.staged = 0;
     pool.tail = 0;
     for (Job **p = &pool.head; *p;) {
       Job *j = *p;
@@ -947,6 +1065,7 @@ void bober_io_sleep(long ns) {
 
 /// Wakes those whose deadline came.
 static void expire(void) {
+  if (!io.deadlines) return;
   for (long t = bober_mono(), soonest; (soonest = due()) && soonest <= t;) {
     Wait *w = io.heap[0];
     if (w->cancel) w->cancel(w);
@@ -976,7 +1095,7 @@ int bober_io_wait(void) {
   int spawns = bober_spawn_pending();
   if (!io.waiting && !spawns) return 0;
   if (io.q < 0) io.q = queue();  // which a wait on a timer alone has not made
-  long t = bober_mono(), soonest = due(), before = io.waiting;
+  long soonest = due(), t = soonest ? bober_mono() : 0, before = io.waiting;
   // In ms rounded up, at most an int's; a later deadline is waited for again.
   long ms = !soonest ? -1 : soonest <= t ? 0 : (soonest - t - 1) / 1000000 + 1;
   events(logical() >= 0 ? 0 : ms > INT_MAX ? INT_MAX : ms);
@@ -1012,8 +1131,13 @@ int bober_io_queue(void) {
 
 long bober_io_timeout(void) {
   ready_io();
+  // A host can go straight to polling the shared queue after a fiber parks.
+  long before = io.waiting;
+  flush_ring(false);
+  flush_workers();
+  if (io.waiting != before) return 0;
   if (__atomic_load_n(&io.signaled, __ATOMIC_RELAXED)) return 0;
-  long soonest = due(), left = soonest - bober_mono();
+  long soonest = due(), left = soonest ? soonest - bober_mono() : 0;
   if (io.polling && (!soonest || left > CHILD_MS * 1000000L)) return CHILD_MS * 1000000L;
   return !soonest ? -1 : left > 0 ? left : 0;
 }
@@ -1354,7 +1478,7 @@ bober_stat bober_io_stat(const char *path, int follow) {
   free_job(j);
   return (bober_stat){0, x.stx_size, ns(x.stx_mtime.tv_sec, x.stx_mtime.tv_nsec), ns(x.stx_atime.tv_sec, x.stx_atime.tv_nsec),
                      x.stx_mask & STATX_BTIME ? ns(x.stx_btime.tv_sec, x.stx_btime.tv_nsec) : 0, kind(x.stx_mode),
-                     x.stx_mode & 07777};
+                     x.stx_mode & 07777, makedev(x.stx_dev_major, x.stx_dev_minor), x.stx_ino, x.stx_nlink, x.stx_blocks};
 #else
 #if defined(__APPLE__)
 #define TIME(x) s.st_##x##timespec.tv_sec, s.st_##x##timespec.tv_nsec
@@ -1363,7 +1487,8 @@ bober_stat bober_io_stat(const char *path, int follow) {
 #endif
   struct stat s = *j->info;
   free_job(j);
-  return (bober_stat){0, s.st_size, ns(TIME(m)), ns(TIME(a)), ns(TIME(birth)), kind(s.st_mode), s.st_mode & 07777};
+  return (bober_stat){0, s.st_size, ns(TIME(m)), ns(TIME(a)), ns(TIME(birth)), kind(s.st_mode), s.st_mode & 07777,
+                     s.st_dev, s.st_ino, s.st_nlink, s.st_blocks};
 #endif
 }
 

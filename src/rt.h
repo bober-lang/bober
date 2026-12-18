@@ -265,6 +265,8 @@ typedef struct {
   long err, size, modified, accessed, born;
   const char *kind;
   unsigned perm;
+  uint64_t dev, ino, nlink;
+  int64_t blocks;  // allocated 512-byte blocks, as in stat(2)
 } bober_stat;
 /// Of path, not following a last symlink unless follow.
 bober_stat bober_io_stat(const char *path, int follow);
