@@ -1451,6 +1451,14 @@ static Val bi_now(Val self, Val *a, int n, Node *site) {
   return I(K_I64, t.tv_sec * 1000000000 + t.tv_nsec);
 }
 
+static uint64_t rng_seed = 0x123456789abcdef0ull;
+static Val bi_random(Val self, Val *a, int n, Node *site) {
+  uint64_t z = rng_seed += 0x9e3779b97f4a7c15ull;
+  z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ z >> 27) * 0x94d049bb133111ebull;
+  return I(K_U64, z ^ z >> 31);
+}
+
 /// A reference's address, as nothing moves or is freed.
 static Val bi_idOf(Val self, Val *a, int n, Node *site) { return I(K_U64, n ? a[0].i : 0); }
 
@@ -1481,14 +1489,15 @@ static Val bi_fromSlice(Val self, Val *a, int n, Node *site) {
 }
 
 static Val bi_fromBytes(Val self, Val *a, int n, Node *site) {
-  if (n && a[0].k != K_ARR) {  // the n bytes at an address
-    char *p = (char *)(intptr_t)a[0].i;
-    if (!p && n > 1 && a[1].i) trap(site, "null bytes");
-    if (n > 1 && (uint64_t)a[1].i > INT32_MAX) trap(site, "string too long");
-    return S(mkstr(p, n > 1 ? a[1].i : 0));
-  }
-  if (!n) trap(site, "not an array");
+  if (!n || a[0].k != K_ARR) trap(site, "not an array");
   return bi_fromSlice(self, (Val[]){a[0], I(K_I32, 0), I(K_I32, a[0].a->len)}, 3, site);
+}
+
+static Val bi_fromCN(Val self, Val *a, int n, Node *site) {
+  char *p = n ? (char *)(intptr_t)a[0].i : 0;
+  if (!p && n > 1 && a[1].i) trap(site, "null bytes");
+  if (n > 1 && (uint64_t)a[1].i > INT32_MAX) trap(site, "string too long");
+  return S(mkstr(p, n > 1 ? a[1].i : 0));
 }
 
 static void rapid_mum(uint64_t *a, uint64_t *b) {
@@ -1791,6 +1800,7 @@ static void init(void) {
   builtin(prelude, "targetOs", bi_targetOs);
   builtin(prelude, "targetArch", bi_targetArch);
   builtin(prelude, "now", bi_now);
+  builtin(prelude, "random", bi_random);
   builtin(prelude, "idOf", bi_idOf);
   builtin(prelude, "chr", bi_chr);
   builtin(prelude, "rapidhash", bi_rapidhash);
@@ -1801,6 +1811,7 @@ static void init(void) {
   builtin(prelude, "showUint", bi_showUint);
   builtin(prelude, "mapped", bi_mapped);
   builtin(prelude, "fromC", bi_fromC);
+  builtin(prelude, "fromCN", bi_fromCN);
   builtin(prelude, "copy", bi_copyat);
   builtin(prelude, "bytesAt", bi_same);
   builtin(prelude, "elements", bi_same);

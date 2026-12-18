@@ -6,6 +6,8 @@ import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
+import * as hint from "../std/compiler/hint"
+import { readFile } from "../std/fs"
 import { join } from "../std/fs/path"
 import { codePoint, quoted, split, trim, unquoted } from "../std/string"
 import * as decl from "./bc/decl"
@@ -26,6 +28,7 @@ import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, Strin
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
 	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects,
 	setOf, small, spells } from "./type"
+import { idOf } from "../std/hash"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
@@ -33,12 +36,19 @@ import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, Strin
 let first = ["array", "string", "type", "c", "tag", "error", "mem", "iter", "io"].map(builtinPath)
 
 /// The exports of first that every module sees without importing them.
-export const prelude = ["print", "readFile", "writeFile", "args", "targetOs", "targetArch", "now", "random", "idOf",
-	"chr", "String", "fromC", "C", "Deprecated", "Distinct", "Experimental", "Redact", "Type", "IoError", "Trap",
-	"trap", "Iterator", "Iterable", "void"]
+export const prelude = ["print", "String", "C", "Deprecated", "Distinct", "Experimental", "Redact", "Type", "IoError",
+	"Trap", "trap", "Iterator", "Iterable", "void"]
 
 /// What the compiler lowers the builtin types and the prelude to, which every program holds.
 export let lowered = [...first, ...["equal", "show", "math", "fiber"].map(builtinPath)]
+
+function readOpt(p: string): string | null {
+	try {
+		return readFile(p)
+	} catch (e: IoError) {
+		return null
+	}
+}
 
 /// The errors of the modules at paths and of those they import, each checked once and handed on to next, after
 /// builtin/'s lowered ones, so that those are done before lift compares a module's ABI hash, which may reach them; one
@@ -46,7 +56,7 @@ export let lowered = [...first, ...["equal", "show", "math", "fiber"].map(builti
 /// Unless keep, none is kept for the next check (kept), nor what it leaves, so that their trees are garbage once
 /// handed on.
 export function check(paths: string[], includes: string[] = [],
-	read: (path: string) => string | null = p => readFile(p), next: Checked = new Ignore(), lift = new Lift(),
+	read: (path: string) => string | null = readOpt, next: Checked = new Ignore(), lift = new Lift(),
 	more: () => string[] = () => [], keep = true): TypeError[] {
 	info = new HashMap[i32, HashMap[string, Member]]()
 	fills = new HashMap[i32, () => void]()
@@ -159,7 +169,7 @@ function special(path: string, name: string, t: Type) {
 	} else if (path == builtinPath("array") && name == "Array") {
 		Arrays.params = t.params
 		Arrays.base = t
-	} else if (path == builtinPath("tag")) {
+	} else if (path == builtinPath("tag") || path == builtinPath("hint")) {
 		tagTypes.set(name, t)
 	} else if (path == builtinPath("type")) {
 		Meta = t
@@ -563,7 +573,7 @@ class Modules {
 
 	constructor(includes: string[], read: (path: string) => string | null, next: Checked, linked: Linked, keep: bool) {
 		this.includes = includes
-		this.read = p => read(p) ?? readFile(p) // the files read gives none of, as builtin/, from disk
+		this.read = p => read(p) ?? readOpt(p) // the files read gives none of, as builtin/, from disk
 		this.next = next
 		this.linked = linked
 		this.keep = keep
@@ -918,16 +928,41 @@ class Linked {
 		const p = this.p
 		const k = p.kind(t)
 		let c = if (k == kind.Named || k == kind.Alias) this.c(p.a(t)) else ""
-		for (const u of switch (k) {
-			case kind.Named, kind.Alias: p.lists[p.b(t)]
-			case kind.Sum: p.items(t)
-			case kind.Sig: [p.a(t)]
-			case kind.Throws: [p.a(t), p.b(t)]
-			default: p.parts(t)
-		}) {
-			c = if (c != "") c else this.named(u)
+		if (c != "") {
+			return c
 		}
-		return c
+		if (k == kind.Named || k == kind.Alias) {
+			for (const u of p.lists[p.b(t)]) {
+				c = this.named(u)
+				if (c != "") {
+					return c
+				}
+			}
+			return ""
+		}
+		if (k == kind.Sum) {
+			for (const u of p.items(t)) {
+				c = this.named(u)
+				if (c != "") {
+					return c
+				}
+			}
+			return ""
+		}
+		if (k == kind.Sig) {
+			return this.named(p.a(t))
+		}
+		if (k == kind.Throws) {
+			c = this.named(p.a(t))
+			return if (c != "") c else this.named(p.b(t))
+		}
+		for (const u of p.parts(t)) {
+			c = this.named(u)
+			if (c != "") {
+				return c
+			}
+		}
+		return ""
 	}
 
 	/// The value of untyped int const d: its code an Int, then each Neg; null for other code.
@@ -2891,6 +2926,19 @@ class Checker {
 	private tagged(n: Node) {
 		const written = tags(n)
 		n.tags = written.map(tag => this.typeExpr(tag))
+		const cold = tagTypes.get("Cold")
+		const coldAt = if (cold == null) -1 else n.tags!.indexOf(cold)
+		if (coldAt >= 0 && n.kind != "function" && n.kind != "method") {
+			this.report(start(written[coldAt]), "only a function or method is tagged @Cold")
+		}
+		const inline = tagTypes.get("Inline")
+		const inlineAt = if (inline == null) -1 else n.tags!.indexOf(inline)
+		if (inlineAt >= 0 && n.kind != "function" && n.kind != "method") {
+			this.report(start(written[inlineAt]), "only a function or method is tagged @Inline")
+		}
+		if (coldAt >= 0 && inlineAt >= 0) {
+			this.report(start(written[inlineAt]), "a function or method cannot be tagged both @Cold and @Inline")
+		}
 		if (written.length == 0 || n.t.kind == "class" || isDistinct(n)) {
 			return
 		}
@@ -6650,13 +6698,13 @@ class Checker {
 	}
 
 	/// Reports an error that ends the statement, or the declaration outside one, it is in ([Statements]).
-	private error(at: Loc, msg: string): Failed {
+	private error(at: Loc, msg: string): Failed @hint.Cold {
 		this.report(at, msg)
 		return new Failed()
 	}
 
 	/// Reports each error once, as what is checked when first needed, or stopped by a missing name, is checked again.
-	private report(at: Loc, msg: string, warning = false, fix: Fix | null = null) {
+	private report(at: Loc, msg: string, warning = false, fix: Fix | null = null) @hint.Cold {
 		const key = `${at.pos} ${msg}`
 		if (!this.reported.has(key)) {
 			this.reported.add(key)

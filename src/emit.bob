@@ -27,6 +27,7 @@ import { CompileError } from "./error"
 import { sha256 } from "./link/bytes"
 import { fieldOf, fits } from "./resolve"
 import { builtin, root, runtime } from "./root"
+import { chr } from "../std/string"
 
 /// How a program is emitted: the module that gets C's main, which runs the program's main or, with tests, each of the
 /// module's tests, or if -1 each module gets two entries like it, an image's.
@@ -70,9 +71,32 @@ export function emitUnits(p: Program, m: i32, b: Backend, o: Options,
 }
 
 /// What a release build learns of program p by emitting each module into a backend of its own, thrown away, so that it
-/// may hold values in place where it can: a release build's emission runs twice, to learn and as learned.
-export function learn(p: Program, o: Options, backend: (m: i32) => Backend): Facts throws CompileError {
+/// may hold values in place where it can. Of the modules linked together, only one emits code for a shared function.
+export function learn(p: Program, o: Options, backend: (m: i32) => Backend,
+	linked: i32[] = []): Facts throws CompileError {
 	const f = new Facts()
+	// A plain function already has a definition in its module. For an instance only listed as a copy,
+	// use the first linked module that needs it. A lone copy stays local so LLVM can drop it if inlined.
+	const first = new HashMap[i32, i32]()
+	for (const m of linked) {
+		for (const d of p.modules[m].decls) {
+			if (p.decls[d].kind == decl.Function) {
+				first.set(d, m)
+			}
+		}
+	}
+	for (const m of linked) {
+		for (const d of p.modules[m].copies) {
+			if (p.decls[d].kind == decl.Function) {
+				const owner = first.get(d)
+				if (owner == null) {
+					first.set(d, m)
+				} else {
+					f.shared.set(d, owner)
+				}
+			}
+		}
+	}
 	f.phase = "learning"
 	for (const m of 0 ... p.modules.length - 1) {
 		const b = backend(m)
@@ -105,10 +129,12 @@ export class Facts {
 	/// While learning, by the decl of each function, class or field whose code was emitted, the decls it calls, -1 for
 	/// what else may unwind; once learned, of those only that cannot throw, which are nounwind.
 	calls = new HashMap[i32, i32[]]()
-	/// While learning, by module, the decls of the functions it names; once learned, the symbols of those nounwind,
-	/// which it is compiled as too.
+	/// While learning, by module, the decls of the functions it names.
 	uses = new HashMap[i32, i32[]]()
-	nounwind = new HashMap[i32, string]()
+	/// By shared function or method, the module providing the out-of-line definition.
+	shared = new HashMap[i32, i32]()
+	/// Once learned, by module, the nounwind symbols and shared definitions and references it is compiled with.
+	version = new HashMap[i32, string]()
 	/// Once learned, what these two are, which a module is compiled as: their names, the same of any build that learns
 	/// the same.
 	names = ""
@@ -207,7 +233,7 @@ class Emitter {
 	b: Backend
 	o: Options
 	facts: Facts
-	/// The module's decls, members and nested ones included, then its copies, defined local.
+	/// The module's decls, members and nested ones included, then the copies it defines.
 	private decls: i32[] = []
 	private here = new HashMap[i32, bool]()
 	private copies = new HashMap[i32, bool]()
@@ -330,7 +356,7 @@ class Emitter {
 		this.o = o
 		this.facts = facts
 		this.any = p.type(kind.Union)
-		const copies = listed(p, p.modules[m].copies)
+		const copies = listed(p, this.src.copies)
 		this.decls = [...listed(p, p.modules[m].decls), ...copies]
 		for (const d of this.decls) {
 			this.here.set(d, true)
@@ -371,7 +397,9 @@ class Emitter {
 		}
 		b.allocator(declare("alloc", this.ref, [i64, ptr]))
 		b.allocator(declare("strbuf", this.ref, [i64]))
-		declare("lets_base", ptr, [])
+		const lets = declare("lets_base", ptr, [])
+		b.attr(lets, -1, "memory", 0)
+		b.attr(lets, -1, "willreturn", 0)
 		declare("freeze", v, [])
 		declare("set_lets_init", v, [ptr])
 		declare("spawn_start", i64, [ptr, ptr, ptr, i64, ptr, i32])
@@ -1645,16 +1673,31 @@ class Emitter {
 	private codeType(ret: i32, ps: i32[]): IrType { return this.fnType(ret, [this.ref], ps) }
 
 	/// Decl d as a function of type t, in this module or declared; one nested in a function or a field's initializer
-	/// local, as only the unit of its owner names it (home), and without units a copy too.
+	/// local, as only the unit of its owner names it (home), and without units an unshared copy too.
 	private function(d: i32, t: IrType): Value {
 		const x = this.p.decls[d]
 		const nested = this.here.has(d)
 			&& x.owner >= 0
 			&& (this.p.classOf(d) < 0 && (x.mods & decl.Export) == 0 || x.kind == decl.Var)
-		const f = this.b.function(this.symbolOf(d), t, this.onlyHere(this.copies.has(d)) || nested)
+		const copy = this.onlyHere(this.copies.has(d))
+		const owner = if (copy) this.facts.shared.get(d) else null
+		const f = this.b.function(this.symbolOf(d), t, copy && owner == null || nested)
+		if (owner != null && owner != this.m) {
+			this.b.inlineOnly(f)
+		}
 		const code = x.code()
-		if ((x.mods & decl.Outlined) != 0
-			|| this.facts.phase == "none"
+		const cold = (x.mods & decl.Cold) != 0
+		const inline = (x.mods & decl.Inline) != 0
+		if (cold) {
+			this.b.attr(f, -1, "cold", 0)
+		}
+		if (inline) {
+			this.b.attr(f, -1, "inlinehint", 0)
+		}
+		if (cold
+			|| (x.mods & decl.Outlined) != 0
+			|| !inline
+				&& this.facts.phase == "none"
 				&& (if (code != null) code.ops.length >= this.o.tune.small else this.facts.large.has(d))) {
 			this.b.attr(f, -1, "noinline", 0)
 		}
@@ -3871,7 +3914,10 @@ class Emitter {
 		}
 		for (const m of 0 ... this.p.modules.length - 1) {
 			const ds = (this.facts.uses.get(m) ?? []).filter(d => this.facts.calls.has(d))
-			this.facts.nounwind.set(m, ds.map(d => this.symbolOf(d)).join(" "))
+			// A change elsewhere may make this module supply a copy (+) or call another's (-).
+			const shared = this.p.modules[m].copies.filter(d => this.facts.shared.has(d))
+			this.facts.version.set(m, ds.map(d => this.symbolOf(d)).join(" ") + "|"
+				+ shared.map(d => (if (this.facts.shared.get(d) == m) "+" else "-") + this.symbolOf(d)).join(" "))
 		}
 		sort(names)
 		this.facts.names = names.join(" ")
@@ -4682,8 +4728,8 @@ class Emitter {
 		const r = if (kind.isPrimitive(t)) showType(p, t) else switch (k) {
 			case kind.Named, kind.Alias: this.symbolOf(a) + (if (b == 0) "" else `[${keys(p.lists[b])}]`)
 			case kind.Literal: `Literal(${this.key(a)},${if (a == kind.String) hex(p.strings[b]) else if (kind.isInt(a)) `${p.ints[b]}` else `${b}`})`
-			case kind.Union, kind.Tuple: `${rows[k - kind.Array]}(${keys(p.parts(t))})`
-			case kind.Func: `Func(${keys(p.parts(t))})`
+			case kind.Union, kind.Tuple: `${rows[k - kind.Array]}(${keys(p.items(t))})`
+			case kind.Func: `Func(${keys([...p.items(t), b])})`
 			case kind.Object: `Object(${this.layout(t).map(s => `${if (s.mods == 0) "" else `${s.mods}`}${p.strings[s.name]}:${this.part(s.t)}`).join(",")})`
 			default: `${rows[k - kind.Array]}(${this.part(a)},${b})`
 		}

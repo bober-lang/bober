@@ -21,7 +21,8 @@ put() { # Writes $2 to $1 if it holds other.
 
 printf a > data.txt
 touch -t 209901010000 data.txt
-put reads.test.bob 'test "t" { assert readFile("data.txt") == "a" }'
+put reads.test.bob 'import { readFile } from "std/fs"
+test "t" { assert readFile("data.txt") == "a" }'
 ran reads.test.bob
 ran reads.test.bob
 
