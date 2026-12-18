@@ -1,5 +1,5 @@
 //! The I/O of src/rt.h, through the libc of the target: the subset of POSIX that Linux, macOS and FreeBSD share, and
-//! epoll or kqueue. A fiber may wait for a file sync, a child or a socket. A call on a socket that would block
+//! epoll or kqueue. A fiber may wait for file I/O, a child or a socket. A call on a socket that would block
 //! gives BOBER_IO_AGAIN, and bober_io_ready parks its fiber until the kernel finds the socket ready. Once no fiber is
 //! ready, bober_park asks the kernel (bober_io_wait). The kernel watches a socket from its first wait until its close,
 //! edge-triggered both ways, so a wait costs no system call: an edge marks it ready that way until a call on it would
@@ -132,19 +132,30 @@ typedef struct Wait {
 typedef struct FdWait { Wait wait; int fd, write; struct FdWait *next; } FdWait;
 /// A descriptor's, by way, read then write: who waits, in order, and whether it was ready since a call would block;
 /// whether the kernel watches it.
-typedef struct { FdWait *waits[2]; char ready[2], watched; } Fd;
+typedef struct {
+  FdWait *waits[2];
+  struct Job *tail;  // last read or write sharing this file's current offset
+  void *buffer;      // unmanaged storage of a prelude readFile
+  char ready[2], watched, regular, temporary;
+} Fd;
 /// A child's registration, kept off the stack so a trap can forget it even after unwinding the wait.
 typedef struct Child { struct Child *next; Wait *wait; pid_t pid; int id; } Child;
+
+typedef enum { FILE_SYNC, FILE_READ, FILE_WRITE, FILE_WRITE_AT } FileOp;
 
 /// On its isolate's list until delivered or canceled, and on the pool's queue until taken. Only the isolate follows
 /// next and wait. The worker needs neither the isolate's stack nor its thread-local storage.
 typedef struct Job {
-  struct Job *next, *queued;
+  struct Job *next, *queued, **prev;  // prev points to the link to this job once delivered
+  struct Job *after;  // next in submission order, even after the caller closes the file
   Wait *wait;
-  int (*call)(int);
-  int fd, wake;
+  FileOp op;
+  size_t len;
+  off_t offset;
+  int fd, wake, original;
   long result;
   bool done;
+  char data[];  // never loan the kernel or a worker a fiber's stack or shared read buffer
 } Job;
 
 typedef struct {
@@ -159,7 +170,7 @@ static Pool pool = EMPTY_POOL;
 typedef struct Io {
   Fd *fds;
   Child *children;
-  Job *jobs, *completed;
+  Job *jobs, *completed, *delivered;
   int polling;  // how many children the kernel cannot watch
   Wait **heap;  // the soonest deadline of the deepest level first
   long nfds, deadlines, room, waiting, until, nth, level;  // level: how deep in subtests it runs, and its spawns
@@ -197,6 +208,9 @@ static void edge(int fd, int write);
 static void check_children(int id);
 static void finish_children(void);
 static void adopt_children(void);
+static long queue_job(Job *j);
+static void free_job(Job *j);
+static void deliver(Job *j, long r);
 static void finish_jobs(bool cancel);
 static void wake(Wait *w, long result);
 
@@ -241,8 +255,8 @@ static void unwatch_child(int fd) { watch(fd, DEL), close(fd); }
 #include <linux/io_uring.h>
 #endif
 #ifdef IORING_FEAT_SINGLE_MMAP
-/// One ring per isolate, with at most one sync per bit, even after the kernel takes the submissions. Thus all
-/// completions fit at once. The kernel gets only a slot number, never a pointer into a fiber.
+/// One ring per isolate, with at most one job per bit, even after the kernel takes the submissions. Thus all
+/// completions fit at once. The kernel gets a slot number and, for transfers, job-owned bytes.
 enum { RING_SIZE = 64 };
 typedef struct {
   int fd;
@@ -253,7 +267,8 @@ typedef struct {
   struct io_uring_sqe *sqes;
   struct io_uring_cqe *cqes;
   uint64_t busy;
-  Wait *wait[RING_SIZE];
+  Job *jobs[RING_SIZE];
+  unsigned features;
 } Ring;
 static _Thread_local Ring ring;
 
@@ -277,17 +292,29 @@ static bool open_ring(void) {
   if (epoll_ctl(io.q, EPOLL_CTL_ADD, fd, &e) < 0)
     return munmap(sqes, bytes), munmap(map, size), close(fd), false;
   for (unsigned i = 0; i < RING_SIZE; i++) ((unsigned *)(map + p.sq_off.array))[i] = i;
-  ring = (Ring){.fd = fd, .map = map, .size = size, .sqes = sqes, .cq_mask = p.cq_entries - 1,
+  ring = (Ring){.features = p.features, .fd = fd, .map = map, .size = size, .sqes = sqes, .cq_mask = p.cq_entries - 1,
                 .cqes = (void *)(map + p.cq_off.cqes),
                 .sq_head = (void *)(map + p.sq_off.head), .sq_tail = (void *)(map + p.sq_off.tail),
                 .cq_head = (void *)(map + p.cq_off.head), .cq_tail = (void *)(map + p.cq_off.tail)};
   return true;
 }
 
-static bool sync_ring(int fd, Wait *w) {
+static bool submit_ring(Job *j) {
   if (ring.disabled || (!ring.map && !open_ring()) || ring.busy == UINT64_MAX) return false;
   unsigned slot = __builtin_ctzll(~ring.busy), tail = *ring.sq_tail;
-  ring.sqes[tail % RING_SIZE] = (struct io_uring_sqe){.opcode = IORING_OP_FSYNC, .fd = fd, .user_data = slot};
+  struct io_uring_sqe sqe = {.opcode = IORING_OP_FSYNC, .fd = j->fd, .user_data = slot};
+  if (j->op != FILE_SYNC) {
+#ifdef IORING_FEAT_RW_CUR_POS
+    if (!(ring.features & IORING_FEAT_RW_CUR_POS)) return false;
+    sqe.opcode = j->op == FILE_READ ? IORING_OP_READ : IORING_OP_WRITE;
+    sqe.off = j->op == FILE_WRITE_AT ? j->offset : -1;
+    sqe.addr = (uintptr_t)j->data;
+    sqe.len = j->len;
+#else
+    return false;
+#endif
+  }
+  ring.sqes[tail % RING_SIZE] = sqe;
   __atomic_store_n(ring.sq_tail, tail + 1, __ATOMIC_RELEASE);
   // No SQPOLL: only this enter can take the entry. Fall back only if the kernel left it untouched.
   for (;;) {
@@ -298,35 +325,65 @@ static bool sync_ring(int fd, Wait *w) {
     ring.disabled = n < 0 && errno != EAGAIN && errno != EBUSY;
     return false;
   }
-  // Even an immediate completion waits for this isolate to poll, by which time w is parked.
-  ring.wait[slot] = w, ring.busy |= UINT64_C(1) << slot;
+  // Even an immediate completion waits for this isolate to poll, by which time the caller is parked.
+  ring.jobs[slot] = j, ring.busy |= UINT64_C(1) << slot;
   return true;
 }
 
-static void drain_ring(void) {
+static void drain_ring(bool cancel) {
   unsigned head = *ring.cq_head, tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
   while (head != tail) {
     struct io_uring_cqe c = ring.cqes[head & ring.cq_mask];
     __atomic_store_n(ring.cq_head, ++head, __ATOMIC_RELEASE);
-    Wait *w = ring.wait[c.user_data];
-    ring.wait[c.user_data] = 0, ring.busy &= ~(UINT64_C(1) << c.user_data);
-    wake(w, c.res);
+    Job *j = ring.jobs[c.user_data];
+    ring.jobs[c.user_data] = 0, ring.busy &= ~(UINT64_C(1) << c.user_data);
+    if (cancel) free_job(j);
+    else if (c.res == -EOPNOTSUPP || c.res == -ENOSYS || c.res == -EINVAL) {
+      // The operation is unavailable on this kernel or file. The duplicate still names the original file.
+      long r = queue_job(j);
+      if (r) deliver(j, r);
+    } else deliver(j, c.res == -EINTR || c.res == -EAGAIN ? BOBER_IO_AGAIN : c.res);
   }
 }
 
-static bool syncing(void) { return ring.busy != 0; }
+static bool ring_busy(void) { return ring.busy != 0; }
 
-/// Forget waits without following them on reset. A fork leaves the parent's queue and completions untouched,
-/// but the child's copies of the waiting fibers must still wake.
+static void unmap_ring(void) {
+  munmap(ring.sqes, RING_SIZE * sizeof *ring.sqes), munmap(ring.map, ring.size), close(ring.fd);
+}
+
+/// Closing the ring alone need not finish kernel accesses to job buffers. Reap any stragglers off the
+/// isolate, without following a single pointer into its fibers or its descriptor table.
+static void *reap_ring(void *saved) {
+  if (saved) ring = *(Ring *)saved, free(saved);
+  while (ring.busy) {
+    if (syscall(SYS_io_uring_enter, ring.fd, 0, 1, IORING_ENTER_GETEVENTS, 0, 0) < 0 && errno != EINTR)
+      perror("io_uring_enter"), exit(1);
+    drain_ring(true);
+  }
+  unmap_ring();
+  return 0;
+}
+
+/// A fork leaves the parent's queue and completions untouched, but the child's copies of waiting fibers
+/// must still wake. On reset, discard results without following waits on unwound stacks.
 static void close_ring(bool forked) {
   ring.disabled = false;
   if (!ring.map) return;
-  if (!forked) watch(ring.fd, DEL);
-  munmap(ring.sqes, RING_SIZE * sizeof *ring.sqes), munmap(ring.map, ring.size), close(ring.fd);
-  ring.map = 0, ring.busy = 0;
+  if (!forked) {
+    watch(ring.fd, DEL);
+    drain_ring(true);
+    if (ring.busy) {
+      Ring *saved = malloc(sizeof *saved);
+      pthread_t thread;
+      if (saved) *saved = ring;
+      if (saved && !pthread_create(&thread, 0, reap_ring, saved)) pthread_detach(thread);
+      else free(saved), reap_ring(0);  // only under resource exhaustion
+    } else unmap_ring();
+  } else unmap_ring();
   if (forked)
     for (int i = 0; i < RING_SIZE; i++)
-      if (ring.wait[i]) wake(ring.wait[i], -ECANCELED);
+      if (ring.jobs[i]) deliver(ring.jobs[i], -ECANCELED);
   ring = (Ring){0};
 }
 #endif
@@ -339,7 +396,7 @@ static void kernel_events(long ms) {
   for (int i = 0; i < n; i++) {
 #ifdef IORING_FEAT_SINGLE_MMAP
     if (ring.map && e[i].data.fd == ring.fd) {
-      drain_ring();
+      drain_ring(false);
       continue;
     }
 #endif
@@ -397,8 +454,8 @@ static void kernel_events(long ms) {
 #endif
 
 #ifndef IORING_FEAT_SINGLE_MMAP
-static bool syncing(void) { return false; }
-static bool sync_ring(int fd, Wait *w) { return false; }
+static bool ring_busy(void) { return false; }
+static bool submit_ring(Job *j) { return false; }
 static void close_ring(bool forked) {}
 #endif
 
@@ -501,7 +558,7 @@ void bober_io_finish(void) {
 
 /// A subtest helper cannot take its parent's child statuses or I/O completions.
 int bober_io_can_fork(void) {
-  return !syncing() && !io.jobs && !io.children && !__atomic_load_n(&abandoned, __ATOMIC_RELAXED);
+  return !ring_busy() && !io.jobs && !io.delivered && !io.children && !__atomic_load_n(&abandoned, __ATOMIC_RELAXED);
 }
 
 /// In a process just forked: a queue and wake pipe of its own, its parent's left to it; of the subscriptions to
@@ -626,7 +683,14 @@ static long park(Wait *w, long timeout) {
   return w->result;
 }
 
-static void free_job(Job *j) { close(j->fd), free(j); }
+static void free_job(Job *j) {
+  // On reset this includes any successors that were never submitted.
+  while (j) {
+    Job *after = j->after;
+    close(j->fd), free(j);
+    j = after;
+  }
+}
 
 /// Publish and poke under the same lock that withdraws the wake pipe. A full pipe already has a wake pending.
 /// A worker never takes test_mu: an isolate with work outstanding waits on the kernel even in tests.
@@ -637,7 +701,14 @@ static void *worker(void *unused) {
     Job *j = pool.head;
     if (!(pool.head = j->queued)) pool.tail = 0;
     pthread_mutex_unlock(&pool.mu);
-    long r = result(j->call(j->fd));
+    long r;
+    switch (j->op) {
+    case FILE_READ: r = read(j->fd, j->data, j->len); break;
+    case FILE_WRITE: r = write(j->fd, j->data, j->len); break;
+    case FILE_WRITE_AT: r = pwrite(j->fd, j->data, j->len, j->offset); break;
+    default: r = fsync(j->fd);
+    }
+    r = result(r);
     pthread_mutex_lock(&pool.mu);
     pool.pending--;
     if (j->wake >= 0) j->result = r, j->done = true, poke(j->wake);
@@ -650,23 +721,15 @@ static void *worker(void *unused) {
   return 0;
 }
 
-/// A worker needs its own descriptor as the caller may close the file before the worker runs.
-static long queue_job(int fd, int (*call)(int), Wait *w) {
-  int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-  if (copy < 0) return -errno;
-  if (bober_io_wake_fd() < 0) {
-    long r = -errno;
-    return close(copy), r;
-  }
-  Job *j = malloc(sizeof *j);
-  if (!j) return close(copy), -ENOMEM;
-  *j = (Job){.next = io.jobs, .wait = w, .call = call, .fd = copy, .wake = io.wake[1]};
+static long queue_job(Job *j) {
+  if (bober_io_wake_fd() < 0) return -errno;
+  j->next = io.jobs, j->wake = io.wake[1];
   pthread_mutex_lock(&pool.mu);
   if (pool.workers < 4 && pool.pending >= pool.workers) {
     pthread_t thread;
     int err = pthread_create(&thread, 0, worker, 0);
     if (!err) pthread_detach(thread), pool.workers++;
-    else if (!pool.workers) return pthread_mutex_unlock(&pool.mu), free_job(j), -err;
+    else if (!pool.workers) return pthread_mutex_unlock(&pool.mu), -err;
   }
   if (pool.tail) pool.tail->queued = j;
   else pool.head = j;
@@ -676,9 +739,62 @@ static long queue_job(int fd, int (*call)(int), Wait *w) {
   return 0;
 }
 
+static long submit(Job *j) { return submit_ring(j) ? 0 : queue_job(j); }
+
+/// Keep completed jobs reachable through reset, even if waking traps. Submit the next operation on the
+/// shared offset only after this one completes. A close and reopen may already have started another queue.
+static void deliver(Job *j, long r) {
+  for (;;) {
+    j->prev = &io.delivered;
+    if ((j->next = io.delivered)) j->next->prev = &j->next;
+    io.delivered = j;
+    wake(j->wait, r);
+    Job *after = j->after;
+    if (!after) {
+      if ((unsigned)j->original < io.nfds && io.fds[j->original].tail == j) io.fds[j->original].tail = 0;
+      return;
+    }
+    j->after = 0;
+    j = after;
+    if (r != -ECANCELED && !(r = submit(j))) return;
+  }
+}
+
+/// The caller may close and reuse fd while parked, even before an unsupported ring operation falls back.
+static long file_job(int fd, FileOp op, const void *buf, size_t len, off_t offset) {
+  if (fd < 0) return -EBADF;
+  if (len > INT_MAX) len = INT_MAX;
+  int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (copy < 0) return -errno;
+  Job *j = malloc(sizeof *j + len);
+  if (!j) return close(copy), -ENOMEM;
+  Wait w = {0};
+  *j = (Job){.wait = &w, .op = op, .fd = copy, .original = fd, .len = len, .offset = offset};
+  if (op == FILE_WRITE || op == FILE_WRITE_AT) memcpy(j->data, buf, len);
+  // Duplicates share the file offset. Concurrent io_uring operations with off = -1 can otherwise overlap.
+  Fd *f = op == FILE_READ || op == FILE_WRITE ? &io.fds[fd] : 0;
+  long r = 0;
+  if (f && f->tail) f->tail->after = j;
+  else r = submit(j);
+  if (f && !r) f->tail = j;
+  if (!r) {
+    r = park(&w, 0);
+    // Small reads share scratch space. Only the resumed fiber can fill it, immediately before returning.
+    if (op == FILE_READ && r > 0) memcpy((void *)buf, j->data, r);
+    *j->prev = j->next;
+    if (j->next) j->next->prev = j->prev;
+  }
+  free_job(j);
+  return r;
+}
+
 /// After draining the pipe, take completions for this isolate. On reset, take queued jobs too and leave calls
 /// already running to their workers, with the wake pipe withdrawn. Only the isolate ever follows a wait.
 static void finish_jobs(bool cancel) {
+  while (cancel && io.delivered) {
+    Job *j = io.delivered;
+    io.delivered = j->next, free_job(j);
+  }
   if (!io.jobs && !io.completed) return;
   pthread_mutex_lock(&pool.mu);
   if (cancel) {
@@ -696,11 +812,11 @@ static void finish_jobs(bool cancel) {
     else p = &j->next;
   }
   pthread_mutex_unlock(&pool.mu);
-  // Keep the list reachable across wake, which can trap.
   while (io.completed) {
     Job *j = io.completed;
-    if (!cancel) wake(j->wait, j->result);
-    io.completed = j->next, free_job(j);
+    io.completed = j->next;
+    if (cancel) free_job(j);
+    else deliver(j, j->result);
   }
 }
 
@@ -763,12 +879,12 @@ int bober_io_wait(void) {
   long ms = !soonest ? -1 : soonest <= t ? 0 : (soonest - t - 1) / 1000000 + 1;
   events(logical() >= 0 ? 0 : ms > INT_MAX ? INT_MAX : ms);
   if (bober_spawn_poll()) return 1;
-  // A child or a sync keeps this isolate running, so logical time stands still. Otherwise it idles till its soonest
+  // A child or file I/O keeps this isolate running, so logical time stands still. Otherwise it idles till its soonest
   // deadline or the timer of the network, or with neither, till a spawn ends, or with none, never.
   if (logical() >= 0) {
     long timer = NETWORK ? bober_net.poll() : 0;
     if (io.waiting == before) {
-      if ((io.children || io.jobs || syncing()) && (!soonest || soonest > t)) return events(-1), 1;
+      if ((io.children || io.jobs || ring_busy()) && (!soonest || soonest > t)) return events(-1), 1;
       if (timer && (!soonest || timer < soonest)) soonest = timer;
       if (soonest == LONG_MAX) soonest = 0;
       if (!soonest && !spawns) return 0;
@@ -802,10 +918,15 @@ long bober_io_timeout(void) {
 
 void bober_io_cancel(void) {
   // Forget waits without following them: a trap may have unwound the first fiber's stack already.
-  if (syncing()) close_ring(false);
+  if (ring_busy()) close_ring(false);
   finish_jobs(true);
   for (Child *c = io.children; c; c = c->next) c->wait = 0;
-  for (long i = 0; i < io.nfds; i++) io.fds[i].waits[0] = io.fds[i].waits[1] = 0;
+  for (long i = 0; i < io.nfds; i++) {
+    Fd *f = &io.fds[i];
+    f->waits[0] = f->waits[1] = 0;
+    f->tail = 0;
+    if (f->temporary) free(f->buffer), bober_io_close(i);
+  }
   pthread_mutex_lock(&test_mu);
   for (Sub *s = subs; s < subs + 64; s++)
     if (s->io == &io) unsubscribe(s);
@@ -935,16 +1056,30 @@ const char *bober_io_kind(long r) {
   }
 }
 
+/// Classify once at open so sockets and special files keep their existing readiness and syscall paths.
+static bool regular_file(int fd) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return false;
+  ready_io();
+  io.fds = fit(io.fds, &io.nfds, fd, sizeof *io.fds);
+  io.fds[fd].regular = 1;
+  return true;
+}
+
 long bober_io_open(const char *path, const char *mode) {
   int flags = mode[1] == '+' ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
   flags |= mode[0] == 'w' ? O_CREAT | O_TRUNC : mode[0] == 'a' ? O_CREAT | O_APPEND : mode[0] == 'x' ? O_CREAT | O_EXCL : 0;
   long fd = result(open(path, flags | O_CLOEXEC, 0666));
+  bool regular = regular_file(fd);
   if (logical() < 0 || !outside(path)) return fd;
-  struct stat s;
   if (strcmp(mode, "r")) taint(WRITE_OUTSIDE);
-  else if (fd >= 0 && (fstat(fd, &s) || !S_ISREG(s.st_mode))) taint(SPECIAL_FILE);
+  else if (fd >= 0 && !regular) taint(SPECIAL_FILE);
   else note(path);
   return fd;
+}
+
+void bober_io_temporary(int fd, void *buffer) {
+  if ((unsigned)fd < io.nfds && io.fds[fd].regular) io.fds[fd].temporary = 1, io.fds[fd].buffer = buffer;
 }
 
 /// Wakes what waits on fd, ended or closed, at once: before the peer's answer to it, and another descriptor's number.
@@ -956,21 +1091,28 @@ long bober_io_close(int fd) {
   ended(fd);
   if (NET(fd)) return bober_net.close(fd, 0);
   // The kernel forgets fd, which it would not for a dup's sake.
-  if ((unsigned)fd < io.nfds && io.fds[fd].watched) watch(fd, DEL), io.fds[fd] = (Fd){0};
+  if ((unsigned)fd < io.nfds) {
+    if (io.fds[fd].watched) watch(fd, DEL);
+    io.fds[fd] = (Fd){0};
+  }
   flock(fd, LOCK_UN);  // which a mapping of it would keep
   return result(close(fd));
 }
 long bober_io_read(int fd, void *buf, unsigned long n) {
   if (fd == 0) taint(READ_STDIN);
+  if (n && (unsigned)fd < io.nfds && io.fds[fd].regular) return file_job(fd, FILE_READ, buf, n, 0);
   return NET(fd) ? bober_net.read(fd, buf, n) : result_on(fd, 0, read(fd, buf, n));
 }
 long bober_io_map(int fd, void *at, unsigned long n) {
   return result(mmap(at, n, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED ? -1 : 0);
 }
 long bober_io_write(int fd, const void *buf, unsigned long n) {
+  if (n && (unsigned)fd < io.nfds && io.fds[fd].regular) return file_job(fd, FILE_WRITE, buf, n, 0);
   return NET(fd) ? bober_net.write(fd, buf, n) : result_on(fd, 1, write(fd, buf, n));
 }
 long bober_io_write_at(int fd, const void *buf, unsigned long n, unsigned long at) {
+  if (at > INT64_MAX) return -EINVAL;
+  if (n && (unsigned)fd < io.nfds && io.fds[fd].regular) return file_job(fd, FILE_WRITE_AT, buf, n, at);
   return result(pwrite(fd, buf, n, at));
 }
 long bober_io_size(int fd) {
@@ -1016,15 +1158,12 @@ long bober_io_copy(int fd, const char *path, unsigned long n) {
     close(to);
     return r;
   }
+  if (to >= 0) regular_file(to);
   return result(to);
 }
 
 long bober_io_sync(int fd) {
-  if (fd < 0) return -EBADF;
-  Wait w = {0};
-  // The kernel holds the file once it takes the submission, so only the worker path needs a duplicate.
-  long r = sync_ring(fd, &w) ? 0 : queue_job(fd, fsync, &w);
-  return r ? r : park(&w, 0);
+  return file_job(fd, FILE_SYNC, 0, 0, 0);
 }
 long bober_io_isatty(int fd) { return isatty(fd); }
 long bober_io_lock(int fd, int shared, int wait) {

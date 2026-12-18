@@ -128,7 +128,7 @@ static bool put(int fd, const char *p, int64_t n) {
   return true;
 }
 
-/// The line and column of byte at of the file, or 0s if it cannot be read.
+/// The line and column of byte at of the file, or 0s if it cannot be read. Trap reporting must never park.
 static void position(const char *file, int32_t at, int *line, int *col) {
   *line = *col = 0;
   char path[PATH_MAX];
@@ -137,7 +137,7 @@ static void position(const char *file, int32_t at, int *line, int *col) {
   if (fd < 0) return;
   char *p = bober_malloc(at);
   long n = 0;
-  for (long r; n < at && (r = bober_io_read(fd, p + n, at - n)) > 0; n += r) {}
+  for (long r; n < at && (r = read(fd, p + n, at - n)) > 0; n += r) {}
   bober_io_close(fd);
   *line = *col = 1;
   for (long i = 0; i < n; i++) p[i] == '\n' ? (*line)++, *col = 1 : (*col)++;
