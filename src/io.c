@@ -136,12 +136,22 @@ typedef struct {
   FdWait *waits[2];
   struct Job *tail;  // last read or write sharing this file's current offset
   void *buffer;      // unmanaged storage of a prelude readFile
-  char ready[2], watched, regular, temporary;
+  char ready[2], watched, file, regular, locked, temporary;
 } Fd;
 /// A child's registration, kept off the stack so a trap can forget it even after unwinding the wait.
 typedef struct Child { struct Child *next; Wait *wait; pid_t pid; int id; } Child;
 
-typedef enum { FILE_SYNC, FILE_READ, FILE_WRITE, FILE_WRITE_AT } FileOp;
+typedef enum {
+  FILE_SYNC, FILE_READ, FILE_WRITE, FILE_WRITE_AT, FILE_OPEN, FILE_CLASSIFY, FILE_CLOSE,
+  FILE_STAT, FILE_LIST, FILE_MKDIR, FILE_REMOVE, FILE_RENAME
+} FileOp;
+
+#ifdef __linux__
+typedef struct statx FileInfo;
+#define STAT_MASK (STATX_BASIC_STATS | STATX_BTIME)
+#else
+typedef struct stat FileInfo;
+#endif
 
 /// On its isolate's list until delivered or canceled, and on the pool's queue until taken. Only the isolate follows
 /// next and wait. The worker needs neither the isolate's stack nor its thread-local storage.
@@ -152,9 +162,11 @@ typedef struct Job {
   FileOp op;
   size_t len;
   off_t offset;
-  int fd, wake, original;
+  int fd, wake, original, flags;
+  char *path;  // copied before parking, followed by the destination for rename
+  FileInfo *info;
   long result;
-  bool done;
+  bool done, regular;
   char data[];  // never loan the kernel or a worker a fiber's stack or shared read buffer
 } Job;
 
@@ -209,6 +221,7 @@ static void check_children(int id);
 static void finish_children(void);
 static void adopt_children(void);
 static long queue_job(Job *j);
+static long submit(Job *j);
 static void free_job(Job *j);
 static void deliver(Job *j, long r);
 static void finish_jobs(bool cancel);
@@ -302,17 +315,51 @@ static bool open_ring(void) {
 static bool submit_ring(Job *j) {
   if (ring.disabled || (!ring.map && !open_ring()) || ring.busy == UINT64_MAX) return false;
   unsigned slot = __builtin_ctzll(~ring.busy), tail = *ring.sq_tail;
-  struct io_uring_sqe sqe = {.opcode = IORING_OP_FSYNC, .fd = j->fd, .user_data = slot};
-  if (j->op != FILE_SYNC) {
+  struct io_uring_sqe sqe = {.fd = j->fd, .user_data = slot};
+  switch (j->op) {
+  case FILE_SYNC: sqe.opcode = IORING_OP_FSYNC; break;
 #ifdef IORING_FEAT_RW_CUR_POS
+  case FILE_READ: case FILE_WRITE: case FILE_WRITE_AT:
     if (!(ring.features & IORING_FEAT_RW_CUR_POS)) return false;
     sqe.opcode = j->op == FILE_READ ? IORING_OP_READ : IORING_OP_WRITE;
     sqe.off = j->op == FILE_WRITE_AT ? j->offset : -1;
     sqe.addr = (uintptr_t)j->data;
     sqe.len = j->len;
-#else
-    return false;
+    break;
+  case FILE_OPEN:
+    sqe.opcode = IORING_OP_OPENAT;
+    sqe.fd = AT_FDCWD, sqe.addr = (uintptr_t)j->path, sqe.open_flags = j->flags, sqe.len = 0666;
+    break;
+  case FILE_CLASSIFY: case FILE_STAT:
+    sqe.opcode = IORING_OP_STATX;
+    sqe.off = (uintptr_t)j->info;
+    if (j->op == FILE_CLASSIFY) {
+      sqe.addr = (uintptr_t)"", sqe.statx_flags = AT_EMPTY_PATH, sqe.len = STATX_TYPE;
+    } else {
+      sqe.fd = AT_FDCWD, sqe.addr = (uintptr_t)j->path, sqe.statx_flags = j->flags, sqe.len = STAT_MASK;
+    }
+    break;
+  case FILE_CLOSE:
+    // A mapped or duplicated file can keep a flock alive. Unlock and close together on a worker.
+    if (j->flags || !(ring.features & IORING_FEAT_RW_CUR_POS)) return false;
+    sqe.opcode = IORING_OP_CLOSE;
+    break;
 #endif
+#ifdef IORING_FEAT_CQE_SKIP
+  case FILE_MKDIR:
+    sqe.opcode = IORING_OP_MKDIRAT;
+    sqe.fd = AT_FDCWD, sqe.addr = (uintptr_t)j->path, sqe.len = 0777;
+    break;
+  case FILE_REMOVE:
+    sqe.opcode = IORING_OP_UNLINKAT;
+    sqe.fd = AT_FDCWD, sqe.addr = (uintptr_t)j->path, sqe.unlink_flags = j->flags;
+    break;
+  case FILE_RENAME:
+    sqe.opcode = IORING_OP_RENAMEAT;
+    sqe.fd = AT_FDCWD, sqe.addr = (uintptr_t)j->path, sqe.len = AT_FDCWD, sqe.off = (uintptr_t)(j->path + j->len);
+    break;
+#endif
+  default: return false;
   }
   ring.sqes[tail % RING_SIZE] = sqe;
   __atomic_store_n(ring.sq_tail, tail + 1, __ATOMIC_RELEASE);
@@ -337,12 +384,25 @@ static void drain_ring(bool cancel) {
     __atomic_store_n(ring.cq_head, ++head, __ATOMIC_RELEASE);
     Job *j = ring.jobs[c.user_data];
     ring.jobs[c.user_data] = 0, ring.busy &= ~(UINT64_C(1) << c.user_data);
-    if (cancel) free_job(j);
-    else if (c.res == -EOPNOTSUPP || c.res == -ENOSYS || c.res == -EINVAL) {
-      // The operation is unavailable on this kernel or file. The duplicate still names the original file.
-      long r = queue_job(j);
-      if (r) deliver(j, r);
-    } else deliver(j, c.res == -EINTR || c.res == -EAGAIN ? BOBER_IO_AGAIN : c.res);
+    // Take ownership before cancellation can discard the result. Never retry a completed close by number.
+    if (j->op == FILE_OPEN && c.res >= 0) j->fd = c.res;
+    if (j->op == FILE_CLOSE) j->fd = -1;
+    if (cancel) {
+      free_job(j);
+      continue;
+    }
+    long r = c.res;
+    if (j->op == FILE_OPEN && r >= 0) {
+      // Classify the opened descriptor, not a path that could have changed since open.
+      j->op = FILE_CLASSIFY;
+      if (!(r = submit(j))) continue;
+    } else if (j->op == FILE_REMOVE && r == -EISDIR && !j->flags) {
+      j->flags = AT_REMOVEDIR;
+      if (!(r = submit(j))) continue;
+    } else if (j->op != FILE_CLOSE && (r == -EOPNOTSUPP || r == -ENOSYS || r == -EINVAL)) {
+      if (!(r = queue_job(j))) continue;
+    } else if (j->op == FILE_CLASSIFY && !r) j->regular = S_ISREG(j->info->stx_mode);
+    deliver(j, r == -EINTR || r == -EAGAIN ? BOBER_IO_AGAIN : r);
   }
 }
 
@@ -687,9 +747,52 @@ static void free_job(Job *j) {
   // On reset this includes any successors that were never submitted.
   while (j) {
     Job *after = j->after;
-    close(j->fd), free(j);
+    if (j->fd >= 0) {
+      if (j->op == FILE_CLOSE && j->flags) flock(j->fd, LOCK_UN);
+      close(j->fd);
+    }
+    free(j);
     j = after;
   }
+}
+
+static long list_directory(const char *path, char *buf, size_t n);
+
+/// Only job-owned data crosses threads. The isolate does the test bookkeeping and updates its file table.
+static long perform(Job *j) {
+  switch (j->op) {
+  case FILE_READ: return read(j->fd, j->data, j->len);
+  case FILE_WRITE: return write(j->fd, j->data, j->len);
+  case FILE_WRITE_AT: return pwrite(j->fd, j->data, j->len, j->offset);
+  case FILE_SYNC: return fsync(j->fd);
+  case FILE_OPEN:
+    j->fd = open(j->path, j->flags, 0666);
+    if (j->fd < 0) return -1;
+    // fall through
+  case FILE_CLASSIFY: {
+    struct stat st;
+    if (fstat(j->fd, &st)) return -1;
+    j->regular = S_ISREG(st.st_mode);
+    return 0;
+  }
+  case FILE_CLOSE: {
+    int fd = j->fd;
+    j->fd = -1;
+    if (j->flags) flock(fd, LOCK_UN);
+    return close(fd);
+  }
+  case FILE_STAT:
+#ifdef __linux__
+    return statx(AT_FDCWD, j->path, j->flags, STAT_MASK, j->info);
+#else
+    return (j->flags ? lstat : stat)(j->path, j->info);
+#endif
+  case FILE_LIST: return list_directory(j->path, j->data, j->len);
+  case FILE_MKDIR: return mkdir(j->path, 0777);
+  case FILE_REMOVE: return j->flags ? rmdir(j->path) : remove(j->path);
+  case FILE_RENAME: return rename(j->path, j->path + j->len);
+  }
+  abort();
 }
 
 /// Publish and poke under the same lock that withdraws the wake pipe. A full pipe already has a wake pending.
@@ -701,14 +804,7 @@ static void *worker(void *unused) {
     Job *j = pool.head;
     if (!(pool.head = j->queued)) pool.tail = 0;
     pthread_mutex_unlock(&pool.mu);
-    long r;
-    switch (j->op) {
-    case FILE_READ: r = read(j->fd, j->data, j->len); break;
-    case FILE_WRITE: r = write(j->fd, j->data, j->len); break;
-    case FILE_WRITE_AT: r = pwrite(j->fd, j->data, j->len, j->offset); break;
-    default: r = fsync(j->fd);
-    }
-    r = result(r);
+    long r = result(perform(j));
     pthread_mutex_lock(&pool.mu);
     pool.pending--;
     if (j->wake >= 0) j->result = r, j->done = true, poke(j->wake);
@@ -760,6 +856,23 @@ static void deliver(Job *j, long r) {
   }
 }
 
+static long run_job(Job *j) {
+  Wait w = {0};
+  j->wait = &w;
+  // Duplicates share the file offset. Concurrent io_uring operations with off = -1 can otherwise overlap.
+  Fd *f = j->op == FILE_READ || j->op == FILE_WRITE ? &io.fds[j->original] : 0;
+  long r = 0;
+  if (f && f->tail) f->tail->after = j;
+  else r = submit(j);
+  if (f && !r) f->tail = j;
+  if (!r) {
+    r = park(&w, 0);
+    *j->prev = j->next;
+    if (j->next) j->next->prev = j->prev;
+  }
+  return r;
+}
+
 /// The caller may close and reuse fd while parked, even before an unsupported ring operation falls back.
 static long file_job(int fd, FileOp op, const void *buf, size_t len, off_t offset) {
   if (fd < 0) return -EBADF;
@@ -768,22 +881,11 @@ static long file_job(int fd, FileOp op, const void *buf, size_t len, off_t offse
   if (copy < 0) return -errno;
   Job *j = malloc(sizeof *j + len);
   if (!j) return close(copy), -ENOMEM;
-  Wait w = {0};
-  *j = (Job){.wait = &w, .op = op, .fd = copy, .original = fd, .len = len, .offset = offset};
+  *j = (Job){.op = op, .fd = copy, .original = fd, .len = len, .offset = offset};
   if (op == FILE_WRITE || op == FILE_WRITE_AT) memcpy(j->data, buf, len);
-  // Duplicates share the file offset. Concurrent io_uring operations with off = -1 can otherwise overlap.
-  Fd *f = op == FILE_READ || op == FILE_WRITE ? &io.fds[fd] : 0;
-  long r = 0;
-  if (f && f->tail) f->tail->after = j;
-  else r = submit(j);
-  if (f && !r) f->tail = j;
-  if (!r) {
-    r = park(&w, 0);
-    // Small reads share scratch space. Only the resumed fiber can fill it, immediately before returning.
-    if (op == FILE_READ && r > 0) memcpy((void *)buf, j->data, r);
-    *j->prev = j->next;
-    if (j->next) j->next->prev = j->prev;
-  }
+  long r = run_job(j);
+  // Only the resumed fiber can fill shared scratch space, immediately before returning.
+  if (op == FILE_READ && r > 0) memcpy((void *)buf, j->data, r);
   free_job(j);
   return r;
 }
@@ -925,7 +1027,7 @@ void bober_io_cancel(void) {
     Fd *f = &io.fds[i];
     f->waits[0] = f->waits[1] = 0;
     f->tail = 0;
-    if (f->temporary) free(f->buffer), bober_io_close(i);
+    if (f->temporary) free(f->buffer), close(i), *f = (Fd){0};
   }
   pthread_mutex_lock(&test_mu);
   for (Sub *s = subs; s < subs + 64; s++)
@@ -1056,26 +1158,42 @@ const char *bober_io_kind(long r) {
   }
 }
 
-/// Classify once at open so sockets and special files keep their existing readiness and syscall paths.
-static bool regular_file(int fd) {
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return false;
+/// Keep paths, stat results and directory bytes alive even if reset drops the parked fiber.
+static Job *path_job(FileOp op, const char *path, const char *to, size_t n) {
+  size_t len = strlen(path) + 1, dest = to ? strlen(to) + 1 : 0;
+  size_t extra = op == FILE_OPEN || op == FILE_STAT ? sizeof(FileInfo) : n;
+  if (extra > SIZE_MAX - sizeof(Job) - len - dest) return 0;
+  Job *j = malloc(sizeof *j + extra + len + dest);
+  if (!j) return 0;
+  *j = (Job){.op = op, .fd = -1, .path = (char *)(j + 1) + extra, .len = to ? len : n};
+  if (op == FILE_OPEN || op == FILE_STAT) j->info = (FileInfo *)(j + 1);
+  memcpy(j->path, path, len);
+  if (to) memcpy(j->path + len, to, dest);
+  return j;
+}
+
+static void opened(int fd, bool regular) {
   ready_io();
   io.fds = fit(io.fds, &io.nfds, fd, sizeof *io.fds);
-  io.fds[fd].regular = 1;
-  return true;
+  io.fds[fd] = (Fd){.file = 1, .regular = regular};
 }
 
 long bober_io_open(const char *path, const char *mode) {
+  Job *j = path_job(FILE_OPEN, path, 0, 0);
+  if (!j) return -ENOMEM;
+  bool reading = !strcmp(mode, "r");
   int flags = mode[1] == '+' ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
   flags |= mode[0] == 'w' ? O_CREAT | O_TRUNC : mode[0] == 'a' ? O_CREAT | O_APPEND : mode[0] == 'x' ? O_CREAT | O_EXCL : 0;
-  long fd = result(open(path, flags | O_CLOEXEC, 0666));
-  bool regular = regular_file(fd);
-  if (logical() < 0 || !outside(path)) return fd;
-  if (strcmp(mode, "r")) taint(WRITE_OUTSIDE);
-  else if (fd >= 0 && !regular) taint(SPECIAL_FILE);
-  else note(path);
-  return fd;
+  j->flags = flags | O_CLOEXEC;
+  long r = run_job(j);
+  if (logical() >= 0 && outside(j->path)) {
+    if (!reading) taint(WRITE_OUTSIDE);
+    else if (!r && !j->regular) taint(SPECIAL_FILE);
+    else note(j->path);
+  }
+  if (!r) opened(j->fd, j->regular), r = j->fd, j->fd = -1;
+  free_job(j);
+  return r;
 }
 
 void bober_io_temporary(int fd, void *buffer) {
@@ -1093,9 +1211,20 @@ long bober_io_close(int fd) {
   // The kernel forgets fd, which it would not for a dup's sake.
   if ((unsigned)fd < io.nfds) {
     if (io.fds[fd].watched) watch(fd, DEL);
+    bool file = io.fds[fd].file, locked = io.fds[fd].locked;
     io.fds[fd] = (Fd){0};
+    if (file) {
+      Job *j = malloc(sizeof *j);
+      if (!j) {
+        if (locked) flock(fd, LOCK_UN);
+        return result(close(fd));
+      }
+      *j = (Job){.op = FILE_CLOSE, .fd = fd, .flags = locked};
+      long r = run_job(j);
+      free_job(j);
+      return r;
+    }
   }
-  flock(fd, LOCK_UN);  // which a mapping of it would keep
   return result(close(fd));
 }
 long bober_io_read(int fd, void *buf, unsigned long n) {
@@ -1158,7 +1287,7 @@ long bober_io_copy(int fd, const char *path, unsigned long n) {
     close(to);
     return r;
   }
-  if (to >= 0) regular_file(to);
+  if (to >= 0) opened(to, true);
   return result(to);
 }
 
@@ -1167,11 +1296,25 @@ long bober_io_sync(int fd) {
 }
 long bober_io_isatty(int fd) { return isatty(fd); }
 long bober_io_lock(int fd, int shared, int wait) {
-  if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | (wait ? 0 : LOCK_NB)) == 0) return 1;
+  if (flock(fd, (shared ? LOCK_SH : LOCK_EX) | (wait ? 0 : LOCK_NB)) == 0) {
+    if ((unsigned)fd < io.nfds) io.fds[fd].locked = 1;
+    return 1;
+  }
   return errno == EWOULDBLOCK ? 0 : result(-1);
 }
-long bober_io_mkdir(const char *path) { return reach(path), result(mkdir(path, 0777)); }
-long bober_io_rename(const char *from, const char *to) { return reach(from), reach(to), result(rename(from, to)); }
+static long change_path(FileOp op, const char *path, const char *to) {
+  reach(path);
+  if (to) reach(to);
+  Job *j = path_job(op, path, to, 0);
+  if (!j) return -ENOMEM;
+  long r = run_job(j);
+  free_job(j);
+  return r;
+}
+
+long bober_io_mkdir(const char *path) { return change_path(FILE_MKDIR, path, 0); }
+long bober_io_rename(const char *from, const char *to) { return change_path(FILE_RENAME, from, to); }
+long bober_io_remove(const char *path) { return change_path(FILE_REMOVE, path, 0); }
 long bober_io_chmod(const char *path, unsigned mode) { return reach(path), result(chmod(path, mode)); }
 long bober_io_symlink(const char *target, const char *path) { return reach(path), result(symlink(target, path)); }
 
@@ -1193,12 +1336,6 @@ long bober_io_exe(char *buf) {
   return result(realpath(path, buf) ? (long)strlen(buf) : -1);
 }
 
-long bober_io_remove(const char *path) {
-  struct stat s;
-  reach(path);
-  return result(lstat(path, &s) ? -1 : S_ISDIR(s.st_mode) ? rmdir(path) : unlink(path));
-}
-
 static const char *kind(unsigned mode) {
   return S_ISREG(mode) ? "file" : S_ISDIR(mode) ? "directory" : S_ISLNK(mode) ? "symlink" : "other";
 }
@@ -1207,9 +1344,14 @@ static long ns(long s, long n) { return s * 1000000000 + n; }
 
 bober_stat bober_io_stat(const char *path, int follow) {
   if (outside(path)) taint(METADATA);
-#if defined(__linux__)  // only statx tells when a file was born
-  struct statx x;
-  if (statx(AT_FDCWD, path, follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &x)) return (bober_stat){-errno};
+  Job *j = path_job(FILE_STAT, path, 0, 0);
+  if (!j) return (bober_stat){-ENOMEM};
+  j->flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+  long r = run_job(j);
+  if (r) return free_job(j), (bober_stat){r};
+#ifdef __linux__
+  struct statx x = *j->info;
+  free_job(j);
   return (bober_stat){0, x.stx_size, ns(x.stx_mtime.tv_sec, x.stx_mtime.tv_nsec), ns(x.stx_atime.tv_sec, x.stx_atime.tv_nsec),
                      x.stx_mask & STATX_BTIME ? ns(x.stx_btime.tv_sec, x.stx_btime.tv_nsec) : 0, kind(x.stx_mode),
                      x.stx_mode & 07777};
@@ -1219,25 +1361,39 @@ bober_stat bober_io_stat(const char *path, int follow) {
 #else
 #define TIME(x) s.st_##x##tim.tv_sec, s.st_##x##tim.tv_nsec
 #endif
-  struct stat s;
-  if ((follow ? stat : lstat)(path, &s)) return (bober_stat){-errno};
+  struct stat s = *j->info;
+  free_job(j);
   return (bober_stat){0, s.st_size, ns(TIME(m)), ns(TIME(a)), ns(TIME(birth)), kind(s.st_mode), s.st_mode & 07777};
 #endif
 }
 
 long bober_io_list(const char *path, char *buf, unsigned long n) {
   if (outside(path)) taint(LIST);
+  Job *j = path_job(FILE_LIST, path, 0, n);
+  if (!j) return -ENOMEM;
+  long r = run_job(j);
+  if (r > 0 && (unsigned long)r <= n) memcpy(buf, j->data, r);
+  free_job(j);
+  return r;
+}
+
+static long list_directory(const char *path, char *buf, size_t n) {
   DIR *d = opendir(path);
-  if (!d) return -errno;
+  if (!d) return -1;
   unsigned long at = 0;
-  for (struct dirent *e; (e = readdir(d));) {
+  for (;;) {
+    errno = 0;
+    struct dirent *e = readdir(d);
+    if (!e) break;
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     const char *k = e->d_type == DT_REG ? "file" : e->d_type == DT_DIR ? "directory" : e->d_type == DT_LNK ? "symlink" : "other";
     size_t a = strlen(e->d_name) + 1, b = strlen(k) + 1;
     if (at + a + b <= n) memcpy(buf + at, e->d_name, a), memcpy(buf + at + a, k, b);
     at += a + b;
   }
-  closedir(d);
+  int err = errno;
+  if (closedir(d) && !err) return -1;
+  if (err) return errno = err, -1;
   return at;
 }
 
