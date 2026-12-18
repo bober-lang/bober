@@ -1,14 +1,15 @@
 //! Tests of src/emit.bob: small programs compiled through the whole pipeline, with the run time, and run.
 
-import { Tune, emit, emitUnits } from "./emit"
+import { Tune, emit, emitUnits, learn } from "./emit"
 import { LLVM } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { CompileError } from "./error"
 import { Outlined } from "./bc/decl"
 import { lower } from "./lower"
 import { mono } from "./mono"
+import { builtinPath } from "./root"
 import { endsWith, indexOf, sort, startsWith } from "../std/algo"
-import { appendFile, mkdirAll } from "../std/fs"
+import { appendFile, mkdirAll, readFile, writeFile } from "../std/fs"
 import { base } from "../std/fs/path"
 import { os } from "../std/os"
 import { split } from "../std/string"
@@ -80,7 +81,7 @@ function linked(files: string[], bin: string): string {
 	const out = `${bin}.out`
 	const status = process.run([bin], out)
 	appendFile(out, `exit ${status}\n`)
-	return readFile(out) ?? ""
+	return readFile(out)
 }
 
 test "arithmetic, comparisons and wrapping" {
@@ -911,7 +912,7 @@ function main() {
 		emit(p, m, b, { main: m, tests: false, tune: new Tune() })
 		b.emit(`${dir()}/known.o`, false)
 		// each function or global of the module defined, by its name in it
-		const fns = elf.read("known", readFile(`${dir()}/known.o`)!, new Sink()).symbols
+		const fns = elf.read("known", readFile(`${dir()}/known.o`), new Sink()).symbols
 			.filter(s => s.section >= 0 && startsWith(s.name, `${dir()}/known.bob^`) && !endsWith(s.name, ":pos"))
 			.map(s => s.name.slice(indexOf(s.name, ":") + 1, s.name.length))
 		sort(fns)
@@ -1100,4 +1101,300 @@ test "outer" {
 		assert indexOf(result, `"cleanup":"${dir()}/display.bob:6:`) >= 0
 		assert indexOf(result, `"after":"ok"`) >= 0 && endsWith(result, "exit 1\n")
 	}
+}
+
+test "Cold keeps functions and generic methods out of line in LLVM" {
+	const src = `import * as hint from "std/compiler/hint"
+class Cold {}
+function ordinary(x: i32): i32 @Cold { return x + 1 }
+function chilly(x: i32): i32 @hint.Cold { return x + 2 }
+class Box[T] {
+	chilly(x: T): T @hint.Cold { return x }
+}
+function main() { print(ordinary(chilly(new Box[i32]().chilly(4)))) }
+`
+	assert run("cold", src) == "7\nexit 0\n"
+	const main = `${dir()}/cold.bob`
+	const p = lower([main])
+	const m = p.module(main)
+	mono(p, m, false, 64)
+	const b = new LLVM(main, 0)
+	emit(p, m, b, { main: m, tests: false, tune: new Tune() })
+	b.verify()
+	const lines = split(b.text(), "\n")
+	const functions = lines.filter(l => startsWith(l, "define ") && indexOf(l, "chilly") >= 0)
+	assert functions.length == 2
+	for (const line of [...functions, lines.find(l => startsWith(l, "define ") && indexOf(l, ":ordinary") >= 0)!]) {
+		const group = split(split(line, " #")[1], " ")[0]
+		const attrs = lines.find(l => startsWith(l, `attributes #${group} =`))!
+		assert (indexOf(attrs, "cold") >= 0) == (indexOf(line, "chilly") >= 0)
+		if (indexOf(line, "chilly") >= 0) {
+			assert indexOf(attrs, "noinline") >= 0
+		}
+	}
+}
+
+test "release keeps shared function bodies available for inlining and emits code once" {
+	mkdirAll(dir())
+	const main = `${dir()}/growth.bob`
+	const lib = `${dir()}/lib.bob`
+	writeFile(lib, "export function add(xs: i32[]) { xs.push(2) }\n")
+	writeFile(main, `import { add } from "./lib"
+function main() {
+	const xs: i32[] = []
+	xs.push(1)
+	add(xs)
+	print(xs.length)
+}
+`)
+	const p = lower([main])
+	const [m, l] = [p.module(main), p.module(lib)]
+	const o = { main: m, tests: false, tune: new Tune() }
+	mono(p, m, true, o.tune.small)
+	const facts = learn(p, o, i => new LLVM(p.modules[i].path), [m, l])
+	for (const i of [m, l]) {
+		const b = new LLVM(p.modules[i].path)
+		emit(p, i, b, o, facts)
+		b.verify()
+		const before = split(b.text(), "\n")
+		b.object()
+		const after = split(b.text(), "\n")
+		// add belongs to lib. The first caller, main, supplies the two generic instances.
+		for (const name of [":add\"", ":Array[i32].push\"", ":grow[i32]\""]) {
+			const owner = if (name == ":add\"") l else m
+			const defs = before.filter(s => startsWith(s, "define ") && indexOf(s, name) >= 0)
+			assert defs.length == 1 && indexOf(defs[0], "internal") < 0
+			assert startsWith(defs[0], "define available_externally ") == (i != owner)
+			assert after.some(s => startsWith(s, "define ") && indexOf(s, name) >= 0) == (i == owner)
+		}
+		if (i == l) {
+			// push inlined into add, leaving a call to main's cold helper.
+			const calls = after.filter(s => startsWith(s, "  ") && indexOf(s, "@\"") >= 0)
+			assert !calls.some(s => indexOf(s, ":Array[i32].push\"") >= 0)
+			assert calls.some(s => indexOf(s, ":grow[i32]\"") >= 0)
+		}
+		b.dispose()
+	}
+	const swapped = learn(p, o, i => new LLVM(p.modules[i].path), [l, m])
+	assert facts.version.get(m) != swapped.version.get(m)
+	assert facts.version.get(l) != swapped.version.get(l)
+}
+
+test "strEq compares short strings without spilling and outlines strEqLong as cold" {
+	const src = "export function same(a: string, b: string): bool { return a == b }\n"
+		+ "function main() {\n"
+		+ "\tconst longA = \"0123456789abcdef\" + \"!\"\n"
+		+ "\tconst longB = \"0123456789abcdef\" + \"!\"\n"
+		+ "\tconst longC = \"0123456789abcdef\" + \"?\"\n"
+		+ "\tprint(`${same(\"abc\", \"abc\")} ${same(\"abc\", \"abd\")} ${same(longA, longB)} ${same(longA, longC)}`)\n"
+		+ "}\n"
+	assert run("streq", src) == "true false true false\nexit 0\n"
+	const main = `${dir()}/streq.bob`
+	const p = lower([main])
+	const m = p.module(main)
+	mono(p, m, true, 64)
+	const sm = p.module(builtinPath("string"))
+	const b = new LLVM(p.modules[sm].path, 2)
+	emit(p, sm, b, { main: -1, tests: false, tune: new Tune() })
+	b.verify()
+	b.object()
+	const ir = b.text()
+	const lines = split(ir, "\n")
+	const strEqDef = lines.find(l => startsWith(l, "define ") && indexOf(l, ":strEq\"") >= 0)!
+	const start = indexOf(ir, strEqDef)
+	const body = ir.slice(start, indexOf(ir, "\n}", start))
+	assert indexOf(body, "alloca") < 0 && indexOf(body, "@memcmp") < 0 && indexOf(body, ":strEqLong") >= 0
+	const coldDef = lines.find(l => startsWith(l, "define ") && indexOf(l, ":strEqLong\"") >= 0)!
+	const group = split(split(coldDef, " #")[1], " ")[0]
+	const attrs = lines.find(l => startsWith(l, `attributes #${group} =`))!
+	assert indexOf(attrs, "cold") >= 0 && indexOf(attrs, "noinline") >= 0
+}
+
+test "bober_lets_base is memory(none) willreturn so LLVM CSEs let lookups" {
+	const src = `import * as hint from "std/compiler/hint"
+let a = 1
+let b = 2
+let c = 3
+function sum(): i32 @hint.Cold { return a + b + c }
+function main() {
+	a = 10
+	print(sum())
+}
+`
+	assert run("lets_base", src) == "15\nexit 0\n"
+	const main = `${dir()}/lets_base.bob`
+	const p = lower([main])
+	const m = p.module(main)
+	mono(p, m, false, 64)
+	const b = new LLVM(main, 2)
+	emit(p, m, b, { main: m, tests: false, tune: new Tune() })
+	b.verify()
+	const before = split(b.text(), "\n")
+	const decl = before.find(l => startsWith(l, "declare ") && indexOf(l, "@bober_lets_base()") >= 0)!
+	const group = split(split(decl, " #")[1], " ")[0]
+	const attrs = before.find(l => startsWith(l, `attributes #${group} =`))!
+	assert indexOf(attrs, "memory(none)") >= 0 && indexOf(attrs, "willreturn") >= 0
+	b.object() // runs the -O2 pass pipeline
+	const after = b.text()
+	const sumDef = split(after, "\n").find(l => startsWith(l, "define ") && indexOf(l, ":sum") >= 0)!
+	const bodyStart = indexOf(after, sumDef)
+	const bodyEnd = indexOf(after, "\n}", bodyStart)
+	const body = after.slice(bodyStart, bodyEnd)
+	assert split(body, "@bober_lets_base()").length == 2
+}
+
+test "release eliminates a fresh iterator across modules unless it escapes" {
+	mkdirAll(dir())
+	const main = `${dir()}/cursor.bob`
+	writeFile(`${dir()}/lib.bob`,
+		`export class Parts {
+	xs: i32[]
+	i = -1
+	a: i32
+	b: i32
+	constructor(xs: i32[], a: i32, b: i32) {
+		this.xs = xs
+		this.a = a
+		this.b = b
+	}
+	next(): bool {
+		this.i++
+		return this.i < this.xs.length
+	}
+	current(): i32 { return this.xs[this.i] + this.a + this.b }
+}
+export class Prog {
+	lists: i32[][]
+	constructor(lists: i32[][]) { this.lists = lists }
+
+	parts(k: i32): Parts {
+		return switch (k) {
+			case 1: new Parts(this.lists[0], k, 1)
+			case 2: new Parts(this.lists[1], k, 2)
+			case 3: new Parts(this.lists[2], k, 3)
+			case 4: new Parts(this.lists[3], 8, 0)
+			case 5: new Parts(this.lists[4], k, 0)
+			default: new Parts(this.lists[5], 0, 0)
+		}
+	}
+}
+`)
+	writeFile(main,
+		`import { Parts, Prog } from "./lib"
+function direct(xs: i32[]): i32 {
+	let s = 0
+	for (const x of new Parts(xs, 0, 0)) { s += x }
+	return s
+}
+function factory(p: Prog, k: i32): i32 {
+	let s = 0
+	for (const x of p.parts(k)) { s += x }
+	return s
+}
+function escape(xs: i32[]): Parts { return new Parts(xs, 1, 0) }
+function main() {}
+`)
+	const p = lower([main])
+	const m = p.module(main)
+	const o = { main: m, tests: false, tune: new Tune() }
+	mono(p, m, true, o.tune.small)
+	const facts = learn(p, o, i => new LLVM(p.modules[i].path))
+	const b = new LLVM(main)
+	emit(p, m, b, o, facts)
+	b.verify()
+	const body = (ir: string, name: string): string => {
+		const def = split(ir, "\n").find(l => startsWith(l, "define ") && indexOf(l, `:${name}"`) >= 0)!
+		const start = indexOf(ir, def)
+		return ir.slice(start, indexOf(ir, "\n}", start))
+	}
+	const before = b.text()
+	assert indexOf(body(before, "direct"), "@bober_alloc") >= 0
+	assert indexOf(body(before, "Prog.parts"), "@bober_alloc") >= 0
+	b.object()
+	const ir = b.text()
+	b.dispose()
+	for (const name of ["direct", "factory"]) {
+		const loop = body(ir, name)
+		assert indexOf(loop, "bober_alloc") < 0 && indexOf(loop, ":Prog.parts\"") < 0
+	}
+	assert indexOf(body(ir, "escape"), "@bober_alloc") >= 0
+}
+
+test "release eliminates Program.parts iterator allocation across modules" {
+	mkdirAll(dir())
+	const main = `${dir()}/prog_parts.bob`
+	writeFile(main, `import { Program } from "../../src/bc/program"
+function sumParts(p: Program, t: i32): i32 {
+	let s = 0
+	for (const x of p.parts(t)) { s += x }
+	return s
+}
+function walkParts(p: Program, t: i32): i32 {
+	let s = 1
+	for (const x of p.parts(t)) { s += walkParts(p, x) }
+	return s
+}
+function main() {
+	const p = new Program()
+	print(sumParts(p, 0) + walkParts(p, 0))
+}
+`)
+	const p = lower([main])
+	const m = p.module(main)
+	const o = { main: m, tests: false, tune: new Tune() }
+	mono(p, m, true, o.tune.small)
+	const facts = learn(p, o, i => new LLVM(p.modules[i].path))
+	const b = new LLVM(main)
+	emit(p, m, b, o, facts)
+	b.verify()
+	b.object()
+	const ir = b.text()
+	b.dispose()
+	for (const name of ["sumParts", "walkParts"]) {
+		const def = split(ir, "\n").find(l => startsWith(l, "define ") && indexOf(l, `:${name}"`) >= 0)!
+		const start = indexOf(ir, def)
+		const body = ir.slice(start, indexOf(ir, "\n}", start))
+		assert indexOf(body, "bober_alloc") < 0 && indexOf(body, ":Program.parts\"") < 0
+	}
+}
+
+test "Inline emits inlinehint and copies large functions across modules" {
+	mkdirAll(dir())
+	const main = `${dir()}/inline_main.bob`
+	writeFile(`${dir()}/inline_lib.bob`, `import * as hint from "std/compiler/hint"
+export function big(x: i32): i32 @hint.Inline {
+	let s = x
+	for (const i of 0 ... 10) {
+		s += i * 3 + 1
+		if (s > 100) { s -= 7 }
+		if (s < 0) { s += 5 }
+	}
+	for (const i of 0 ... 10) {
+		s += i * 2 + 3
+		if (s > 200) { s -= 11 }
+	}
+	return s
+}
+`)
+	writeFile(main, `import { big } from "./inline_lib"
+export function call(x: i32): i32 { return big(x) }
+function main() { print(call(5)) }
+`)
+	const p = lower([main])
+	const m = p.module(main)
+	const lib = p.module(`${dir()}/inline_lib.bob`)
+	const bigDecl = p.find(lib, -1, "big")
+	assert p.decls[bigDecl].code()!.ops.length >= 64
+	const o = { main: m, tests: false, tune: new Tune() }
+	mono(p, m, true, o.tune.small)
+	assert p.modules[m].copies.some(d => p.strings[p.decls[d].name] == "big")
+	const b = new LLVM(main, 0)
+	emit(p, m, b, o)
+	b.verify()
+	const lines = split(b.text(), "\n")
+	const bigDef = lines.find(l => startsWith(l, "define ") && indexOf(l, ":big\"") >= 0)!
+	const group = split(split(bigDef, " #")[1], " ")[0]
+	const attrs = lines.find(l => startsWith(l, `attributes #${group} =`))!
+	assert indexOf(attrs, "inlinehint") >= 0 && indexOf(attrs, "noinline") < 0
+	b.dispose()
 }

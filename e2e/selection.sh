@@ -1,7 +1,8 @@
 # A filtered report shares individual results with the full run. Each pattern must match somewhere.
 mkdir suite
 cat > suite/a.bob <<'X'
-test "read data" { assert readFile("data.txt") != null }
+import { readFile } from "std/fs"
+test "read data" { assert readFile("data.txt") != "" }
 test "read more" { test "nested" { assert true } }
 test "other" { assert true }
 X
@@ -44,6 +45,7 @@ sed 's|(.*/data.txt)|(data.txt)|' why
 
 # Side effects prevent storage. A failed subtest is run with its selected parent.
 cat > effects.bob <<'X'
+import { writeFile } from "std/fs"
 import { run } from "std/process"
 test "spawn" { assert run(["true"]) == 0 }
 test "write" { writeFile("out", "a") }

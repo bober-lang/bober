@@ -353,10 +353,10 @@ extends: IDENT { word($1, "extends"); } ;
 
 exprs: expr {} | exprs ',' expr {} ;
 
-fndecl: FUNCTION IDENT { $<n>$ = open(N_FN, $2, @1); } tparams '(' params ')' opttype throws optbody {
-    $$ = close($<n>3, $6, $8, $10);
-    if (!$10 && !cheader) yyerror("expected a function body");
-    if (!$10) $$->flags |= F_EXTERN; }
+fndecl: FUNCTION IDENT { $<n>$ = open(N_FN, $2, @1); } tparams '(' params ')' opttype throws tags optbody {
+    $$ = close($<n>3, $6, $8, $11);
+    if (!$11 && !cheader) yyerror("expected a function body");
+    if (!$11) $$->flags |= F_EXTERN; }
   ;
 
 arrow: IDENT ARROW { Node *fn = open(N_FN, 0, @1); $<n>$ = push(fn, node(N_PARAM, @1, 0, 0, pid($1, @1))); } body {

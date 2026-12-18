@@ -27,7 +27,8 @@ import { Names, World, base, member } from "./world"
 /// If units, a module's decls are its roots and vars, and the statics of instances of its classes, which are one per
 /// program, its copies the others its code reaches, the same whichever module of the world reaches them, and its uses
 /// the modules of what else it names. A function of fewer than small ops, but a closure, is a copy of each module that
-/// reaches it, which compiled by itself may so inline it, and but a root not its module's own.
+/// reaches it, which compiled by itself may so inline it, and but a root not its module's own. With small positive,
+/// small iterator initializers and some larger iterator factories are copied too (iteratorInit, iteratorFactory).
 /// Of modules kept (Module.kept), their facts are folded and their own code left uncopied, but what they demand of
 /// the others rooted.
 export function mono(p: Program, main: i32, units = false, small = 0) throws CompileError {
@@ -839,6 +840,56 @@ export class Mono {
 	}
 
 	// Writing out.
+	/// A concrete iterator by its two methods. This guides copying only, leaving escape and allocation to LLVM.
+	private iterator(d: i32): bool {
+		const p = this.p
+		const next = p.member(d, p.intern("next"))
+		const current = p.member(d, p.intern("current"))
+		return next >= 0
+			&& current >= 0
+			&& p.method(next)
+			&& p.method(current)
+			&& p.decls[next].kind == decl.Function
+			&& p.decls[current].kind == decl.Function
+	}
+
+	/// A factory making the iterator it returns. Give its setup (often a switch) up to four times the usual budget
+	/// so LLVM sees the allocation and the loop in the same module.
+	private iteratorFactory(k: i32): bool {
+		const p = this.p
+		const t = p.b(p.decls[k].type)
+		if (p.kind(t) != kind.Named || p.decls[p.a(t)].kind != decl.Class || !this.iterator(p.a(t))) {
+			return false
+		}
+		const c = this.ins.insts.get(k)!.code!
+		for (const i of 0 ... c.ops.length - 1) {
+			if (c.ops[i] == op.New && c.a(i) == t) {
+				return true
+			}
+		}
+		return false
+	}
+
+	/// Copy a small iterator initializer along with its constructor. The class carries its fields, so only do
+	/// this where the methods are already copied separately and there is no static storage to duplicate.
+	private iteratorInit(k: i32): bool {
+		const p = this.p
+		if (!this.iterator(k)) {
+			return false
+		}
+		let size = 0
+		for (const d of p.rawMembersOf(k)) {
+			if (!this.apart.has(d)) {
+				const x = p.decls[d]
+				if (x.kind != decl.Var || (x.mods & decl.Static) != 0) {
+					return false
+				}
+				size += 1 + (this.sizes.get(d) ?? 0)
+			}
+		}
+		return size < this.small
+	}
+
 	/// Lowers the instances made since it last did, but those of interfaces, their members, or untyped vars, which are
 	/// folded: a class's to its members, each other's to its type and code; and of those and the dispatch functions
 	/// made, notes which are their module's own, or apart, a copy of each module that reaches one.
@@ -873,11 +924,16 @@ export class Mono {
 				}
 			}
 		}
-		// Apart, a function or method of fewer than small ops, but a closure or a method a spread binds, as held.
+		// Apart, a function or method of fewer than small ops, or tagged @Inline, but a closure or a method a spread
+		// binds, as held.
 		for (const k of kept) {
 			if (p.decls[k].kind == decl.Function && !this.bound.has(k)) {
 				const n = this.sizes.get(k)
-				if ((p.decls[k].owner < 0 || p.classOf(k) >= 0) && n != null && n < this.small) {
+				if ((p.decls[k].owner < 0 || p.classOf(k) >= 0)
+					&& n != null
+					&& ((p.decls[k].mods & decl.Inline) != 0
+						|| n < this.small
+						|| n / 4 < this.small && this.iteratorFactory(k))) {
 					this.apart.set(k, true)
 				}
 			}
@@ -887,6 +943,9 @@ export class Mono {
 		const owners: i32[] = []
 		const seen = new HashMap[i32, bool]()
 		for (const k of kept) {
+			if (this.small > 0 && p.decls[k].kind == decl.Class && this.own.has(k) && this.iteratorInit(k)) {
+				this.apart.set(k, true)
+			}
 			const o = p.decls[k].owner
 			if (o >= 0 && this.held(k)) {
 				if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept && this.own.has(this.top(k))) {

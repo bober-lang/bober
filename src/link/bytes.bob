@@ -5,12 +5,14 @@ import { addr, memcmp, memcpy, trap } from "../../builtin/mem"
 import { bytesAt, copy as copyString } from "../../builtin/string"
 import { isDigit, zero } from "../../std/ascii"
 import { indexOf, sort } from "../../std/algo"
+import * as hint from "../../std/compiler/hint"
 import { CryptoError } from "../../std/crypto/error"
 import * as hash from "../../std/crypto/hash"
 import { get, put as putInt } from "../../std/encoding/binary"
 import { makeTempDir, mapFile, open, removeAll } from "../../std/fs"
 import { File } from "../../std/io"
 import { min } from "../../std/math"
+import { chr } from "../../std/string"
 
 /// A file's bytes, zeros past its end, and pages of 4 KiB written over them, as Mach-O hashes them: all that who
 /// saves them writes over a copy of the file.
@@ -56,7 +58,12 @@ export class Bytes {
 			if (end < flen) {
 				return u(this.file, at as i32, n)
 			}
-		} else if (!this.written(at) && !this.written(end)) {
+		}
+		return this.getSlow(at, end, n)
+	}
+
+	private getSlow(at: u64, end: u64, n: i32): u64 @hint.Cold {
+		if (!this.written(at) && !this.written(end)) {
 			const flen = this.file.length as u64
 			if (at >= flen) {
 				return 0
@@ -73,9 +80,9 @@ export class Bytes {
 		const end = at + (n as u64) - 1
 		if (at >> 12 == end >> 12) {
 			const p = (at >> 12) as i32
-			const off = (at & 0xfff) as i32
 			if (p < this.pages.length && this.pages[p].length > 0) {
 				const page = this.pages[p]
+				const off = (at & 0xfff) as i32
 				if (n == 8 || n == 4) {
 					let x: u64[1] = [v]
 					memcpy(elements(addr(page)) + (off as u64), addr(x), n as u64)
@@ -84,6 +91,13 @@ export class Bytes {
 				}
 				return
 			}
+		}
+		this.putSlow(at, end, v, n)
+	}
+
+	private putSlow(at: u64, end: u64, v: u64, n: i32) @hint.Cold {
+		if (at >> 12 == end >> 12) {
+			const off = (at & 0xfff) as i32
 			const flen = this.file.length as u64
 			if (at >= flen) {
 				if (v == 0) {
@@ -280,20 +294,25 @@ export class Bytes {
 	/// The page the byte at at is in, written from now on.
 	page(at: u64): u8[] {
 		const p = (at >> 12) as i32
+		if (p < this.pages.length && this.pages[p].length > 0) {
+			return this.pages[p]
+		}
+		return this.allocPage(at, p)
+	}
+
+	private allocPage(at: u64, p: i32): u8[] @hint.Cold {
 		while (this.pages.length <= p) {
 			this.pages.push(none)
 		}
-		if (this.pages[p].length == 0) {
-			const from = at & ~0xfff
-			const n = this.file.length as u64
-			const page = new u8[](4096)
-			this.pages[p] = page
-			this.dirty.push(p as u64)
-			if (from < n) {
-				memcpy(elements(addr(page)), bytesAt(addr(this.file)) + from, min(n - from, 4096))
-			}
+		const from = at & ~0xfff
+		const n = this.file.length as u64
+		const page = new u8[](4096)
+		this.pages[p] = page
+		this.dirty.push(p as u64)
+		if (from < n) {
+			memcpy(elements(addr(page)), bytesAt(addr(this.file)) + from, min(n - from, 4096))
 		}
-		return this.pages[p]
+		return page
 	}
 }
 
@@ -312,11 +331,15 @@ export class BytesWriter {
 	u8(v: u8) {
 		const at = this.bytes.length
 		if (at >> 12 != this.p) {
-			this.p = at >> 12
-			this.page = this.bytes.page(at)
+			this.loadPage(at)
 		}
 		this.page[(at & 0xfff) as i32] = v
 		this.bytes.length = at + 1
+	}
+
+	private loadPage(at: u64) @hint.Cold {
+		this.p = at >> 12
+		this.page = this.bytes.page(at)
 	}
 
 	/// v's low n bytes, little-endian.
@@ -383,10 +406,17 @@ export class BytesReader {
 		const at = this.pos
 		this.pos = at + 1
 		if (at >> 12 != this.p) {
-			this.p = at >> 12
-			this.page = if (this.bytes.written(at)) this.bytes.pages[(at >> 12) as i32] else none
+			this.loadPage(at)
 		}
-		return if (this.page.length > 0) this.page[(at & 0xfff) as i32] else this.bytes.get(at, 1) as u8
+		if (this.page.length > 0) {
+			return this.page[(at & 0xfff) as i32]
+		}
+		return if (at < (this.bytes.file.length as u64)) this.bytes.file[at as i32] else 0
+	}
+
+	private loadPage(at: u64) @hint.Cold {
+		this.p = at >> 12
+		this.page = if (this.bytes.written(at)) this.bytes.pages[(at >> 12) as i32] else none
 	}
 
 	uleb(): u64 {
