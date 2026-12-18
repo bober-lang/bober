@@ -194,7 +194,8 @@ extern int64_t bober_logical;
 // each for where it runs, through its libc. A call gives a result >= 0 or a failure < 0, which only bober_io_kind
 // reads. A socket call that would block gives BOBER_IO_AGAIN. The caller parks until it is ready (bober_io_ready)
 // and calls again. Socket calls taking buffers never park. Regular file writes copy their input before parking.
-// A regular file read needs storage that stays at the same address until it returns.
+// Regular file reads and directory listings need storage that stays at the same address until they return.
+// Open, stat, directory listings, mkdir, rename, remove and file close park the calling fiber. Paths are copied.
 // Paths, hosts, modes and nets are C strings; a timeout is in ns, 0 for none.
 
 /// What a call on a socket gives that would block, below every failure.

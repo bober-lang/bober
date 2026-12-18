@@ -133,12 +133,12 @@ static void position(const char *file, int32_t at, int *line, int *col) {
   *line = *col = 0;
   char path[PATH_MAX];
   if (file && home && *file != '/') snprintf(path, sizeof path, "%s/%s", home, file), file = path;
-  long fd = file && at >= 0 ? bober_io_open(file, "r") : -1;
+  long fd = file && at >= 0 ? open(file, O_RDONLY | O_CLOEXEC) : -1;
   if (fd < 0) return;
   char *p = bober_malloc(at);
   long n = 0;
   for (long r; n < at && (r = read(fd, p + n, at - n)) > 0; n += r) {}
-  bober_io_close(fd);
+  close(fd);
   *line = *col = 1;
   for (long i = 0; i < n; i++) p[i] == '\n' ? (*line)++, *col = 1 : (*col)++;
   free(p);
