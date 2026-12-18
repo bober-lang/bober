@@ -181,7 +181,7 @@ uint64_t bober_random(void);
 long bober_entropy(unsigned char *p, long n);
 /// The time in ns since a fixed point, which nothing sets back or forward: for deadlines. In tests, bober_logical: it
 /// starts at 1, as 0 is none to deadlines. Once no isolate runs and no socket is ready, a wait moves it to the
-/// soonest deadline or network timer (src/net.h). A pending child wait or file sync keeps the isolate running.
+/// soonest deadline or network timer (src/net.h). A pending child wait or file operation keeps the isolate running.
 /// Waiting for data another process or isolate sends through the kernel does not.
 int64_t bober_mono(void);
 /// The logical time in tests, which the end of a subtest sets back to where it began, for isolates that still run too;
@@ -193,7 +193,8 @@ extern int64_t bober_logical;
 // I/O, through which std makes every system call, so that it needs no header of the system's: src/io.c translates
 // each for where it runs, through its libc. A call gives a result >= 0 or a failure < 0, which only bober_io_kind
 // reads. A socket call that would block gives BOBER_IO_AGAIN. The caller parks until it is ready (bober_io_ready)
-// and calls again. Calls taking buffers never park, so the buffers may be in the moving heap.
+// and calls again. Socket calls taking buffers never park. Regular file writes copy their input before parking.
+// A regular file read needs storage that stays at the same address until it returns.
 // Paths, hosts, modes and nets are C strings; a timeout is in ns, 0 for none.
 
 /// What a call on a socket gives that would block, below every failure.
@@ -221,8 +222,11 @@ long bober_io_timeout(void);
 void bober_io_cancel(void);
 /// A descriptor of the file at path, CLOEXEC, opened as fopen's mode, "r", "w", "a" or "x", and "+", opens it.
 long bober_io_open(const char *path, const char *mode);
+/// Marks a prelude file and its optional malloc buffer for cleanup if reset drops the caller before close.
+void bober_io_temporary(int fd, void *buffer);
 /// Closes fd, waking what waits on it. One waited on closes only so: the kernel watches by number, which another takes.
 long bober_io_close(int fd);
+/// Regular file reads and writes park the fiber and retain the original file across close.
 /// Up to n bytes into buf; 0 at the end.
 long bober_io_read(int fd, void *buf, unsigned long n);
 /// Maps the n bytes of fd from its start at at, a page's address, in place of what is there: privately and read-only.
