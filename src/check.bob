@@ -24,8 +24,8 @@ import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
-	magnitude, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects, setOf,
-	small, spells } from "./type"
+	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects,
+	setOf, small, spells } from "./type"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
 /// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
@@ -1222,6 +1222,8 @@ export class Binding implements Ref {
 	/// For the binding of a member path, that path, as this.a.b, and the local it starts at, null at this.
 	path = ""
 	from: Binding | null = null
+	/// A local const bound directly to a new instance, distinct from every other such binding.
+	fresh = false
 	/// A generic class's, interface's or alias's type params.
 	params: Type[] = []
 	/// For a const initialized by an integer or string constant, the literal type its name denotes in a type
@@ -1258,9 +1260,9 @@ export class Binding implements Ref {
 /// narrows in each case. An assignment to `x` narrows it to the assigned value's type, and where branches meet, `x` has
 /// the union of their types. A loop or `try` loses the narrowing of the variables it assigns, and of the member paths
 /// if it calls. Narrowing applies to a local, and to a member path from a local or `this`, as `a.b.c`, until a part of
-/// the path is assigned or a call or an `await`, which may assign it, is made; a nested function narrows a captured
-/// variable afresh, until an `await`, and not at all once it or another assigns it. In `x == v` and a case label, an
-/// integer constant v stands for the literal of its value in x's type.
+/// the path is assigned (including through a possible alias) or a call or an `await` is made. A nested function
+/// narrows a captured variable afresh, until an `await`, and not at all once it or another assigns it. In `x == v` and
+/// a case label, an integer constant v stands for the literal of its value in x's type.
 ///
 /// ```
 /// function label(s: Shape | null): string {
@@ -1410,6 +1412,12 @@ class Checker {
 	private undo: Narrowing[] = []
 	/// The bindings narrowing params that no name declares, as the type of each of `T.fields` ([Reflection]).
 	private holders: Binding[] = []
+	/// Per class declaration, its embedded parameter positions and whether it can be embedded.
+	private embeddings = new HashMap[i32, [i32[], bool]]()
+	/// Class applications already checked, including the classes they embed through their arguments.
+	private checkedEmbeddings = new Set[i32]()
+	/// Types already visited in expanded aliases, where several parts may share the same application.
+	private checkedAliases = new Set[i32]()
 	/// The bindings of the member paths narrowed ([Narrowing]) in the function being checked.
 	private paths: Binding[] = []
 	/// How many calls have been checked, each of which narrows the member paths to none.
@@ -2298,6 +2306,7 @@ class Checker {
 			this.generic(pattern, init, this.isStatic(init))
 			if (b != null) {
 				b.kindOf = this.kindOf(init)
+				b.fresh = init.kind == "new" && t.kind == "class"
 			}
 		}
 	}
@@ -2762,7 +2771,8 @@ class Checker {
 	/// so `x.a = {...v}` copies `v` and `x.a = v` is an error. A class shall not hold itself in place, directly or
 	/// through embeds or `T[n]` fields, and a static field shall not embed, as no instance holds it. `...T` alone is
 	/// the field `T: ...T`, whose members are also reachable directly on the class and run on the embedded value; the
-	/// class's own members win over embedded ones.
+	/// class's own members win over embedded ones. A class embedding a type parameter requires its argument
+	/// to be a class constructible without arguments too.
 	///
 	/// A class shall have every member of the type it `implements`, an interface embedding several for several. An
 	/// interface has the members of the type it `extends`, then its own. An interface that extends a union declares no
@@ -3949,8 +3959,7 @@ class Checker {
 			throw this.error(n.t.loc, `${op} needs a number, got ${show(now)}`)
 		}
 		const v = if (value == null) now else this.expr(value, if (op == "??=") t.nonNull() else t)
-		if (target.kind == "member"
-			&& fieldOf(target.parts![0].type!, this.text(target.parts![1].t))?.embedded == true) {
+		if (target.kind == "member" && this.inPlace(target)) {
 			this.embeds(value ?? target)
 		}
 		const r = switch (op) {
@@ -3982,14 +3991,48 @@ class Checker {
 		return if (t.kind != "union" || !v.isNumber() || ms.some(m => m == v)) v else ms.find(m => v.fits(m)) ?? v
 	}
 
-	/// Narrows to none the member paths under the assigned target p, whose members may be anything now.
+	/// Replacing an embedded object overwrites the fields seen by references into its storage.
+	private inPlace(p: Node): bool {
+		const obj = p.parts![0]
+		const t = obj.type ?? (if (isTok(obj, "this")) this.self else this.place(obj)?.type)
+		return t == null || fieldOf(t, this.text(p.parts![1].t))?.embedded == true
+	}
+
+	/// A write to x.f may also change y.f or y.child.f, even when x is an expression we cannot track.
+	/// Two distinct fresh roots cannot alias directly, though their children may.
 	private clobber(p: Node) {
+		if (p.kind == "array") {
+			for (const q of p.parts!) {
+				this.clobber(if (q.kind == "unary") q.parts![0] else q)
+			}
+			return
+		}
+		// In-place copies and computed field names can affect paths with any spelling.
+		if (p.type?.kind == "fixed" || p.kind == "member" && this.inPlace(p)
+			|| p.kind == "index" && p.parts![0].type?.kind != "array") {
+			this.calls()
+			return
+		}
 		const s = this.path(p)
 		const r = this.from(p)
+		const field = if (p.kind == "member") `.${this.text(p.parts![1].t)}.` else ""
 		for (const b of this.paths) {
-			if (s != null && b.from == r && startsWith(b.path, `${s}.`)) {
-				this.narrow([new Narrowing(b, null)])
+			if (b.narrowed == null) {
+				continue
 			}
+			if (field == "") {
+				if (s == null || b.from != r || !startsWith(b.path, `${s}.`)) {
+					continue
+				}
+			} else {
+				const path = `${b.path}.`
+				const i = lastIndexOf(path, field)
+				if (i < 0 || r?.fresh == true && b.from?.fresh == true && r != b.from
+					&& p.parts![0].kind == "token" && i == indexOf(path, ".")) {
+					continue
+				}
+			}
+			this.narrow([new Narrowing(b, null)])
 		}
 	}
 
@@ -4320,8 +4363,9 @@ class Checker {
 					else Type.literal(this.text(t), String)
 			case "template": return String
 			case "true", "false":
-				// a literal where a distinct type of bool ([Type aliases]) is wanted, which fits it as a constant does
-				const d = want != null && !Bool.fits(want) && want.alternatives().some(m => m.kind == "bool")
+				// Keep the constant for a literal or distinct bool, but infer ordinary booleans as bool.
+				const d = want != null && !Bool.fits(want) && want.alternatives().some(m => m.kind == "bool"
+					|| m.kind == "literal" && m.base == Bool)
 				return if (d) Type.literal(this.text(t), Bool) else Bool
 			case "null": return Null
 			case "this":
@@ -5620,6 +5664,7 @@ class Checker {
 	/// the elements of a tuple or `T[n]` and the types a param may be.
 	private newed(at: Loc, t: Type) {
 		if (t.kind == "class") {
+			this.checkEmbeddedArgs(t, at, true)
 			this.thrown(at, about(t, "constructor").errors, t.member("constructor")?.errors ?? [])
 			this.runs(t, "constructor", false)
 		}
@@ -6155,7 +6200,107 @@ class Checker {
 			targs.push(this.satisfying(a!, ps, targs, start(at)))
 		}
 		at.targs = targs
-		return if (g.params != ps) substitute(g, ps, targs) else g.instantiate(targs)
+		if (g.params != ps) {
+			const result = substitute(g, ps, targs)
+			this.checkAliasEmbeds(result, start(at))
+			return result
+		}
+		const result = g.instantiate(targs)
+		this.checkEmbeddedArgs(result, start(at))
+		return result
+	}
+
+	/// Substitution in an alias may apply a class inside another type, as in [Wrapper[T], Wrapper[T]].
+	private checkAliasEmbeds(t: Type, at: Loc) {
+		if (this.checkedAliases.has(t.id)) {
+			return
+		}
+		this.checkedAliases.add(t.id)
+		this.checkEmbeddedArgs(t, at)
+		for (const p of t.parts()) {
+			this.checkAliasEmbeds(p, at)
+		}
+	}
+
+	/// The signature alone gives both facts, including for a class imported from bytecode.
+	/// Neither depends on substitutions into a class's fields or method bodies.
+	private embeddingInfo(t: Type): [i32[], bool] {
+		const g = t.generic ?? t
+		const known = this.embeddings.get(g.id)
+		if (known != null) {
+			return known
+		}
+		const slots: i32[] = []
+		const info: [i32[], bool] = [slots, g.hasZero()]
+		this.embeddings.set(g.id, info) // within reports cycles in the declaration
+		const ps = g.params ?? noTypes
+		if (ps.length > 0) {
+			const held = new Set[i32]()
+			const todo: Type[] = []
+			for (const f of members(g)) {
+				if (f.embedded) {
+					todo.push(f.type)
+				}
+			}
+			// A field of type ...Wrapper[T] can itself embed T. Follow just those argument positions.
+			while (todo.length > 0) {
+				const h = todo.pop()!
+				if (held.has(h.id)) {
+					continue
+				}
+				held.add(h.id)
+				if (h.kind == "class" && h.generic != null) {
+					for (const i of this.embeddingInfo(h)[0]) {
+						todo.push(h.params![i])
+					}
+				}
+			}
+			for (const i of 0 ... ps.length - 1) {
+				if (held.has(ps[i].id)) {
+					slots.push(i)
+				}
+			}
+		}
+		return info
+	}
+
+	/// A signature may refer to a wrapper of an unknown T. Constructing it also needs
+	/// proof that T itself can be embedded.
+	private checkEmbeddedArgs(t: Type, at: Loc, making = false) {
+		if (t.generic == null || t.kind != "class" || this.checkedEmbeddings.has(t.id)) {
+			return
+		}
+		if (filling > 0) {
+			deferred.push(() => this.checkEmbeddedArgs(t, at, making))
+			return
+		}
+		const slots = this.embeddingInfo(t)[0]
+		if (slots.length == 0) {
+			return
+		}
+		let complete = true
+		for (const i of slots) {
+			const a = t.params![i]
+			if (a.kind == "param") {
+				complete = making
+				if (making && !a.each(m => m.kind == "class" && this.embeddingInfo(m)[1])) {
+					this.report(at, `${show(a)} must be a class constructible without arguments to be embedded`)
+				}
+			} else if (a.kind != "class") {
+				this.report(at, `a class embeds a class, not ${show(a)}`)
+			} else if (!this.embeddingInfo(a)[1]) {
+				this.report(at, if (a.staticOnly()) `${show(a)} has only statics; it is not instantiated`
+					else `${show(a)} takes constructor arguments, which an embedded one is not given`)
+			} else if (a.generic != null) {
+				complete = making
+				if (making) {
+					this.checkEmbeddedArgs(a, at, true)
+				}
+			}
+		}
+		if (complete) {
+			this.checkedEmbeddings.add(t.id)
+		}
 	}
 
 	/// The type args of generic function f that args give, else their defaults ([Generics]). Each arg is checked once,
@@ -6192,7 +6337,7 @@ class Checker {
 				}
 				// An arrow for a type set's param not found yet is wanted as one of the set's members.
 				const set = a.kind == "arrow" && ps.includes(p) && found[ps.indexOf(p)] == null
-				const ms = if (set) opened(p).alternatives() else [p]
+				const ms = if (set) opened(p).alternatives() else if (a.kind == "arrow") p.alternatives() else [p]
 				const open = phase == 1 && (a.kind == "array" || a.kind == "object")
 				const w = if (phase == 0) null else Type.union(ms.map(m => this.partly(m, ps, found, open)))
 				const inferring = this.inferring
@@ -6383,6 +6528,10 @@ class Checker {
 	/// Whether v fits t ([Assignability]), which is warned of at at, but in a test file, where it does only without the
 	/// errors its function types list ([Function types]).
 	private fits(v: Type, t: Type, at: Loc): bool {
+		// Refining M to null loses its origin. The branch still proves null is a member of T.
+		if (v == Null && t.kind == "param" && this.holders.some(h => h.narrowed == Null && memberOf(h.type!, t))) {
+			return true
+		}
 		const fits = v.fits(t)
 		if (fits && !endsWith(this.m.path, ".test.bob") && !v.fitsStrictly(t)) {
 			this.report(at, `expected ${show(t)}, got ${show(v)}, whose errors differ`, true)
