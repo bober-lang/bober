@@ -5,7 +5,7 @@
 import { elements } from "./array"
 import { Cold } from "./hint"
 import { Ref, addr, deref, get, load, memcmp, memcpy, set, store, strbuf, trap } from "./mem"
-import { BOBER_PAGE, bober_io_map, bober_unallocated } from "../src/rt.h"
+import { BOBER_PAGE, bober_io_map, bober_io_read, bober_unallocated } from "../src/rt.h"
 
 /// The methods of a string, which is this.
 ///
@@ -250,26 +250,60 @@ export function mapped(fd: i32, n: i64): string | i64 {
 	return if (r < 0) r else shared(buf, at as u64, n)
 }
 
-/// a == b: by their words alone, unless one is long and their lengths match, as a short one's unused bytes are 0.
+/// Reads up to n > 8176 bytes of fd directly into a full (non-moving, > 8 KiB) string buffer; or the failure, < 0.
+export function readFd(fd: i32, n: i64): string | i64 {
+	const buf = full(n)
+	let at: i64 = 0
+	while (at < n) {
+		const r = bober_io_read(fd, deref(buf) + 16 + (at as u64), (n - at) as u64)
+		if (r < 0) {
+			return r
+		}
+		if (r == 0) {
+			break
+		}
+		at += r
+	}
+	if (at <= 15) {
+		return copy(deref(buf) + 16, at)
+	}
+	if (at < n) {
+		store[i64](deref(buf) + 8, at)
+	}
+	return shared(buf, 16, at)
+}
+
+/// a == b: by their words alone, unless lengths match and at least one is long, as a short one's unused bytes are 0.
 export function strEq(a: string, b: string): bool {
 	const ha = get[u64, string](a, 0)
 	const hb = get[u64, string](b, 0)
-	if (((ha ^ hb) | (get[u64, string](a, 8) ^ get[u64, string](b, 8))
-		| (deref(get[Ref, string](a, 16)) ^ deref(get[Ref, string](b, 16)))) == 0) {
-		return true
+	if (ha == hb) {
+		if (((get[u64, string](a, 8) ^ get[u64, string](b, 8))
+			| (deref(get[Ref, string](a, 16)) ^ deref(get[Ref, string](b, 16)))) == 0) {
+			return true
+		}
+		return (ha & 0xff) == 0xff && strEqLong(a, b, ha >> 8)
 	}
-	if ((ha & 0xff) == 0xff || (hb & 0xff) == 0xff) {
-		return strEqLong(a, b)
+	const aLong = (ha & 0xff) == 0xff
+	if (aLong != ((hb & 0xff) == 0xff)) {
+		const la = if (aLong) ha >> 8 else ha & 0xff
+		const lb = if (aLong) hb & 0xff else hb >> 8
+		if (la == lb) {
+			return strEqMixed(a, b, la)
+		}
 	}
 	return false
 }
 
-/// Slow path of strEq when at least one string is long and their words differ.
-function strEqLong(a: string, b: string): bool @Cold {
-	const pa = addr(a)
-	const pb = addr(b)
-	const n = lenAt(pa)
-	return n == lenAt(pb) && memcmp(bytesAt(pa), bytesAt(pb), n as u64) == 0
+/// Slow path of strEq when both strings are long, share length n, and differ in buffer or offset.
+function strEqLong(a: string, b: string, n: u64): bool @Cold {
+	return memcmp(deref(get[Ref, string](a, 16)) + get[u64, string](a, 8),
+		deref(get[Ref, string](b, 16)) + get[u64, string](b, 8), n) == 0
+}
+
+/// Rare slow path of strEq when one string is long with length n <= 15 and the other is short with length n.
+function strEqMixed(a: string, b: string, n: u64): bool @Cold {
+	return memcmp(bytesAt(addr(a)), bytesAt(addr(b)), n) == 0
 }
 
 /// Word i, 0 or 1, of s as a short string holds it, which one of up to 15 bytes is first copied into if long: a longer

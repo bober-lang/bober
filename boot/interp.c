@@ -1474,6 +1474,21 @@ static Val bi_mapped(Val self, Val *a, int n, Node *site) {
   return pread(a[0].i, s->p, s->len, 0) == s->len ? S(s) : I(K_I64, -1);
 }
 
+static Val bi_readFd(Val self, Val *a, int n, Node *site) {
+  int fd = a[0].i;
+  int64_t want = a[1].i, at = 0;
+  char *p = alloc(want);
+  while (at < want) {
+    ssize_t r = read(fd, p + at, want - at);
+    if (r < 0) return I(K_I64, -1);
+    if (r == 0) break;
+    at += r;
+  }
+  Str *s = mkstr("", 0);
+  s->p = p, s->len = at;
+  return S(s);
+}
+
 static Val bi_showUint(Val self, Val *a, int n, Node *site) {
   if (!n || !isint(a[0].k)) trap(site, "not an integer");
   return S(tostr(I(K_U64, a[0].i)));
@@ -1810,6 +1825,7 @@ static void init(void) {
   builtin(prelude, "fromSlice", bi_fromSlice);
   builtin(prelude, "showUint", bi_showUint);
   builtin(prelude, "mapped", bi_mapped);
+  builtin(prelude, "readFd", bi_readFd);
   builtin(prelude, "fromC", bi_fromC);
   builtin(prelude, "fromCN", bi_fromCN);
   builtin(prelude, "copy", bi_copyat);
