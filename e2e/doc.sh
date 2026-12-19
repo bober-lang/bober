@@ -1,7 +1,7 @@
 # The same import paths work in a checkout and in a package without sources.
 "$bober" ls std/fs/
 "$bober" grep -Hn '^export function readFile' std/fs
-"$bober" decompile std/fs.bob | grep 'return readAll(f)'
+"$bober" decompile std/fs.bob | grep 'return readAll(new File(h))'
 
 mkdir -p api/sub
 cat >api/sub/shape.bob <<'BOB'
