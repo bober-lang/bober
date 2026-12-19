@@ -1,3 +1,10 @@
+# CI builds the compiler with the previous release. Check its own debug map and linked runtimes for the checkout too.
+checkout=$(cd "$(dirname "$0")/.." && pwd -P)
+if grep -aFq "$checkout/" "$bober"; then
+	echo "checkout path in bober"
+	exit 1
+fi
+
 # The executable, including its symbols and debug info, and the web targets must not identify the installation or
 # the working directory. Use an absolute input and a separate build directory, as when installing a fetched tool.
 project=$(pwd -P)
@@ -43,7 +50,7 @@ function main() { print(one() + two()) }
 X
 (cd app && "$bober" run -release deps.bob)
 for file in private-build/main private-build/file private-build/deps main.mjs main.wasm; do
-	if grep -aFq -e "$project/" -e "$root/" "$file"; then
+	if grep -aFq -e "$project/" -e "$root/" -e "$checkout/" "$file"; then
 		echo "private path in $file"
 		exit 1
 	fi
