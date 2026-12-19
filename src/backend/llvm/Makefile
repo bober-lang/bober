@@ -9,6 +9,8 @@ sysroot := $(out)/musl
 src := $(out)/llvm-runtimes
 triple := $(shell uname -m)-linux-musl
 llvm := https://github.com/llvm/llvm-project/archive/f870f78092be5c5556abd905ee5e5a3d5a1e77af.tar.gz
+# __FILE__ in the unwinder and C++ ABI otherwise names the builder's checkout in every linked executable.
+prefix := -ffile-prefix-map=$(root)=/bober
 
 all: $(sysroot)/usr/lib/libc++.a $(sysroot)/usr/lib/mimalloc.o
 
@@ -16,10 +18,11 @@ $(sysroot)/usr/lib/mimalloc.o: $(sysroot)/usr/lib/libc.a
 	clang --target=$(triple) --sysroot=$(sysroot) -O3 -DNDEBUG -DMI_MALLOC_OVERRIDE -DMI_LIBC_MUSL=1 -fno-builtin-malloc \
 		-I$(root)/vendor/mimalloc/include -c -o $@ $(root)/vendor/mimalloc/src/static.c
 
-$(sysroot)/usr/lib/libc++.a: | $(sysroot)/usr/lib/libc.a
+$(sysroot)/usr/lib/libc++.a: $(sysroot)/runtimes-flags | $(sysroot)/usr/lib/libc.a
 	mkdir -p $(src) && curl -sSL $(llvm) | tar xz -C $(src) --strip-components=1
 	cmake -G Ninja -S $(src)/runtimes -B $(src)/build -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_ASM_COMPILER=clang \
+		-DCMAKE_C_FLAGS="$(prefix)" -DCMAKE_CXX_FLAGS="$(prefix)" \
 		-DCMAKE_C_COMPILER_TARGET=$(triple) -DCMAKE_CXX_COMPILER_TARGET=$(triple) -DCMAKE_ASM_COMPILER_TARGET=$(triple) \
 		-DCMAKE_SYSROOT=$(sysroot) -DCMAKE_INSTALL_PREFIX=$(sysroot)/usr -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
 		-DLLVM_ENABLE_RUNTIMES="libunwind;libcxxabi;libcxx" \
@@ -31,6 +34,10 @@ $(sysroot)/usr/lib/libc++.a: | $(sysroot)/usr/lib/libc.a
 	ninja -C $(src)/build install-unwind install-cxxabi install-cxx
 	cp $(shell clang -print-libgcc-file-name -rtlib=compiler-rt) $(sysroot)/usr/lib/libclang_rt.builtins.a
 	rm -rf $(src)
+
+# Invalidate previously cached runtimes once, including those restored from an older CI build.
+$(sysroot)/runtimes-flags: FORCE
+	@mkdir -p $(sysroot) && echo '$(prefix)' | cmp -s - $@ || echo '$(prefix)' > $@
 
 # musl built anew when vendor/musl moves, by a stamp of its commit; libc++ is not.
 $(sysroot)/usr/lib/libc.a: $(sysroot)/commit
