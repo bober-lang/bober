@@ -68,6 +68,12 @@ Search uses regular expressions by default. Use `-F` for literals, `-w` for whol
 
 Decompiled source keeps documentation comments. Formatting and inferred types can differ from the original, and the bundle omits tests. If a body cannot be reconstructed, its bytecode appears in a comment.
 
+## Formatting
+
+`bober format` rewrites files in place. Pass files or directories, or run it without arguments to format the current directory and its subdirectories.
+
+Use a blank line to group statements, declarations, fields, or comments. The formatter keeps one blank line between groups and removes extra ones. To keep an array or object expanded with one item per line, put the first item on the line after the opening bracket or brace.
+
 ## Deterministic and Fast Testing
 
 Tests are built into the language (`test` blocks and value-diffing `assert`) and run in a deterministic virtual environment by default. Clocks use logical time, so sleeping or waiting on a timeout never burns wall-clock time: once all fibers are parked, time jumps straight to the next deadline. TCP and UDP sockets run in-process over an embedded lwIP loopback stack driven by that same logical clock, so network and HTTP tests do not touch OS sockets or collide on ports. Randomness (including `std/crypto/random`) is seeded deterministically, environment variables are hidden, and each test gets its own temporary directory.

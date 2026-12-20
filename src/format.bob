@@ -1,4 +1,4 @@
-//! bober format: rewrites a file in place in the one layout of its syntax tree, comments kept in place.
+//! bober format: rewrites a file in place, keeping comments and blank lines between groups of code.
 
 import { indexOf, partitionPoint, stableSort } from "../std/algo"
 import { isSpace, lf } from "../std/ascii"
@@ -61,13 +61,13 @@ class Body {
 	trail: Comment | null = null
 }
 
-/// Between two items of a loose body, followed by the comments that lead the next.
+/// A blank line, required by the source or a change of kind, or conditional on a multiline declaration.
 class Gap {
-	differ: bool
+	required: bool
 	leads: i32
 
-	constructor(differ: bool, leads: i32) {
-		this.differ = differ
+	constructor(required: bool, leads = 0) {
+		this.required = required
 		this.leads = leads
 	}
 }
@@ -79,6 +79,8 @@ class Group {
 	fill: bool
 	pieces: Doc[]
 	lines = false
+	/// For an explicitly expanded collection, whether each item has a blank line before it.
+	expanded: bool[] | null = null
 	pad = ""
 
 	constructor(fill: bool, pieces: Doc[]) {
@@ -91,12 +93,14 @@ class Group {
 /// statements.
 class Node {
 	kind = ""
+	blank = false
 	doc: Doc = []
 	items: Node[] = []
 }
 
 class Comment {
 	text: string
+	blank: bool
 	/// Whether a token comes before it on its line.
 	trailing: bool
 
@@ -107,6 +111,7 @@ class Comment {
 		}
 		this.text = src.slice(t.loc.pos, end)
 		this.trailing = !leads(src, t.loc.pos)
+		this.blank = blankBefore(src, t.loc.pos)
 	}
 }
 
@@ -208,14 +213,21 @@ class Formatter {
 		this.take(top, 0, if (ts.length > 0) start(ts[0]) else 0)
 		this.imports(top, ts)
 		for (const t of ts.filter(t => t.kind != "import")) {
-			this.take(top, 0, start(t))
-			top.push(this.node(t, this.parts(t), null))
+			const at = start(t)
+			this.take(top, 0, at)
+			const x = this.node(t, this.parts(t), null)
+			x.blank = blankBefore(this.src, at)
+			top.push(x)
 		}
 		this.take(top, 0, this.src.length)
 		let s = ""
 		let i = 0
 		while (i < top.length && isDoc(top[i])) {
-			s += (top[i] as Comment).text + "\n"
+			const c = top[i] as Comment
+			if (i > 0 && c.blank) {
+				s += "\n"
+			}
+			s += c.text + "\n"
 			i++
 		}
 		if (s != "") {
@@ -308,6 +320,7 @@ class Formatter {
 		for (const i of all) {
 			for (const c of i.lead) {
 				(c as Comment).trailing = false
+				(c as Comment).blank = false
 				out.push(c)
 			}
 			if (i.node != null) {
@@ -372,10 +385,13 @@ class Formatter {
 			"index", "new"].includes(f.kind)
 		const out: Part[] = []
 		for (const p of f.parts!) {
+			const at = if (lines) start(p) else 0
 			if (lines) {
-				this.take(out, f.t.loc.end(), start(p))
+				this.take(out, f.t.loc.end(), at)
 			}
-			out.push(if (p.kind == "token") n([this.t(p.t)], p.t.kind) else this.node(p, this.parts(p), f.kind))
+			const x = if (p.kind == "token") n([this.t(p.t)], p.t.kind) else this.node(p, this.parts(p), f.kind)
+			x.blank = lines && blankBefore(this.src, at)
+			out.push(x)
 		}
 		if (lines) {
 			this.take(out, f.t.loc.end(), f.end)
@@ -513,12 +529,16 @@ class Formatter {
 			case "call": return n([xs[0], if (f.t.kind == "?.") "?.(" else "(",
 				this.items(parts, xs.slice(1, xs.length)), ")"])
 			case "array", "object":
-				// Records, and an object's properties but the names an import takes, go one per line where they don't
-				// fit on one.
+				// A newline after the opening bracket requests one item per line. Keep the same group for
+				// automatic and explicit wrapping so the surrounding code lays out the same on the next pass.
 				const items = this.items(parts, xs)
 				for (const g of items.doc) {
 					if (g instanceof Group) {
-						g.lines = f.kind == "object" && parent != "import"
+						if (parent != "import" && leads(this.src, start(f.parts![0]))) {
+							g.expanded = xs.map(x => x.blank)
+						}
+						g.lines = g.expanded != null
+							|| f.kind == "object" && parent != "import"
 							|| xs.length > 1 && xs.every(x => x.kind == "array" || x.kind == "object")
 						g.pad = if (f.kind == "object") " " else ""
 					}
@@ -537,12 +557,15 @@ class Formatter {
 		}
 	}
 
-	/// One per line with the comments among them, a line keeping only the first that trails it, and where loose, gaps.
+	/// Keep one blank line between groups. In a loose body also separate declarations before their leading comments.
 	private lines(parts: Part[], loose: bool): Body {
 		const b = new Body()
 		let prev: Node | null = null
-		let lead: Doc[] = []
+		let lead: (Doc | Gap)[] = []
 		for (const p of parts) {
+			if (p.blank && (prev != null || lead.length > 0 || b.trail != null)) {
+				lead.push(new Gap(true))
+			}
 			if (p instanceof Comment) {
 				const alone = p.trailing && lead.length == 0
 				if (alone && prev == null && b.trail == null) {
@@ -554,7 +577,10 @@ class Formatter {
 				}
 				continue
 			}
-			if (loose && prev != null && !(prev.kind == "import" && p.kind == "import")) {
+			if (loose
+				&& prev != null
+				&& !(prev.kind == "import" && p.kind == "import")
+				&& !(lead.length > 0 && lead[0] instanceof Gap)) {
 				b.lines.push(new Gap(prev.kind != p.kind, lead.length))
 			}
 			for (const d of lead) {
@@ -620,6 +646,21 @@ function list(xs: Node[]): Node {
 	return x
 }
 
+/// Whether the whitespace immediately before a construct or comment spans an empty line.
+function blankBefore(src: string, pos: i32): bool {
+	let newline = false
+	while (pos > 0 && isSpace(src[pos - 1])) {
+		pos--
+		if (src[pos] == lf) {
+			if (newline) {
+				return true
+			}
+			newline = true
+		}
+	}
+	return false
+}
+
 /// Where p's first token is: its token's or, as parts go in source order, its first part's.
 function start(p: Tree): i32 {
 	if (p.kind == "token" || p.parts!.length == 0) {
@@ -680,8 +721,7 @@ function flatten(doc: Doc): Doc {
 	return out
 }
 
-/// The lines, each after a newline, with a blank one at a gap whose kinds differ or whose neighbours
-/// span several lines.
+/// Render required gaps and those next to declarations that span several lines.
 function block(b: Body, depth: i32): string {
 	const text: string[] = []
 	for (const line of b.lines) {
@@ -692,7 +732,7 @@ function block(b: Body, depth: i32): string {
 	for (const line of b.lines) {
 		if (!(line instanceof Gap)) {
 			s += "\n" + text[i]
-		} else if (line.differ || multi(text[i - 1]) || multi(text[i + 1 + line.leads])) {
+		} else if (line.required || multi(text[i - 1]) || multi(text[i + 1 + line.leads])) {
 			s += "\n"
 		}
 		i++
@@ -746,10 +786,15 @@ class Printer {
 	/// of its own, and then keeps the piece itself flat.
 	group(g: Group, depth: i32, after: i32, flat: bool) {
 		const fits = flat || this.col + width([g]) + after <= Width
-		if (g.lines && !fits) {
+		if (g.lines && (!fits || g.expanded != null)) {
+			let i = 0
 			for (const p of g.pieces) {
+				if (i > 0 && g.expanded != null && g.expanded[i]) {
+					this.s += "\n"
+				}
 				this.newline(depth + 1)
 				this.doc(p, depth + 1, 0, false)
+				i++
 			}
 			this.newline(depth)
 			return
