@@ -1,0 +1,173 @@
+diff --git a/llvm/lib/CodeGen/SelectionDAG/StatepointLowering.cpp b/llvm/lib/CodeGen/SelectionDAG/StatepointLowering.cpp
+--- a/llvm/lib/CodeGen/SelectionDAG/StatepointLowering.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/StatepointLowering.cpp
+@@ -146,12 +146,16 @@
+   return SpillSlot;
+ }
+
++static constexpr int SpillLookUpDepth = 6;
++
+ /// Utility function for reservePreviousStackSlotForValue. Tries to find
+ /// stack slot index to which we have spilled value for previous statepoints.
+ /// LookUpDepth specifies maximum DFS depth this function is allowed to look.
+-static std::optional<int> findPreviousSpillSlot(const Value *Val,
+-                                                SelectionDAGBuilder &Builder,
+-                                                int LookUpDepth) {
++/// AllowPartialPhi accepts a hint from a subset of the top-level PHI's
++/// incoming edges. The caller must still store the value in that case.
++static std::optional<int>
++findPreviousSpillSlot(const Value *Val, SelectionDAGBuilder &Builder,
++                      int LookUpDepth, bool AllowPartialPhi = false) {
+   // Can not look any further - give up now
+   if (LookUpDepth <= 0)
+     return std::nullopt;
+@@ -183,14 +187,15 @@
+     return findPreviousSpillSlot(Cast->getOperand(0), Builder, LookUpDepth - 1);
+
+   // Look through phi nodes
+-  // All incoming values should have same known stack slot, otherwise result
+-  // is unknown.
++  // All known slots must agree. Only a hint may ignore unknown inputs.
+   if (const PHINode *Phi = dyn_cast<PHINode>(Val)) {
+     std::optional<int> MergedResult;
+
+     for (const auto &IncomingValue : Phi->incoming_values()) {
+       std::optional<int> SpillSlot =
+           findPreviousSpillSlot(IncomingValue, Builder, LookUpDepth - 1);
++      if (!SpillSlot && AllowPartialPhi)
++        continue;
+       if (!SpillSlot)
+         return std::nullopt;
+
+@@ -202,17 +207,6 @@
+     return MergedResult;
+   }
+
+-  // TODO: We can do better for PHI nodes. In cases like this:
+-  //   ptr = phi(relocated_pointer, not_relocated_pointer)
+-  //   statepoint(ptr)
+-  // We will return that stack slot for ptr is unknown. And later we might
+-  // assign different stack slots for ptr and relocated_pointer. This limits
+-  // llvm's ability to remove redundant stores.
+-  // Unfortunately it's hard to accomplish in current infrastructure.
+-  // We use this function to eliminate spill store completely, while
+-  // in example we still need to emit store, but instead of any location
+-  // we need to use special "preferred" location.
+-
+   // TODO: handle simple updates.  If a value is modified and the original
+   // value is no longer live, it would be nice to put the modified value in the
+   // same slot.  This allows folding of the memory accesses for some
+@@ -278,6 +272,17 @@
+   llvm_unreachable("unhandled directly-lowered leaf kind");
+ }
+
++static bool tryReserveSpillSlot(int FI, SelectionDAGBuilder &Builder) {
++  const auto &Slots = Builder.FuncInfo.StatepointStackSlots;
++  auto It = llvm::find(Slots, FI);
++  assert(It != Slots.end() && "Value spilled to the unknown stack slot");
++  int Offset = std::distance(Slots.begin(), It);
++  if (Builder.StatepointLowering.isStackSlotAllocated(Offset))
++    return false;
++  Builder.StatepointLowering.reserveStackSlot(Offset);
++  return true;
++}
++
+ /// Try to find existing copies of the incoming values in stack slots used for
+ /// statepoint spilling.  If we can find a spill slot for the incoming value,
+ /// mark that slot as allocated, and reuse the same slot for this safepoint.
+@@ -297,32 +302,11 @@
+     // Duplicates in input
+     return;
+
+-  const int LookUpDepth = 6;
+   std::optional<int> Index =
+-      findPreviousSpillSlot(IncomingValue, Builder, LookUpDepth);
+-  if (!Index)
++      findPreviousSpillSlot(IncomingValue, Builder, SpillLookUpDepth);
++  if (!Index || !tryReserveSpillSlot(*Index, Builder))
+     return;
+
+-  const auto &StatepointSlots = Builder.FuncInfo.StatepointStackSlots;
+-
+-  auto SlotIt = find(StatepointSlots, *Index);
+-  assert(SlotIt != StatepointSlots.end() &&
+-         "Value spilled to the unknown stack slot");
+-
+-  // This is one of our dedicated lowering slots
+-  const int Offset = std::distance(StatepointSlots.begin(), SlotIt);
+-  if (Builder.StatepointLowering.isStackSlotAllocated(Offset)) {
+-    // stack slot already assigned to someone else, can't use it!
+-    // TODO: currently we reserve space for gc arguments after doing
+-    // normal allocation for deopt arguments.  We should reserve for
+-    // _all_ deopt and gc arguments, then start allocating.  This
+-    // will prevent some moves being inserted when vm state changes,
+-    // but gc state doesn't between two calls.
+-    return;
+-  }
+-  // Reserve this stack slot
+-  Builder.StatepointLowering.reserveStackSlot(Offset);
+-
+   // Cache this slot so we find it when going through the normal
+   // assignment loop.
+   SDValue Loc =
+@@ -392,15 +376,21 @@
+ /// emitted store
+ static std::tuple<SDValue, SDValue, MachineMemOperand*>
+ spillIncomingStatepointValue(SDValue Incoming, SDValue Chain,
+-                             SelectionDAGBuilder &Builder) {
++                             SelectionDAGBuilder &Builder,
++                             std::optional<int> Preferred = std::nullopt) {
+   SDValue Loc = Builder.StatepointLowering.getLocation(Incoming);
+   MachineMemOperand* MMO = nullptr;
+
+   // Emit new store if we didn't do it for this ptr before
+   if (!Loc.getNode()) {
+-    Loc = Builder.StatepointLowering.allocateStackSlot(Incoming.getValueType(),
+-                                                       Builder);
+-    int Index = cast<FrameIndexSDNode>(Loc)->getIndex();
++    int Index;
++    if (Preferred) {
++      Index = *Preferred;
++    } else {
++      Loc = Builder.StatepointLowering.allocateStackSlot(Incoming.getValueType(),
++                                                         Builder);
++      Index = cast<FrameIndexSDNode>(Loc)->getIndex();
++    }
+     // We use TargetFrameIndex so that isel will not select it into LEA
+     Loc = Builder.DAG.getTargetFrameIndex(Index, Builder.getFrameIndexTy());
+
+@@ -654,6 +644,34 @@
+       reservePreviousStackSlotForValue(V, Builder);
+   }
+
++  // A loop PHI may have a known slot on entry but an unresolved
++  // backedge. Prefer that slot after reserving all proven locations.
++  // We still need the store because the incoming values can differ.
++  auto spillPhi = [&](const Value *V) {
++    auto *Phi = dyn_cast<PHINode>(V);
++    if (!Phi || !V->getType()->isPointerTy())
++      return;
++    SDValue Incoming = Builder.getValue(V);
++    auto &State = Builder.StatepointLowering;
++    if (LowerAsVReg.count(Incoming) || willLowerDirectly(Incoming) ||
++        State.getLocation(Incoming).getNode())
++      return;
++
++    auto Preferred = findPreviousSpillSlot(Phi, Builder, SpillLookUpDepth,
++                                           /*AllowPartialPhi=*/true);
++    if (!Preferred || !tryReserveSpillSlot(*Preferred, Builder))
++      return;
++
++    auto [Loc, Chain, MMO] = spillIncomingStatepointValue(
++        Incoming, Builder.getRoot(), Builder, Preferred);
++    Builder.DAG.setRoot(Chain);
++    MemRefs.push_back(MMO);
++  };
++  for (const Value *V : SI.Ptrs)
++    spillPhi(V);
++  for (const Value *V : SI.Bases)
++    spillPhi(V);
++
+   // First, prefix the list with the number of unique values to be
+   // lowered.  Note that this is the number of *Values* not the
+   // number of SDValues required to lower them.

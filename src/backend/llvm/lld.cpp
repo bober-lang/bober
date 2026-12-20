@@ -1,15 +1,18 @@
 #include "lld.h"
 
 #include "lld/Common/Driver.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -102,6 +105,10 @@ void bober_relocated(LLVMModuleRef m) {
 			return DbgVariableRecord::createDbgVariableRecord(v, r->getVariable(), r->getExpression(),
 				r->getDebugLoc().get());
 		};
+		auto managed = [](Value *v) {
+			return v && v->getType()->isPointerTy() && v->getType()->getPointerAddressSpace() == 1
+				&& !isa<Constant>(v);
+		};
 		// The variables at the end of b; if emit, each phi of b and gc.relocate in it made to hold those of its object.
 		auto walk = [&](BasicBlock *b, bool emit) {
 			Vars vars;
@@ -124,6 +131,19 @@ void bober_relocated(LLVMModuleRef m) {
 					}
 				}
 			}
+			// Different incoming objects can occupy the same machine slot. LLVM would then carry
+			// that location through the join even though we no longer track it. End it before
+			// the block's own records, which may bind the variable to a new phi.
+			if (emit && !b->getSinglePredecessor()) {
+				DenseSet<DebugVariable> killed;
+				for (BasicBlock *p : predecessors(b)) {
+					for (auto [k, v] : out[p]) {
+						if (managed(v) && !vars.contains(k) && killed.insert(k).second) {
+							b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), b->getFirstInsertionPt());
+						}
+					}
+				}
+			}
 			for (Instruction &i : *b) {
 				for (DbgVariableRecord &r : filterDbgVars(i.getDbgRecordRange())) {
 					if (r.isDbgValue() && !r.hasArgList()) {
@@ -132,6 +152,24 @@ void bober_relocated(LLVMModuleRef m) {
 					} else {
 						vars.erase(DebugVariable(&r));
 					}
+				}
+				// A ref the collector no longer traces may move without the debugger learning its
+				// new address. End its location before this call reuses its spill slot.
+				if (auto *point = dyn_cast<GCStatepointInst>(&i); point && !vars.empty()) {
+					SmallPtrSet<Value *, 8> live;
+					for (Value *v : point->gc_live()) {
+						live.insert(object(v));
+					}
+					vars.remove_if([&](auto &e) {
+						auto [k, v] = e;
+						if (!managed(v) || live.contains(v)) {
+							return false;
+						}
+						if (emit) {
+							b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), i.getIterator());
+						}
+						return true;
+					});
 				}
 				if (emit && isa<GCRelocateInst>(i)) {
 					for (auto [k, v] : vars) {
@@ -264,4 +302,54 @@ LLVMMetadataRef bober_reference(LLVMDIBuilderRef di, LLVMMetadataRef to) {
 	using namespace llvm;
 	auto *b = reinterpret_cast<DIBuilder *>(di);
 	return wrap(b->createReferenceType(dwarf::DW_TAG_reference_type, unwrap<DIType>(to), 64));
+}
+
+// LLVM's unique identifier disambiguates records in IR, but isn't present in DWARF. Keep the key used in linkage
+// names in a DW_TAG_LLVM_annotation so a debugger can recognize the same type across compile units.
+static llvm::DINodeArray typeKey(llvm::DIBuilder &b, llvm::LLVMContext &ctx, llvm::StringRef key) {
+	using namespace llvm;
+	auto *entry = MDNode::get(ctx, {MDString::get(ctx, "bober.type"), MDString::get(ctx, key)});
+	return b.getOrCreateArray({entry});
+}
+
+LLVMMetadataRef bober_record(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *name, size_t n, uint64_t bits,
+	LLVMMetadataRef *members, size_t count, const char *id, size_t len, const char *key, size_t size) {
+	using namespace llvm;
+	auto &b = *reinterpret_cast<DIBuilder *>(di);
+	auto *f = unwrap<DIFile>(file);
+	SmallVector<Metadata *> fields;
+	for (size_t i = 0; i < count; ++i) fields.push_back(unwrap(members[i]));
+	return wrap(b.createStructType(f, StringRef(name, n), f, 0, bits, 0, DINode::FlagZero, nullptr,
+		b.getOrCreateArray(fields), 0, nullptr, StringRef(id, len), nullptr, 0, typeKey(b, f->getContext(), {key, size})));
+}
+
+LLVMMetadataRef bober_alias(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *name, size_t n,
+	LLVMMetadataRef type, const char *key, size_t size) {
+	using namespace llvm;
+	auto &b = *reinterpret_cast<DIBuilder *>(di);
+	auto *f = unwrap<DIFile>(file);
+	return wrap(b.createTypedef(unwrap<DIType>(type), StringRef(name, n), f, 0, f, 0, DINode::FlagZero,
+		typeKey(b, f->getContext(), {key, size})));
+}
+
+LLVMMetadataRef bober_variants(LLVMDIBuilderRef di, LLVMMetadataRef file, LLVMMetadataRef tag, unsigned at,
+	LLVMMetadataRef *types, int64_t *values, int32_t *offsets, size_t count) {
+	using namespace llvm;
+	auto &b = *reinterpret_cast<DIBuilder *>(di);
+	auto *f = unwrap<DIFile>(file);
+	auto *ty = unwrap<DIType>(tag);
+	auto *disc = b.createMemberType(f, "tag", f, 0, ty->getSizeInBits(), 0, at * 8, DINode::FlagArtificial, ty);
+	SmallVector<Metadata *> cases;
+	for (size_t i = 0; i < count; ++i) {
+		auto *t = unwrap<DIType>(types[i]);
+		auto *base = t;
+		while (auto *d = dyn_cast<DIDerivedType>(base)) {
+			if (!base->getName().empty() || !d->getBaseType()) break;
+			base = d->getBaseType();
+		}
+		auto *value = ConstantInt::get(f->getContext(), APInt(ty->getSizeInBits(), values[i]));
+		cases.push_back(b.createVariantMemberType(f, base->getName(), f, 0, t->getSizeInBits(), 0,
+			uint64_t(offsets[i]) * 8, value, DINode::FlagZero, t));
+	}
+	return wrap(b.createVariantPart(f, "", f, 0, 0, 0, DINode::FlagZero, disc, b.getOrCreateArray(cases)));
 }

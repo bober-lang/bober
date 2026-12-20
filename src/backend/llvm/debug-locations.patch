@@ -1,0 +1,152 @@
+diff --git a/llvm/lib/CodeGen/RegAllocFast.cpp b/llvm/lib/CodeGen/RegAllocFast.cpp
+--- a/llvm/lib/CodeGen/RegAllocFast.cpp
++++ b/llvm/lib/CodeGen/RegAllocFast.cpp
+@@ -47,6 +47,7 @@
+ #include "llvm/CodeGen/TargetOpcodes.h"
+ #include "llvm/CodeGen/TargetRegisterInfo.h"
+ #include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/DebugInfoMetadata.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/Pass.h"
+@@ -369,6 +370,8 @@
+   void findAndSortDefOperandIndexes(const MachineInstr &MI);
+
+   void allocateInstruction(MachineInstr &MI);
++  void describeSpilledCopy(MachineInstr &MI, MachineBasicBlock::iterator Before,
++                           int FI);
+   void handleDebugValue(MachineInstr &MI);
+   void handleBundle(MachineInstr &MI);
+
+@@ -1180,6 +1183,54 @@
+   defineVirtReg(MI, MO, VirtReg, true);
+ }
+
++// A value exported to another block may have two vregs: the local
++// definition used by DBG_VALUE, and a COPY that gets spilled. Describe
++// the source in the copy's slot after the store, so clobbering the local
++// register does not lose the variable or a fragment of it.
++void RegAllocFastImpl::describeSpilledCopy(MachineInstr &MI,
++                                           MachineBasicBlock::iterator Before,
++                                           int FI) {
++  Register Src = MI.getOperand(1).getReg();
++  if (!Src.isVirtual() || MI.getOperand(1).isUndef() ||
++      !MRI->hasOneDef(MI.getOperand(0).getReg()))
++    return;
++
++  // Fast RA walks backwards. A DBG_VALUE *after* the copy (common
++  // for argument fragments) may already name a physical register.
++  // Rewrite it in place at its original position, and take it out of
++  // the source's pending spill list so a later spill cannot undo it.
++  if (MRI->hasOneDef(Src)) {
++    auto It = LiveDbgValueMap.find(Src);
++    if (It != LiveDbgValueMap.end())
++      llvm::erase_if(It->second, [&](MachineOperand *MO) {
++        auto &DV = *MO->getParent();
++        if (DV.getParent() != MBB || !DV.isNonListDebugValue() ||
++            !MO->isReg() || MO->getSubReg() || !dominates(PosIndexes, MI, DV))
++          return false;
++        updateDbgValueForSpill(DV, FI, MO->getReg());
++        return true;
++      });
++  }
++
++  for (MachineInstr &DV : MRI->use_instructions(Src)) {
++    if (!DV.isNonListDebugValue() || DV.getParent() != MBB ||
++        DV.getDebugOperand(0).getSubReg() || !dominates(PosIndexes, DV, MI))
++      continue;
++
++    // Do not resurrect a binding superseded before the copy.
++    auto Changed = [&](const MachineInstr &I) {
++      return I.modifiesRegister(Src, nullptr) ||
++             (I.isDebugValue() &&
++              I.getDebugVariable() == DV.getDebugVariable() &&
++              I.getDebugExpression()->fragmentsOverlap(
++                  DV.getDebugExpression()));
++    };
++    auto Between = make_range(std::next(DV.getIterator()), MI.getIterator());
++    if (none_of(Between, Changed))
++      buildDbgValueForSpill(*MBB, Before, DV, FI, Src);
++  }
++}
++
+ /// Allocates a register for VirtReg definition. Typically the register is
+ /// already assigned from a use of the virtreg, however we still need to
+ /// perform an allocation if:
+@@ -1223,6 +1274,9 @@
+                         << " RL: " << LRI->Reloaded << '\n');
+       bool Kill = LRI->LastUse == nullptr;
+       spill(SpillBefore, VirtReg, PhysReg, Kill, LRI->LiveOut);
++      if (LRI->LiveOut && MI.isFullCopy() &&
++          MI.getMF()->getFunction().getSubprogram())
++        describeSpilledCopy(MI, SpillBefore, StackSlotForVirtReg[VirtReg]);
+
+       // We need to place additional spills for each indirect destination of an
+       // INLINEASM_BR.
+diff --git a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+--- a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+@@ -1372,6 +1372,31 @@
+       continue;
+     }
+
++    // A spilled gc.relocate reads the slot the collector just updated.
++    // Describe that slot before the reload, even if the reload is folded
++    // away or its register is immediately reused. Only do this for a
++    // binding at the relocate itself: later statepoints may reuse the slot.
++    if (SDNodeOrder > LowestSDNodeOrder && !DVR.hasArgList() &&
++        Values.front() == I.getPrevNode() &&
++        isa<GCRelocateInst>(Values.front()) &&
++        Values.front()->getType()->isPointerTy()) {
++      auto *R = cast<GCRelocateInst>(Values.front());
++      auto *SP = dyn_cast<GCStatepointInst>(R->getStatepoint());
++      auto It = FuncInfo.StatepointRelocationMaps.find(SP);
++      if (It != FuncInfo.StatepointRelocationMaps.end()) {
++        auto Loc = It->second.lookup(R);
++        if (Loc.type ==
++            FunctionLoweringInfo::StatepointRelocationRecord::Spill) {
++          DAG.AddDbgValue(
++              DAG.getFrameIndexDbgValue(Variable, Expression, Loc.payload.FI,
++                                        /*IsIndirect=*/true, DVR.getDebugLoc(),
++                                        SDNodeOrder - 1),
++              false);
++          continue;
++        }
++      }
++    }
++
+     bool IsVariadic = DVR.hasArgList();
+     if (!handleDebugValue(Values, Variable, Expression, DVR.getDebugLoc(),
+                           SDNodeOrder, IsVariadic)) {
+diff --git a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp
+--- a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGISel.cpp
+@@ -1777,9 +1777,19 @@
+       // Pre-assign swifterror vregs.
+       SwiftError->preassignVRegs(FuncInfo->MBB, Begin, End);
+
++      // FastISel visits records backwards, before the statepoint spill
++      // map exists. Leave a relocate and the records immediately after
++      // it together for SelectionDAG, including when folding a load.
++      auto NeedsRelocationMap = [](const Instruction *I) {
++        return I->hasDbgRecords() && isa_and_nonnull<GCRelocateInst>(I->getPrevNode());
++      };
++
+       // Do FastISel on as many instructions as possible.
+       for (; BI != Begin; --BI) {
+         const Instruction *Inst = &*std::prev(BI);
++
++        if (NeedsRelocationMap(Inst))
++          break;
+
+         // If we no longer require this instruction, skip it.
+         if (isFoldedOrDeadInstruction(Inst, *FuncInfo) ||
+@@ -1809,7 +1819,7 @@
+               break;
+           }
+           if (BeforeInst != Inst && isa<LoadInst>(BeforeInst) &&
+-              BeforeInst->hasOneUse() &&
++              !NeedsRelocationMap(BeforeInst) && BeforeInst->hasOneUse() &&
+               FastIS->tryToFoldLoad(cast<LoadInst>(BeforeInst), Inst)) {
+             // If we succeeded, don't re-select the load.
+             LLVM_DEBUG(dbgs()

@@ -32,8 +32,8 @@ LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, c
 /// Moves function f to the front of its module's functions.
 void bober_first(LLVMValueRef f);
 
-/// Has each value rewrite-statepoints-for-gc relocated in m's functions hold the variables the value it relocates held
-/// where it relocates it, as it leaves them to that one, which is dead past the call that may collect.
+/// Follow each variable's refs through rewrite-statepoints-for-gc and end their debug locations when the collector
+/// stops tracing them.
 void bober_relocated(LLVMModuleRef m);
 
 /// A module, in m's context, of the n globals defs of m, each defined as there, of each other global of m they use a
@@ -47,6 +47,16 @@ LLVMMetadataRef bober_compile_unit(LLVMDIBuilderRef di, LLVMMetadataRef file, co
 /// A reference to to, of a pointer's 64 bits, which the C API leaves 0: LLVM then sizes a variable of it by to, and as no
 /// store of a ref covers that, SROA leaves the variable no location.
 LLVMMetadataRef bober_reference(LLVMDIBuilderRef di, LLVMMetadataRef to);
+
+/// A record and a typedef with the type key used in Bober symbols, independent of the displayed name.
+LLVMMetadataRef bober_record(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *name, size_t n, uint64_t bits,
+	LLVMMetadataRef *members, size_t count, const char *id, size_t len, const char *key, size_t size);
+LLVMMetadataRef bober_alias(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *name, size_t n,
+	LLVMMetadataRef type, const char *key, size_t size);
+
+/// DW_TAG_variant_part of a Bober union, with discriminant and payload offsets in bytes.
+LLVMMetadataRef bober_variants(LLVMDIBuilderRef di, LLVMMetadataRef file, LLVMMetadataRef tag, unsigned at,
+	LLVMMetadataRef *types, int64_t *values, int32_t *offsets, size_t count);
 
 #ifdef __cplusplus
 }

@@ -2083,6 +2083,19 @@ void *bober_compile_unit(void *di, void *file, const char *producer, size_t n) {
   return LLVMDIBuilderCreateCompileUnit(di, 1, file, producer, n, 0, "", 0, 0, "", 0, 1, 0, 0, 0, "", 0, "", 0);
 }
 void *bober_reference(void *di, void *to) { return LLVMDIBuilderCreateReferenceType(di, 0x10, to); }
+// Bootstrap debug types need neither the debugger's type keys nor variant parts.
+void *LLVMDIBuilderCreateStructType(void *, void *, const char *, size_t, void *, unsigned, uint64_t, unsigned,
+                                   unsigned, void *, void **, unsigned, unsigned, void *, const char *, size_t);
+void *LLVMDIBuilderCreateTypedef(void *, void *, const char *, size_t, void *, unsigned, void *, unsigned);
+void *bober_record(void *di, void *file, const char *name, size_t n, uint64_t bits, void **members, size_t count,
+                   const char *id, size_t len, const char *key, size_t size) {
+  return LLVMDIBuilderCreateStructType(di, file, name, n, file, 0, bits, 0, 0, 0, members, count, 0, 0, id, len);
+}
+void *bober_alias(void *di, void *file, const char *name, size_t n, void *type, const char *key, size_t size) {
+  return LLVMDIBuilderCreateTypedef(di, type, name, n, file, 0, file, 0);
+}
+void *bober_variants(void *di, void *file, void *tag, unsigned at, void **types, int64_t *values, int32_t *offsets,
+                     size_t count) { return 0; }
 void bober_relocated(void *m) {}
 
 int main(int argc, char **argv) {

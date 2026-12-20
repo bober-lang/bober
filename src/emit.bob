@@ -256,6 +256,8 @@ class Emitter {
 	private structs = new HashMap[i32, IrType]()
 	private shapes = new HashMap[i32, [i32, i32, i32, i32]]()
 	private debugTypes = new HashMap[i32, u64]()
+	private debugRecords = new HashMap[i32, u64]()
+	private debugPacked = new HashMap[i32, u64]()
 	/// The module's string constants, by text and whether a C string, and the function values made.
 	private strs: HashMap[string, Value] | null = null
 	private cstrs: HashMap[string, Value] | null = null
@@ -876,7 +878,12 @@ class Emitter {
 				line = this.src.lineCol(pos)[0]
 			}
 		}
-		b.debugFunction(f, if (debugs) qualified(this.p, this.fnDecl) else "", this.src.sourcePath, line)
+		const first = if (env) 1 else 0
+		const np = params.length - first
+		const describe = debugs && this.facts.phase == "none"
+		const signature = if (describe) this.debugSignature(ret, c, np) else [] as u64[]
+		b.debugFunction(f, if (debugs) qualified(this.p, this.fnDecl) else "", this.src.sourcePath, line,
+			if (debugs) b.debugSignature(signature) else 0)
 		this.enter()
 		// A closure's env: its code and its captures, each copied in or its cell's ref.
 		const caps = c.captures
@@ -889,8 +896,6 @@ class Emitter {
 		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
 			ts.push(if (copied[k]) this.mem(c.locals[caps[k]].type) else this.ref)
 		}
-		const first = if (env) 1 else 0
-		const np = params.length - first
 		this.held = if (this.facts.phase == "learned" && !env) this.heldLocals(c, np, val, this.facts.byValue)
 			else c.locals.map(_ => false)
 		this.newAt = this.newsOf(c, np)
@@ -907,7 +912,7 @@ class Emitter {
 			const p = if (i < np) b.param(f, (i + first) as u32) else 0
 			// Whether the debugger sees it, in its slot, but in a release build, whose optimized code keeps few locals where
 			// one says and LLVM spends much on them.
-			const shown = c.locals[i].name != 0 && this.facts.phase == "none" && debugs
+			const shown = c.locals[i].name != 0 && describe
 			if (i == 0 && np > 0 && params[first] == this.ref && this.inlined(t)) {
 				this.self = p // a constructor's or initializer's this
 				this.locals[i] = p
@@ -939,10 +944,9 @@ class Emitter {
 				cells[i] = cell
 				const l = if (cell) this.fixed(t) else b.alloca(mem, 0)
 				this.locals[i] = l
-				if (shown && !cell) {
-					const declared = if (i < np || setAt[i] < 0) line else this.src.lineCol(setAt[i])[0]
-					b.debugLocal(this.p.strings[c.locals[i].name], l, this.debugOf(t), declared,
-						if (i < np) (i + 1) as u32 else 0)
+				if (shown && !cell && i >= np) {
+					const declared = if (setAt[i] < 0) line else this.src.lineCol(setAt[i])[0]
+					b.debugLocal(this.p.strings[c.locals[i].name], l, this.debugOf(t), declared, 0)
 				}
 				if (i >= np) {
 					if (sets[i] < 0) {
@@ -971,6 +975,12 @@ class Emitter {
 				if (i < np && params[i + first] == mem) {
 					this.readable(p, l, t)
 				}
+			}
+			// LLVM emits a definition's formal parameters from variable records. Preserve the type even
+			// for a parameter whose cell or unnamed value has no debugger location.
+			if (describe && i < np) {
+				const at = if (shown && !cells[i]) this.locals[i] else 0
+				b.debugLocal(this.p.strings[c.locals[i].name], at, signature[i + 1], line, (i + 1) as u32)
 			}
 		}
 		this.cells = cells
@@ -4872,46 +4882,81 @@ class Emitter {
 		return put(this.structs, n, if (this.b.bytes(s) == 0) this.b.struct([...fields, this.b.int(8)]) else s)
 	}
 
-	/// The debugger's type of a value of t as a frame holds it (mem), named as the checker shows t, of
-	/// - a class, tuple or object: a reference to its fields;
-	/// - an array: a reference to its length, capacity and data;
-	/// - a thin union: its member's;
-	/// - a number or bool: itself;
-	/// - a string or other union: its words;
-	/// - another: its size alone.
+	/// Parameters start at local 0, including a method's receiver. The closure environment is implicit.
+	/// A defaulted parameter's local holds only its value. Preserve the formal's key for the caller.
+	private debugSignature(ret: i32, c: Code, np: i32): u64[] {
+		const x = this.p.decls[this.fnDecl]
+		const args = if (x.kind == decl.Function) this.p.items(x.type) else [] as i32[]
+		const first = np - args.length
+		const signature = [this.debugResult(ret)]
+		for (const i of 0 ... np - 1) {
+			const t = c.locals[i].type
+			const formal = if (i < first) t else args[i - first]
+			const k = this.p.kind(formal)
+			const dt = this.debugOf(t)
+			signature.push(if (k == kind.Optional || k == kind.Rest)
+				this.b.debugNamed(this.display(t), this.key(formal), dt) else dt)
+		}
+		return signature
+	}
+
+	/// A function returning null returns no machine value. An explicit null in a union still has a type.
+	private debugResult(t: i32): u64 {
+		return if (t == kind.None || this.kindOf(t) == kind.Null) 0 else this.debugOf(t)
+	}
+
+	/// The type a frame holds. The display name can be ambiguous or abbreviated. The key is the same one used
+	/// to name specializations, including the module and world of each named type.
 	private debugOf(t: i32): u64 {
-		const n = this.norm(t)
+		const b = this.b
+		const p = this.p
+		const n = this.own(t)
 		const known = this.debugTypes.get(n)
 		if (known != null) {
 			return known
 		}
-		const b = this.b
-		const p = this.p
-		const k = this.kindOf(n)
+		const k = p.kind(n)
 		const name = this.display(n)
+		if (k == kind.Alias) {
+			return put(this.debugTypes, n, b.debugNamed(name, this.key(n), this.debugOf(p.baseOf(n))))
+		}
 		if (k == kind.Tuple || k == kind.Object || k == kind.Named) {
 			const slots = this.layout(n)
-			const d = b.debugStruct(name, this.struct(n), slots.map(s => p.strings[s.name]), self => {
+			const d = b.debugStruct(name, this.key(n), this.struct(n), slots.map(s => p.strings[s.name]), self => {
 				this.debugTypes.set(n, b.debugPointer(self, true))
-				return slots.map(s => if (s.embed) this.opaque(s.t, this.struct(s.t)) else this.debugStored(s.t))
+				this.debugRecords.set(n, self)
+				return slots.map(s => if (s.embed) this.debugEmbedded(s.t) else this.debugStored(s.t))
 			})
+			this.debugRecords.set(n, d)
 			return put(this.debugTypes, n, b.debugPointer(d, true))
 		}
 		const word = () => this.debugOf(kind.U64)
 		const any = b.debugPointer(0, false)
-		const record = (t: IrType, names: string[], fields: u64[]) => b.debugStruct(name, t, names, _ => fields)
-		const thin = if (k == kind.Union && (this.thin(n) || this.strOrNull(n))) this.other(n) else null
+		const thin = if (k == kind.Union && this.thin(n)) this.other(n) else null
 		// DW_ATE_boolean 0x02, signed 0x05, unsigned 0x07, float 0x04.
-		const d = if (thin != null) b.debugNamed(`${this.display(thin)} | null`, this.debugOf(thin))
+		const d = if (thin != null) b.debugNamed(`${this.display(thin)} | null`, this.key(n), this.debugOf(thin))
 			else if (k == kind.Bool || k == kind.Null) b.debugBasic(name, this.i1, 0x02)
 			else if (kind.isInt(k)) b.debugBasic(name, this.ll(n), if (kind.isSigned(k)) 0x05 else 0x07)
 			else if (k == kind.F32 || k == kind.F64 || k == kind.Float) b.debugBasic(name, this.ll(n), 0x04)
-			else if (k == kind.String) record(this.stringTy, ["head", "bytes", "ref"],
-				[word(), b.debugPointer(this.debugOf(kind.U8), false), any])
-			else if (k == kind.Array) b.debugPointer(record(this.arrayTy, ["length", "capacity", "data"],
-				[this.debugOf(kind.I64), word(), b.debugPointer(this.debugStored(this.elem(n)), false)]), true)
-			else if (k == kind.Union) record(this.unionTy, ["tag", "bits", "ref"], [word(), word(), any])
-			else this.opaque(n, this.mem(n))
+			else if (k == kind.String) b.debugStruct(name, this.key(n), this.stringTy, ["head", "bytes", "ref"],
+				_ => [word(), b.debugPointer(this.debugOf(kind.U8), false), any])
+			else if (k == kind.Array) b.debugPointer(b.debugStruct(name, this.key(n), this.arrayTy,
+				["length", "capacity", "data"], self => {
+					this.debugTypes.set(n, b.debugPointer(self, true))
+					return [this.debugOf(kind.I64), word(), b.debugPointer(this.debugStored(this.elem(n)), false)]
+				}), true)
+			else if (k == kind.Union) this.debugUnion(n, this.strOrNull(n))
+			else if (k == kind.FixedArray) b.debugNamed(name, this.key(n),
+				b.debugArray(this.mem(n), this.debugStored(p.a(n)), p.b(n)))
+			else if (k == kind.Func) b.debugPointer(b.debugStruct(name, this.key(n), b.struct([this.ptr]), ["code"],
+				self => {
+					this.debugTypes.set(n, b.debugPointer(self, true))
+					const sig = b.debugSignature([this.debugResult(p.b(n)), ...p.items(n).map(x => this.debugOf(x))])
+					return [b.debugPointer(sig, false)]
+				}), true)
+			else if (k == kind.Optional) b.debugStruct(name, this.key(n), this.ll(n), ["value", "given"],
+				_ => [this.debugOf(p.a(n)), this.debugOf(kind.Bool)])
+			else b.debugStruct(name, this.key(n), this.mem(n), [], _ => [])
 		this.debugTypes.set(n, d)
 		return d
 	}
@@ -4919,14 +4964,53 @@ class Emitter {
 	/// t as the checker shows it, but … if made of over 256 types, lest a name grow threefold as its parts nest.
 	private display(t: i32): string { return if (this.p.size(t) <= 256) showType(this.p, t) else "…" }
 
-	/// The debugger's type of a value of t as a field or element holds it (stored): a packed union's of its size alone.
-	private debugStored(t: i32): u64 {
-		const words = this.packed(t) && !this.thin(t) && !this.strOrNull(t)
-		return if (words) this.opaque(t, this.stored(t)) else this.debugOf(t)
+	/// An embedded instance has the same fields as the object a reference points to, in place.
+	private debugEmbedded(t: i32): u64 {
+		const n = this.norm(t)
+		this.debugOf(n)
+		return this.debugRecords.get(n)!
 	}
 
-	/// The debugger's type of t held as ir, of its size alone.
-	private opaque(t: i32, ir: IrType): u64 { return this.b.debugStruct(showType(this.p, t), ir, [], _ => []) }
+	/// The debugger's type of t as a field or array element.
+	private debugStored(t: i32): u64 {
+		const n = this.norm(t)
+		if (!this.packed(n) || this.thin(n) || this.strOrNull(n)) {
+			return this.debugOf(t)
+		}
+		return this.debugPacked.get(n) ?? this.debugUnion(n, true)
+	}
+
+	/// Use the same tags and offsets as pack and unionOf. A packed tag occupies one byte, sometimes the high
+	/// byte of a reference. A full union holds numbers in bits and other values in ref, boxing strings.
+	private debugUnion(n: i32, packed: bool): u64 {
+		const b = this.b
+		const ms = this.p.members(n)
+		const ir = if (packed) this.stored(n) else this.unionTy
+		const cache = if (packed) this.debugPacked else this.debugTypes
+		const names = if (packed) [] as string[] else ["tag", "bits", "ref"]
+		const d = b.debugStruct(this.display(n), this.key(n), ir, names, self => {
+			cache.set(n, self)
+			const tag = this.debugOf(if (packed) kind.U8 else kind.U64)
+			const fields = if (packed) [] as u64[] else [tag, tag, b.debugPointer(0, false)]
+			if (ms.length > 0) {
+				const [at, r] = if (packed) this.shape(n) else [0, 0, 0, 0] as [i32, i32, i32, i32]
+				const types: u64[] = []
+				const values: i64[] = []
+				const offsets: i32[] = []
+				for (const i of 0 ... ms.length - 1) {
+					const m = ms[i]
+					const k = this.kindOf(m)
+					const t = this.debugOf(m)
+					types.push(if (!packed && (k == kind.String || k == kind.FixedArray)) b.debugPointer(t, true) else t)
+					values.push(if (packed) this.tagByte(n, i) else this.id(this.own(m)))
+					offsets.push(if (packed) this.placed(r, m) else if (isNumber(k)) 8 else 16)
+				}
+				fields.push(b.debugVariants(tag, at, types, values, offsets))
+			}
+			return fields
+		})
+		return put(cache, n, d)
+	}
 
 	/// The size of an element of array type t, an i64 constant.
 	private sizeOf(t: i32): Value { return this.b.sizeOf(this.stored(t)) }
