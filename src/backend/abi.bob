@@ -40,15 +40,19 @@ function float(b: Backend, size: i32): Held {
 
 /// The type an aggregate crosses a call as, in registers, or 0 when it goes through memory. On x86-64, as
 /// System V has it, each eightbyte is a float or a double if it holds floats alone, else an integer, and an
-/// empty aggregate is an empty struct, which takes no register. On arm64, an array of its floats if it is
-/// made of at most four of one float type, else one or two i64 up to 16 bytes, or an i128 if 16-aligned.
+/// empty aggregate is an empty struct, which takes no register. A long double alone returns in st(0).
+/// On arm64, an array of its floats if it is made of at most four of one float type, else one or two i64
+/// up to 16 bytes, or an i128 if 16-aligned.
 function coerce(b: Backend, t: Type): Held {
 	if (arch == "x86_64") {
-		const sse = eightbytes(t)
+		const classes = eightbytes(t)
+		if (classes.at(0) == "x87") {
+			return b.f80()
+		}
 		const parts: Held[] = []
-		for (const k of 0 ... sse.length - 1) {
+		for (const k of 0 ... classes.length - 1) {
 			const n = min(8, t.size - 8 * k)
-			parts.push(if (!sse[k]) b.int((n * 8) as u32) else if (n > 4) b.f64() else b.f32())
+			parts.push(if (classes[k] == "int") b.int((n * 8) as u32) else if (n > 4) b.f64() else b.f32())
 		}
 		return if (parts.length == 1) parts[0] else if (parts.length > 0 || t.size == 0) b.struct(parts) else 0
 	}
@@ -62,8 +66,8 @@ function coerce(b: Backend, t: Type): Held {
 		else b.int(64)
 }
 
-/// Whether an aggregate goes through memory: as an argument, the address of a copy, which on x86-64 the
-/// call copies to the stack (byval); as a result, an sret pointer to where it goes.
+/// Whether an aggregate returns through an sret pointer. On arm64 the same aggregates are also passed
+/// by address. On x86-64 inMemoryParams decides which arguments go on the stack (byval).
 function inMemory(t: Type): bool {
 	if (arch == "x86_64") {
 		return t instanceof Record && t.size > 0 && eightbytes(t).length == 0
@@ -75,66 +79,108 @@ function inMemory(t: Type): bool {
 /// For each parameter of ft, whether it goes through memory; on x86-64 also an aggregate that would go in
 /// registers, but not in those the parameters before it leave of the six general and eight float ones.
 function inMemoryParams(ft: Fn): bool[] {
+	if (arch != "x86_64") {
+		return ft.params.map(p => inMemory(p[0]))
+	}
 	let gp = if (inMemory(ft.result)) 5 else 6
 	let fp = 8
 	const memory: bool[] = []
 	for (const [t] of ft.params) {
-		const [ints, sses] = registers(t)
-		const fits = arch != "x86_64" || ints <= gp && sses <= fp
+		const classes = argumentBytes(t)
+		const [ints, sses] = registers(classes)
+		const fits = ints <= gp && sses <= fp
 		if (fits) {
 			gp -= ints
 			fp -= sses
 		}
-		memory.push(inMemory(t) || t instanceof Record && !fits)
+		memory.push(t instanceof Record && (!fits || t.size > 0 && classes.length == 0))
 	}
 	return memory
 }
 
-/// The general and float registers t takes on x86-64, one for each of its eightbytes.
-function registers(t: Type): [i32, i32] {
-	const sse = eightbytes(t)
+/// The general and float registers an x86-64 argument takes, one for each of its eightbytes.
+function registers(classes: Eightbyte[]): [i32, i32] {
 	let n = 0
-	for (const s of sse) {
-		n += if (s) 1 else 0
+	for (const c of classes) {
+		n += if (c == "int") 1 else 0
 	}
-	return [sse.length - n, n]
+	return [n, classes.length - n]
 }
 
-/// For each eightbyte of t, whether System V's x86-64 convention classes it SSE, holding floats alone,
-/// rather than INTEGER; none if t goes in memory, being over 16 bytes or holding a member off its alignment.
-function eightbytes(t: Type): bool[] {
-	const sse: bool[] = []
-	for (const k of 0 ... (t.size + 7) / 8 - 1) {
-		sse.push(true)
-	}
-	return if (t.size <= 16 && classify(t, 0, sse)) sse else []
+type Eightbyte = "empty" | "int" | "sse" | "x87" | "x87up" | "memory"
+
+/// An X87/X87UP pair returns in st(0) but goes on the stack as an argument, even a variadic one.
+function argumentBytes(t: Type): Eightbyte[] {
+	const classes = eightbytes(t)
+	return if (classes.at(0) == "x87") [] else classes
 }
 
-/// Marks the eightbytes of sse that t, at off in them, holds anything but floats in; false if it is not
-/// aligned there, or is a long double, which goes in memory: System V returns a struct of one in x87's st0,
-/// which bobcc does not, returning it through sret.
-function classify(t: Type, off: i32, sse: bool[]): bool {
-	if (off % t.align != 0 || t.kind == "float" && t.size == 16) {
-		return false
+/// The register classes of t on System V x86-64, none if it goes in memory.
+function eightbytes(t: Type): Eightbyte[] {
+	if (t.size == 0 || t.size > 16) {
+		return []
 	}
+	const [lo, hi] = classify(t, 0)
+	if (lo == "memory") {
+		return []
+	}
+	return if (t.size <= 8) [lo] else [lo, hi]
+}
+
+/// Merges overlapping members of one eightbyte. INTEGER overrides even X87, but SSE and X87 cannot mix.
+function merge(a: Eightbyte, b: Eightbyte): Eightbyte {
+	if (a == b || b == "empty") {
+		return a
+	}
+	if (a == "empty") {
+		return b
+	}
+	if (a == "memory" || b == "memory") {
+		return "memory"
+	}
+	return if (a == "int" || b == "int") "int" else "memory"
+}
+
+/// The eightbytes occupied by a scalar or bitfield, counting bits from the start of the aggregate.
+function occupied(c: Eightbyte, bit: i32, width: i32): [Eightbyte, Eightbyte] {
+	return [if (bit < 64) c else "empty", if (bit + width > 64) c else "empty"]
+}
+
+/// The two eightbytes of t at off, merging each member only once it has been classified in its own right.
+function classify(t: Type, off: i32): [Eightbyte, Eightbyte] {
+	if (off % t.align != 0) {
+		return ["memory", "memory"]
+	}
+	let lo: Eightbyte = "empty"
+	let hi: Eightbyte = "empty"
 	if (t instanceof Arr) {
 		for (const k of 0 ... (t.len ?? 0) - 1) {
-			if (!classify(t.base, off + k * t.base.size, sse)) {
-				return false
-			}
+			const [a, b] = classify(t.base, off + k * t.base.size)
+			lo = merge(lo, a)
+			hi = merge(hi, b)
 		}
 	} else if (t instanceof Record) {
 		for (const f of t.fields ?? []) {
-			if (!classify(f.ty, off + f.off, sse)) {
-				return false
+			if (f.width == 0) { continue }
+			// A record with a flexible array member always goes through memory.
+			if (f.ty instanceof Arr && f.ty.len == null) {
+				return ["memory", "memory"]
 			}
+			const at = off + f.off
+			const [a, b] = if (f.width > 0) occupied("int", at * 8 + f.shift, f.width) else classify(f.ty, at)
+			lo = merge(lo, a)
+			hi = merge(hi, b)
 		}
-	} else if (t.kind != "float") {
-		for (const k of off / 8 ... (off + t.size - 1) / 8) {
-			sse[k] = false
-		}
+	} else if (t.kind == "float" && t.size == 16) {
+		return ["x87", "x87up"]
+	} else {
+		return occupied(if (t.kind == "float") "sse" else "int", off * 8, t.size * 8)
 	}
-	return true
+	// A union member can override one half of a long double and leave the other without its partner.
+	if (hi == "memory" || (lo == "x87") != (hi == "x87up")) {
+		return ["memory", "memory"]
+	}
+	return [lo, hi]
 }
 
 /// The attribute extending a parameter or result narrower than 32 bits, else "".
@@ -180,7 +226,10 @@ export function attrs(b: Backend, f: Value, ft: Fn) {
 		if (ext(t) != "") {
 			b.attr(f, k, ext(t), 0)
 		} else if (arch == "x86_64" && memory[i]) {
-			b.attr(f, k, "byval", held(b, t))
+			// Byval takes its stack alignment from the type. The usual byte array loses a long double's
+			// 16-byte alignment after an odd number of stack slots.
+			const layout = if (t.align == 16) b.array(b.f80(), (t.size / 16) as u64) else held(b, t)
+			b.attr(f, k, "byval", layout)
 		}
 	}
 }
@@ -291,8 +340,8 @@ function vaAggregate(b: Backend, f: Frame, list: Value, t: Type): Value {
 	const int32 = b.int(32)
 	const int64 = b.int(64)
 	const at = (off: i32) => b.gep(byte, list, [b.constInt(int64, off)])
-	const sse = eightbytes(t)
-	const [gp, fp] = registers(t)
+	const classes = argumentBytes(t)
+	const [gp, fp] = registers(classes)
 	const tmp = f.alloca(t, 0)
 	const regs = f.label()
 	const stack = f.label()
@@ -301,11 +350,11 @@ function vaAggregate(b: Backend, f: Frame, list: Value, t: Type): Value {
 	const offsets = [b.load(int32, at(0), false), b.load(int32, at(4), false)]
 	const fits = b.binary("and", b.icmp("ule", offsets[0], b.constInt(int32, 48 - 8 * gp)),
 		b.icmp("ule", offsets[1], b.constInt(int32, 176 - 16 * fp)))
-	b.condBr(if (sse.length == 0) b.constInt(b.int(1), 0) else fits, regs, stack)
+	b.condBr(if (classes.length == 0) b.constInt(b.int(1), 0) else fits, regs, stack)
 	b.at(regs)
 	const save = b.load(b.ptr(), at(16), false)
-	for (const k of 0 ... sse.length - 1) {
-		const c = if (sse[k]) 1 else 0
+	for (const k of 0 ... classes.length - 1) {
+		const c = if (classes[k] != "int") 1 else 0
 		const dst = b.gep(byte, tmp, [b.constInt(int64, 8 * k)])
 		b.copy(dst, b.gep(byte, save, [b.cast("zext", offsets[c], int64)]), min(8, t.size - 8 * k))
 		offsets[c] = b.binary("add", offsets[c], b.constInt(int32, 8 + 8 * c))
