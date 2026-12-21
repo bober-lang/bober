@@ -56,6 +56,9 @@ import { BinaryenAddDataSegment, BinaryenAddFloat32, BinaryenAddFloat64, Binarye
 	TypeBuilderGetTempTupleType, TypeBuilderGrow, TypeBuilderSetArrayType, TypeBuilderSetSignatureType,
 	TypeBuilderSetStructType } from "binaryen-c.h"
 
+/// V8’s operand limit for array.new_fixed.
+const maxFixed = 10000
+
 /// Translates p, monomorphized for its module main, into the module at path, validated and optimized, whose export
 /// start runs main, or with tests its tests, and gives the exit status.
 export function wasm(p: Program, main: i32, tests: bool, path: string) throws CompileError {
@@ -125,7 +128,7 @@ class Wasm {
 	private made = new HashMap[string, bool]()
 	/// The global of each string literal, and passive data segment of each ConstBlob StrId.
 	private strs = new HashMap[string, string]()
-	/// The array.init_data of each, which the module's start function runs.
+	/// String data and global zero initializers that the module's start function runs.
 	private fills: u64[] = []
 	private blobs = new HashMap[i32, string]()
 	private norms = new HashMap[i32, i32]()
@@ -245,7 +248,17 @@ class Wasm {
 			}
 		} else if (x.kind == decl.Var) {
 			this.made.set(this.fn(d), true)
-			BinaryenAddGlobal(this.m, this.fn(d), this.val(x.type), true, this.zero(x.type))
+			// A global's initializer must be constant. Run any loops that build its zero before module inits.
+			this.begin([], x.module)
+			const z = this.zero(x.type)
+			const vt = this.val(x.type)
+			BinaryenAddGlobal(this.m, this.fn(d), vt, true, if (this.out.length == 0) z else this.nullOf(vt))
+			if (this.out.length > 0) {
+				const name = `${this.fn(d)}:zero`
+				this.emit(BinaryenGlobalSet(this.m, this.fn(d), z))
+				this.finish(name, this.none)
+				this.fills.push(BinaryenCall(this.m, name, [], 0, this.none))
+			}
 			if (code != null) {
 				this.define(this.initName(d), d, code, [], x.type, false)
 			}
@@ -483,7 +496,7 @@ class Wasm {
 				this.locals[i] = this.spill(BinaryenStructGet(this.m, capAt[i] as u32, all, cell, false), cell)
 				continue
 			}
-			let x = this.zero(t)
+			let x: u64
 			if (i < ps.length) {
 				x = this.put({ l: w, t: t }, t)
 				w++
@@ -491,6 +504,8 @@ class Wasm {
 					this.given[i] = w
 					w++
 				}
+			} else {
+				x = this.zero(t)
 			}
 			this.locals[i] = if (cells[i]) this.spill(BinaryenStructNew(this.m, [x], 1, this.cellHeap(vt)), cell)
 				else this.spill(x, vt)
@@ -635,8 +650,18 @@ class Wasm {
 					this.check(BinaryenBinary(this.m, BinaryenGeSInt32(), this.length(arr), this.i32c(n)),
 						"array pattern longer than array")
 				}
-			case op.Array, op.Object: this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
-			case op.Init: {} // made at its op, as struct.new and array.new_fixed take all the values
+			case op.Init:
+				// For large fixed literals keep just the array on the stack, not all the operands.
+				if (c.c(i) > maxFixed && this.kindOf(n) == kind.FixedArray) {
+					const v = this.pop()
+					const r = if (c.b(i) == 0) this.newFixed(this.norm(n)) else this.pop()
+					this.emit(BinaryenArraySet(this.m, this.get(r), this.i32c(c.b(i)), this.put(v, p.a(r.t))))
+					this.stack.push(r)
+				}
+			case op.Array, op.Object:
+				if (!(c.b(i) > maxFixed && this.kindOf(n) == kind.FixedArray && i > 0 && c.ops[i - 1] == op.Init)) {
+					this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
+				}
 			case op.New: this.make(n)
 			case op.Closure:
 				const ls = c.items(c.c(i)).map(l => this.locals[l])
@@ -1331,11 +1356,11 @@ class Wasm {
 	/// A copy of x, a T[n] of type n, as deep as its elements are T[n]s too.
 	private copied(x: u64, n: i32): u64 {
 		const e = this.norm(this.p.a(n))
-		const len = () => this.i32c(this.p.b(n))
 		const from: V = { l: this.spill(x, this.val(n)), t: n }
-		const to: V = { l: this.spill(BinaryenArrayNew(this.m, this.heap(n), len(), 0), this.val(n)), t: n }
+		const to = this.newFixed(n)
 		if (this.p.kind(e) != kind.FixedArray) {
-			this.emit(BinaryenArrayCopy(this.m, this.get(to), this.i32c(0), this.get(from), this.i32c(0), len()))
+			this.emit(BinaryenArrayCopy(this.m, this.get(to), this.i32c(0), this.get(from), this.i32c(0),
+				this.length(from)))
 		} else {
 			const at: V = { l: this.spill(this.i32c(0), this.i32), t: kind.I32 }
 			this.forEach(from, y => {
@@ -1513,6 +1538,12 @@ class Wasm {
 
 	private newData(e: i32, n: u64): u64 { return BinaryenArrayNew(this.m, this.dataHeap(e), n, 0) }
 
+	/// A fixed array of type n whose caller sets each element.
+	private newFixed(n: i32): V {
+		const x = BinaryenArrayNew(this.m, this.heap(n), this.i32c(this.p.b(n)), 0)
+		return { l: this.spill(x, this.val(n)), t: n }
+	}
+
 	/// An array, tuple, fixed array or object of type t of the values; a spread's elements appended, or its fields copied.
 	private array(t: i32, vs: V[], spreads: i32[]) {
 		const p = this.p
@@ -1539,8 +1570,16 @@ class Wasm {
 			}
 			this.stack.push(r)
 		} else if (k == kind.FixedArray && spreads.length == 0) {
-			const xs = vs.map(v => this.put(v, p.a(n)))
-			this.push(BinaryenArrayNewFixed(this.m, this.heap(n), xs, xs.length as u32), n)
+			if (vs.length <= maxFixed) {
+				const xs = vs.map(v => this.put(v, p.a(n)))
+				this.push(BinaryenArrayNewFixed(this.m, this.heap(n), xs, xs.length as u32), n)
+			} else {
+				const r = this.newFixed(n)
+				for (const i of 0 ... vs.length - 1) {
+					this.emit(BinaryenArraySet(this.m, this.get(r), this.i32c(i), this.put(vs[i], p.a(n))))
+				}
+				this.stack.push(r)
+			}
 		} else {
 			const slots = this.layout(n)
 			const r: V = { l: this.spill(this.blank(n), this.val(n)), t: n }
@@ -2204,7 +2243,7 @@ class Wasm {
 		return slots
 	}
 
-	/// The zero value of t ([Variables]), a constant.
+	/// The zero value of t ([Variables]), a constant unless it needs a loop.
 	private zero(t: i32): u64 {
 		const p = this.p
 		const n = this.bare(t)
@@ -2225,11 +2264,22 @@ class Wasm {
 			const e = p.a(n)
 			const ek = this.kindOf(e)
 			if (ek == kind.Tuple || ek == kind.Object || ek == kind.FixedArray) {
-				const xs: u64[] = []
-				for (const _ of 1 ... p.b(n)) {
-					xs.push(this.zero(e)) // each its own
+				// Each element needs its own zero. A loop per dimension keeps nested arrays compact.
+				if (p.b(n) <= 1) {
+					return BinaryenArrayNew(this.m, this.heap(n), this.i32c(p.b(n)),
+						if (p.b(n) == 0) 0 else this.zero(e))
 				}
-				return BinaryenArrayNewFixed(this.m, this.heap(n), xs, xs.length as u32)
+				const r = this.newFixed(n)
+				const at: V = { l: this.spill(this.i32c(0), this.i32), t: kind.I32 }
+				const head = this.label()
+				const body = this.nested(() => {
+					this.emit(BinaryenArraySet(this.m, this.get(r), this.get(at), this.zero(e)))
+					this.emit(this.increment(at))
+					this.emit(BinaryenBreak(this.m, head,
+						BinaryenBinary(this.m, BinaryenLtUInt32(), this.get(at), this.length(r)), 0))
+				})
+				this.emit(BinaryenLoop(this.m, head, body))
+				return this.get(r)
 			}
 			return BinaryenArrayNew(this.m, this.heap(n), this.i32c(p.b(n)),
 				if (ek == kind.String || ek == kind.Union) this.zero(e) else 0)
