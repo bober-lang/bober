@@ -180,9 +180,7 @@ static void altStack(void) {
   sigaltstack(&(stack_t){.ss_sp = alt, .ss_size = sizeof alt}, 0);
 }
 
-static void unhold(void);
 static void fault(int sig, siginfo_t *info, void *c) {
-  unhold();  // held only outside a test, where a fault ends the process
   uintptr_t sp = SP((ucontext_t *)c), at = (uintptr_t)info->si_addr;
   if (bober_frozen((void *)at)) {
     const char *what = "trap: cannot write frozen value";
@@ -369,43 +367,49 @@ _Unwind_Reason_Code bober_personality(int version, _Unwind_Action actions, uint6
   return _URC_CONTINUE_UNWIND;
 }
 
-/// In tests, the pool of tokens of the processes that run them, read from its first socket and given back to its second:
-/// a process takes one to run, and gives it back as it exits, or its parent does if it could not.
-static int jobs[2];
+/// Each process doing work locks one byte of a shared temporary file. POSIX drops its locks even on SIGKILL
+/// and does not inherit them on fork, so neither a test nor a helper loses its job if its parent dies.
+static int jobs, limit, slot = -1;
 
-/// Makes a pool of n tokens into fd, or with n < 1 of the processors, but one where CI is not set, at least one: how
-/// many.
-static long pool(int *fd, long n) {
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) fputs("cannot make the pool of test processes\n", stderr), exit(1);
+static int pool(int *fd, int n) {
   if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN) - !getenv("CI");
-  if (n < 1) n = 1;
-  for (long i = 0; i < n; i++) put(fd[1], "+", 1);
-  return n;
+  FILE *f = tmpfile();
+  if (!f || (*fd = dup(fileno(f))) < 0) bober_trap("cannot make the pool of test processes", 0, -1);
+  fclose(f);
+  return n > 0 ? n : 1;
 }
 
 int32_t bober_jobs(int32_t n) {
-  int fd[2];
+  int fd;
   char s[32];
-  n = pool(fd, n), snprintf(s, sizeof s, "%d %d", fd[0], fd[1]), setenv("BOBER_JOBS", s, 1);
+  n = pool(&fd, n), snprintf(s, sizeof s, "locks %d %d", fd, n), setenv("BOBER_JOBS", s, 1);
   return n;
 }
 
-/// Takes a token of the pool, waiting for one if wait: whether it did.
-static bool take(bool wait) {
-  char t;
-  long n;
-  while ((n = recv(jobs[0], &t, 1, wait ? 0 : MSG_DONTWAIT)) < 0 && errno == EINTR) {}
-  return n == 1;
+/// Whether a job is free, taking it if requested. F_GETLK ignores the caller's own lock.
+static bool available(bool take) {
+  for (int i = 0; i < limit; i++) {
+    if (i == slot) continue;
+    struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = i, .l_len = 1};
+    int r;
+    while ((r = fcntl(jobs, take ? F_SETLK : F_GETLK, &l)) < 0 && errno == EINTR) {}
+    if (r < 0) {
+      if (take && (errno == EAGAIN || errno == EACCES)) continue;
+      bober_trap("cannot lock a test job", 0, -1);
+    }
+    if (take) slot = i;
+    if (take || l.l_type == F_UNLCK) return true;
+  }
+  return false;
 }
 
-static void give(void) { put(jobs[1], "+", 1); }
-
-/// Whether this process holds the token it took to initialize its module, which its first test then runs by.
-static bool held;
-
-/// Gives back the token held if no test ran by it, as the process ends.
-static void unhold(void) {
-  if (held) held = false, give();
+/// Wait for any slot. Blocking on a particular byte could leave other slots idle.
+static void take(void) {
+  int delay = 100;
+  while (!available(true)) {
+    usleep(delay);
+    if (delay < 10000) delay *= 2;
+  }
 }
 
 /// Where the tag, bits and ref of what a landing pad caught are.
@@ -427,8 +431,9 @@ void bober_start(int argc, char **argv, int32_t tested) {
     explain_cache = getenv("BOBER_EXPLAIN_CACHE") != 0;
     unsetenv("BOBER_EXPLAIN_CACHE");
     const char *j = getenv("BOBER_JOBS");
-    if (!j || sscanf(j, "%d %d", jobs, jobs + 1) != 2) pool(jobs, 0);
-    held = take(true), atexit(unhold);
+    // Older drivers bound concurrent files but use a socket pool. Run one test at a time per file there.
+    if (!j || sscanf(j, "locks %d %d", &jobs, &limit) != 2 || limit < 1) limit = pool(&jobs, j ? 1 : 0);
+    take();
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN");  // not for the programs tests run
   } else entropy(&seed, sizeof seed);
   home = getenv("BOBER_HOME") ? strdup(getenv("BOBER_HOME")) : 0;
@@ -546,12 +551,16 @@ int32_t bober_claim(void) {
   if (level->up != &all) return true;
   long i = next++;
   if (i >= to) {
-    if (!helper && !alone && nhelpers < 64 && take(false)) {
+    if (!helper && !alone && nhelpers < 64 && available(false)) {
       FILE *res = threads() == 1 && bober_io_can_fork() ? tmpfile() : 0;
       pid_t pid = res ? (fflush(0), fork()) : -1;
-      if (pid < 0) give(), res && fclose(res);
-      else if (!pid) helper = true, saved[0] = fileno(res), forked();
-      else helpers[nhelpers].pid = pid, helpers[nhelpers++].res = res;
+      if (pid < 0) res && fclose(res);
+      else if (!pid) {
+        slot = -1;
+        // Another process may have taken the job since the check. A helper must never wait for its parent.
+        if (!available(true)) put(fileno(res), "0", 2), _exit(0);
+        helper = true, saved[0] = fileno(res), forked();
+      } else helpers[nhelpers].pid = pid, helpers[nhelpers++].res = res;
     }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -592,7 +601,7 @@ static void run(const char *name, void (*f)(void *), void *env) {
   if (helper && level == &all) {
     char result[] = {all.failed ? '1' : '0', bober_tainted};
     put(saved[0], result, 2);
-    put(saved[0], bober_reads, bober_nreads), give(), _exit(0);
+    put(saved[0], bober_reads, bober_nreads), _exit(0);
   }
   flush();
 }
@@ -612,7 +621,7 @@ static bool helped(void) {
     long n;
     while (waitpid(helpers[i].pid, &status, 0) < 0 && errno == EINTR) {}
     char *r = slurp(helpers[i].res, &n);
-    if (n < 2) give(), failed = true;
+    if (n < 2) failed = true;
     else {
       failed |= r[0] == '1';
       if (!bober_tainted) bober_tainted = r[1];
@@ -648,8 +657,19 @@ static void spawn(Child *c) {
   c->out = tmpfile(), c->res = tmpfile();
   if (!c->out || !c->res) bober_trap("cannot make a test's files", 0, -1);
   fflush(0);
-  if ((c->pid = fork()) < 0) bober_trap("cannot fork a test", 0, -1);
-  if (c->pid) return;
+  // Wait for this child's lock (or exit) before considering another fork for the same free slot.
+  int ready[2];
+  if (pipe(ready) || (c->pid = fork()) < 0) bober_trap("cannot fork a test", 0, -1);
+  if (c->pid) {
+    close(ready[1]);
+    char ch;
+    while (read(ready[0], &ch, 1) < 0 && errno == EINTR) {}
+    close(ready[0]);
+    return;
+  }
+  close(ready[0]);
+  take();
+  close(ready[1]);
   forked();
   seed = STONEWALL, testFile = c->file, testAt = -1, bober_nreads = 0, alone = c->alone;
   all.n = sent = 0, all.failed = false;  // reap's, of tests before or of a test run again
@@ -662,7 +682,6 @@ static void spawn(Child *c) {
   bool redo = helped() || nhelpers && all.failed;
   char result[] = {'\n', redo ? 'r' : bober_tainted};
   put(saved[0], result, 2), put(saved[0], bober_reads, bober_nreads);
-  if (!redo) give();  // a redo's its own
   _exit(all.failed);
 }
 
@@ -683,17 +702,18 @@ static void paths(Level *l, const char *p, long n, int tainted) {
   raw(l, "]");
 }
 
-/// Waits for a child to exit, child i if i >= 0, else any, if wait, and takes its entry, its taint and the files it read,
+/// Reaps any exited child, waiting for one if wait, and takes its entry, its taint and the files it read,
 /// or if it exited without its entry, the end of its output and how it exited, as tainted; or runs it again if it asks
 /// to: whether it reaped one.
-static bool reap(int i, bool wait) {
+static bool reap(bool wait) {
   int status;
   pid_t pid;
-  while ((pid = waitpid(i < 0 ? -1 : children[i].pid, &status, wait ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
+  while ((pid = waitpid(-1, &status, wait ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
   if (!pid) return false;
   if (pid < 0) bober_trap("cannot wait for a test", 0, -1);
   Child *c = children;
-  while (c->pid != pid) c++;
+  while (c < children + nchildren && c->pid != pid) c++;
+  if (c == children + nchildren) return true;  // a process started in initialization, with no test job
   long n;
   char *r = slurp(c->res, &n), *nl = n > 0 ? memchr(r, '\n', n) : 0;
   if (nl && nl + 1 < r + n && WIFEXITED(status) && nl[1] == 'r') {
@@ -708,9 +728,10 @@ static bool reap(int i, bool wait) {
     snprintf(how, sizeof how, WIFEXITED(status) ? "exit %d" : "signal %d",
              WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
     key(&c->entry, c->name), raw(&c->entry, "\""), tail(&c->entry, fileno(c->out), 0);
-    raw(&c->entry, how), raw(&c->entry, "\""), raw(&c->reads, "null"), all.failed = true, give();
+    raw(&c->entry, how), raw(&c->entry, "\""), raw(&c->reads, "null"), all.failed = true;
   }
-  free(r), fclose(c->out), fclose(c->res), c->pid = 0, running--;
+  free(r), fclose(c->out), fclose(c->res), c->pid = 0;
+  running--;
   return true;
 }
 
@@ -722,9 +743,15 @@ void bober_test(const char *name, const char *file, void (*f)(void)) {
   Child c = {0, name, file, f};
   if (action == 'p') key(&c.entry, name), raw(&c.entry, "\"ok\"");
   else {
-    while (running && reap(-1, false)) {}
-    while (!held && !take(!running)) reap(-1, true);
-    held = false;
+    if (slot >= 0) {  // initialization is over; each test takes its own job
+      struct flock l = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = slot, .l_len = 1};
+      while (fcntl(jobs, F_SETLK, &l)) {
+        if (errno != EINTR) bober_trap("cannot release a test job", 0, -1);
+      }
+      slot = -1;
+    }
+    while (running && reap(false)) {}
+    while (running && !available(false)) reap(true);
     spawn(&c), running++;
   }
   children = bober_realloc(children, ++nchildren * sizeof *children);
@@ -739,9 +766,9 @@ void bober_mark(int32_t at) { testAt = at; }
 /// read, a JSON object of arrays, null if tainted or crashed, or the taint reason with -explain-cache, and a line of
 /// those the module's initialization read, which each depends on too; whether one failed.
 int32_t bober_tested(void) {
+  while (running) reap(true);
   Level reads = {0};
   for (int i = 0; i < nchildren; i++) {
-    while (children[i].pid) reap(i, true);
     raw(&all, i ? "," : ""), add(&all, children[i].entry.kids, children[i].entry.n, false);
     Level *r = &children[i].reads;
     if (r->n) key(&reads, children[i].name), add(&reads, r->kids, r->n, false);
