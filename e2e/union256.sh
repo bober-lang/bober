@@ -1,8 +1,12 @@
-# A union of more than 256 classes, which a tag byte does not tell apart, holds each at every level.
+# At 256 members every tag byte is valid. At 257 the union no longer fits the packed layout.
 i=0
 names=
 news=
 while [ $i -le 256 ]; do
+	if [ "$i" = 256 ]; then
+		packed=$names
+		values=$news
+	fi
 	echo "class C$i { n(): i32 { return $i } }"
 	names="$names${names:+ | }C$i"
 	news="$news${news:+, }new C$i()"
@@ -16,8 +20,12 @@ class Held[T] {
 	constructor(v: T) { this.v = v }
 }
 function main() {
+	const ys: ($packed)[] = [$values]
 	const xs: ($names)[] = [$news]
 	let wrong = 0
+	for (const i of 0 ... 255) {
+		wrong += if (ys[i].n() == i) 0 else 1
+	}
 	for (const i of 0 ... 256) {
 		const x: N = new Held[$names](xs[i]).v
 		wrong += if (x.n() == i) 0 else 1
