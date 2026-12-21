@@ -317,9 +317,9 @@ export class Instances {
 	/// Whether t is held as a union of what is converted to it: an interface or object type.
 	abstract(t: i32): bool { return this.nominal(t) == decl.Interface || this.p.kind(t) == kind.Object }
 
-	/// The member of class or interface t named name, a Str, or -1; but a generic method.
+	/// The instance member of class or interface t named name, a Str, or -1; but a generic method.
 	member(t: i32, name: i32): i32 {
-		const m = if (this.p.kind(t) == kind.Named) this.p.member(this.p.a(t), name) else -1
+		const m = instanceMember(this.p, t, name)
 		return if (m < 0 || this.p.decls[m].params.length > 0) -1 else m
 	}
 
@@ -451,6 +451,16 @@ export class Instances {
 		return u
 	}
 
+	/// Records that the current instance depends on a value or reflected signature folded into its code.
+	took(d: i32) {
+		const folded = this.p.folded.get(this.cur)
+		if (folded == null) {
+			this.p.folded.set(this.cur, [d])
+		} else if (!folded.includes(d)) {
+			folded.push(d)
+		}
+	}
+
 	// Reflection ([Reflection]).
 	/// Member name of Type t.
 	reflect(t: i32, name: string): Known throws CompileError {
@@ -460,8 +470,9 @@ export class Instances {
 		switch (name) {
 			case "kind": return this.str(kindName(p, t))
 			case "name": return this.str(showType(p, t))
+			case "fields": return array(this.members(t, name, t, true))
 			case "declaredFields": return array(this.members(t, "fields"))
-			case "fields", "statics", "methods": return array(this.members(t, name))
+			case "statics", "methods": return array(this.members(t, name))
 			case "doc": return new Known(new Op(op.Str, if (named) p.decls[d].doc else 0))
 			case "tags": return if (named || p.kind(t) == kind.Alias) this.tags(p.a(t), p.b(t)) else array([])
 			case "args":
@@ -525,10 +536,10 @@ export class Instances {
 	}
 
 	/// The fields, statics or methods of t, as reflection gives them: a record of name, type, readonly, doc and tags
-	/// each. An object's or tuple's are fields. A class's or interface's are its own; an interface's also those of
-	/// what it extends, first, and of what it embeds, in its place, but not those its own override, as in fieldOf. A
-	/// method is one dispatched, or an interface's not generic, but a private one. Each's owner is owner, else t.
-	members(t: i32, which: string, owner = -1): Known[] {
+	/// each. An object's or tuple's are fields. With promote a class lists a mixin's fields in its place. An
+	/// interface also lists what it extends first and what it embeds in place, except overrides. Methods exclude
+	/// private and generic ones. Each member's owner is owner, else t.
+	members(t: i32, which: string, owner = -1, promote = false): Known[] {
 		const p = this.p
 		const fs: Known[] = []
 		const k = p.kind(t)
@@ -549,8 +560,12 @@ export class Instances {
 			}
 			case kind.Named:
 				const [d, env] = [p.a(t), p.b(t)]
+				if (of != t) {
+					this.took(d)
+				}
 				const ifc = p.decls[d].kind == decl.Interface
-				const inherited = (f: Known) => p.member(d, f.items![0].op!.a) < 0
+				const earlier: i32[] = []
+				const inherited = (f: Known) => instanceMember(p, t, f.items![0].op!.a) < 0
 				for (const s of if (ifc) p.lists[p.decls[d].supers] else []) {
 					fs.push(...this.members(p.subst(s, env), which, of).filter(inherited))
 				}
@@ -562,6 +577,16 @@ export class Instances {
 						&& (dispatched(p, m) || ifc && x.kind == decl.Function && x.params.length == 0)
 					if (ifc && embedded(p, m)) {
 						fs.push(...this.members(p.subst(p.rawType(m), env), which, of).filter(inherited))
+					} else if (promote && mixin(p, m)) {
+						const base = p.subst(p.rawType(m), env)
+						for (const f of this.members(base, which, of, true)) {
+							const name = f.items![0].op!.a
+							// A method of an earlier mixin can hide a field too.
+							if (inherited(f) && !earlier.some(b => fieldOf(p, b, name) != 0)) {
+								fs.push(f)
+							}
+						}
+						earlier.push(base)
 					} else if (if (x.kind == decl.Var) which == "fields" && !static
 						else method && which == (if (static) "statics" else "methods")) {
 						const readonly = x.kind != decl.Var || (x.mods & decl.Readonly) != 0
@@ -677,7 +702,7 @@ export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
 	}
 	const up = [...seen, pair(s, t)]
 	// None, a member s lacks, fits nothing, as a static member does, which its values lack
-	const has = (name: i32, x: i32) => !isStatic(p, s, name) && fits(p, fieldOf(p, s, name), x, up)
+	const has = (name: i32, x: i32) => fits(p, fieldOf(p, s, name), x, up)
 	if (j == kind.Object) {
 		for (const i of 0 ... p.items(t).length - 1) {
 			if (!has(p.names[p.b(t)][2 * i], p.items(t)[i])) {
@@ -701,10 +726,10 @@ function bases(p: Program, d: i32): i32[] {
 	return [...ts, ...p.lists[p.decls[d].supers].filter(t => p.kind(t) == kind.Named)]
 }
 
-/// Whether member name of class or interface type t is static.
-function isStatic(p: Program, t: i32, name: i32): bool {
+/// The instance member declared on t, or -1. A static of the same name does not hide a promoted instance member.
+export function instanceMember(p: Program, t: i32, name: i32): i32 {
 	const m = if (p.kind(t) == kind.Named) p.member(p.a(t), name) else -1
-	return m >= 0 && (p.decls[m].mods & decl.Static) != 0
+	return if (m >= 0 && (p.decls[m].mods & decl.Static) == 0) m else -1
 }
 
 /// The type of member name, a Str, of object type, class or interface t, or of one it embeds or extends, of a member of
@@ -723,7 +748,7 @@ export function fieldOf(p: Program, t: i32, name: i32): i32 {
 	if (p.kind(t) != kind.Named || ![decl.Interface, decl.Class].includes(p.decls[p.a(t)].kind)) {
 		return 0
 	}
-	const m = p.member(p.a(t), name)
+	const m = instanceMember(p, t, name)
 	if (m >= 0) {
 		return p.subst(p.rawType(m), p.b(t))
 	}
@@ -1318,22 +1343,11 @@ class Copy {
 		}
 	}
 
-	/// Notes that the code copied took the value of d, or reflecting a Type of it its signature, and names it no more
-	/// (Program.folded).
-	private took(d: i32) {
-		const folded = this.p.folded.get(this.k)
-		if (folded == null) {
-			this.p.folded.set(this.k, [d])
-		} else if (!folded.includes(d)) {
-			folded.push(d)
-		}
-	}
-
 	/// The number of type t that untyped or numeral const d stands for: its initializer is a literal or such a const,
 	/// negated as many times as it says ([Numbers and constants]).
 	private untyped(d: i32, t: i32): Op throws CompileError {
 		const c = this.p.decls[d].code()!
-		this.took(d)
+		this.ins.took(d)
 		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0), c.c(0))
 		if (x.op != op.Int && x.op != op.Float) {
 			throw new CompileError("mono: an untyped const that is not a literal")
@@ -1383,6 +1397,10 @@ class Copy {
 	/// A Call of decl d with the type args.
 	private callOf(d: i32, args: i32[]) throws CompileError {
 		const lib = builtin(this.p.modules[this.p.decls[d].module].path)
+		if (lib && this.p.strings[this.p.decls[d].name] == "typeHash" && d == this.p.lang("typeHash")) {
+			this.known(new Known(new Op(op.Int, kind.U64, this.p.int(this.p.hash(args[0]) as i64))))
+			return
+		}
 		if (lib && d == this.p.lang("zero")) {
 			return this.zero(args[0])
 		}
@@ -1458,7 +1476,7 @@ class Copy {
 		// A closure it returns is not known as which: only one made where it is called is.
 		const left = v != null && v.fn < 0 && (this.ins.insts.get(k)?.inert ?? false)
 		if (left) {
-			this.took(k)
+			this.ins.took(k)
 			for (const _ of 1 ... given + (if (via != null) 1 else 0)) {
 				this.unused()
 			}
@@ -1576,7 +1594,7 @@ class Copy {
 			return d
 		} else if (v.t >= 0) {
 			if (this.p.kind(v.t) == kind.Named || this.p.kind(v.t) == kind.Alias) {
-				this.took(this.p.a(v.t))
+				this.ins.took(this.p.a(v.t))
 			}
 			const key = this.p.strings[name]
 			this.known(this.ins.reflect(v.t, if (startsWith(key, "_.")) key.slice(2, key.length) else key))
@@ -1637,8 +1655,9 @@ class Copy {
 
 	/// Static member name of class t, which shadows t's reflection, or -1.
 	private static(t: i32, name: i32): i32 {
-		const d = this.ins.member(t, name)
-		return if (d >= 0 && (this.p.decls[d].mods & decl.Static) != 0) d else -1
+		const p = this.p
+		const d = if (p.kind(t) == kind.Named) p.member(p.a(t), name) else -1
+		return if (d >= 0 && p.decls[d].params.length == 0 && (p.decls[d].mods & decl.Static) != 0) d else -1
 	}
 
 	/// Sets field name, converting the value to its type, which lower leaves to mono where it is resolved here; not if
