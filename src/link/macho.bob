@@ -9,7 +9,7 @@ import { alignUp, max, min } from "../../std/math"
 import { ParseError } from "../../std/types"
 import { CompileError } from "../error"
 import { Bytes, be, big, le, pad, sha256, str, u, zeros } from "./bytes"
-import { Format, Image, stretch } from "./link"
+import { Format, Image, described, stretch } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Local, Object, Page,
 	PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Unwind, Weak, Zero,
 	own } from "./object"
@@ -120,7 +120,7 @@ function read(name: string, bytes: string, sink: Sink): Object throws CompileErr
 	const cmds = commands(name, bytes, MH_OBJECT)
 	const cpu = u(bytes, 4, 4)
 	if (cpu != CPU_TYPE_ARM64 && cpu != CPU_TYPE_X86_64) {
-		throw new CompileError(`${name}: not an x86-64 or arm64 Mach-O object`)
+		throw new CompileError(`${described(name)}: not a Mach-O object file for x86-64 or arm64`)
 	}
 	const x64 = cpu == CPU_TYPE_X86_64
 	const o = new Object(name, if (x64) "x86_64" else "arm64")
@@ -159,7 +159,8 @@ function read(name: string, bytes: string, sink: Sink): Object throws CompileErr
 			|| st == S_MOD_TERM_FUNC_POINTERS
 			|| st > S_THREAD_LOCAL_VARIABLES && st <= S_THREAD_LOCAL_INIT_FUNCTION_POINTERS
 		if (unlinked || !zero && sh(i, 48, 4) + sh(i, 40, 8) > (bytes.length as u64)) {
-			throw new CompileError(`${name}: section ${seg},${s.name} cannot be linked`)
+			const why = if (unlinked) `section ${seg},${s.name} is not supported` else "truncated"
+			throw new CompileError(`${described(name)}: ${why}`)
 		}
 		// A thread's copy is malloc's, aligned to 16 and no more, so each of its sections is; and a descriptor is of
 		// pointers, though clang aligns it to 1.
@@ -185,7 +186,9 @@ function read(name: string, bytes: string, sink: Sink): Object throws CompileErr
 			continue
 		}
 		if (t != N_UNDF && t != N_ABS && t != N_SECT || t == N_ABS && ext || t == N_UNDF && value != 0) {
-			throw new CompileError(`${name}: symbol ${sym} cannot be linked`)
+			const why = if (t == N_UNDF) "is a common symbol; recompile with -fno-common"
+				else "is a kind of symbol that is not supported"
+			throw new CompileError(`${described(name)}: \`${sym}\` ${why}`)
 		}
 		const section = if (t == N_SECT) index[n - 1] else -1
 		// A symbol of a section that is dropped has no address, and is no definition.
@@ -226,7 +229,7 @@ function read(name: string, bytes: string, sink: Sink): Object throws CompileErr
 			}
 			if (!ext && (target == 0 || target > (shdrs.length as u64) || index[(target as i32) - 1] < 0)
 				|| ext && target >= (base as u64)) {
-				throw new CompileError(`${name}: relocation at ${sec.name}+${at} is of a dropped section`)
+				throw new CompileError(`${described(name)}: ${sec.name}+${at} refers to a section that is not linked`)
 			}
 			const sym = if (ext) target as i32 else base + index[(target as i32) - 1]
 			const from = if (ext) 0 else sh((target as i32) - 1, 32, 8) as i64
@@ -283,7 +286,9 @@ function read(name: string, bytes: string, sink: Sink): Object throws CompileErr
 				a += r.minus[1] + (r.at as i64) - (b.value as i64)
 			}
 			if (kind < 0) {
-				throw new CompileError(`${name}: relocation ${r.rt} at ${sec.name}+${r.at} cannot be linked`)
+				const to = if (o.symbols[r.sym].name != "") `\`${o.symbols[r.sym].name}\`` else "a section"
+				const why = `refers to ${to} by relocation type ${r.rt}, which is not supported`
+				throw new CompileError(`${described(name)}: ${sec.name}+${r.at} ${why}`)
 			}
 			sec.fixups.push(new Fixup(r.at, kind as u8, if (sec.name == "__llvm_stackmaps") own(o, r.sym) else r.sym,
 				a))
@@ -420,7 +425,8 @@ function fdes(o: Object, bytes: string, b: string, shdrs: i32[], index: i32[], b
 			const n = partitionPoint(ordered, h => u(bytes, h + 32, 8) + u(bytes, h + 40, 8) > to) as i32
 			const t = if (n < ordered.length) shdrs.indexOf(ordered[n]) else shdrs.length
 			if (t == shdrs.length || index[t] < 0 || to < address(t)) {
-				throw new CompileError(`${o.name}: the FDE at __eh_frame+${p} is of no section`)
+				const what = `the unwind information at __eh_frame+${p}`
+				throw new CompileError(`${described(o.name)}: ${what} is of no function`)
 			}
 			sec.fixups.push(new Fixup(q as u64, Rel64, base + index[t], (to - address(t)) as i64))
 		}
@@ -482,7 +488,7 @@ export function defines(name: string, bytes: string): string[] throws CompileErr
 		if (cmd == LC_SYMTAB) {
 			const [symoff, nsyms, stroff] = [u(bytes, at + 8, 4), u(bytes, at + 12, 4), u(bytes, at + 16, 4)]
 			if (symoff + 16 * nsyms > (bytes.length as u64) || stroff > (bytes.length as u64)) {
-				throw new CompileError(`${name}: truncated`)
+				throw new CompileError(`${described(name)}: truncated`)
 			}
 			for (const i of 0 ... (nsyms as i32) - 1) {
 				const e = (symoff as i32) + 16 * i
@@ -499,14 +505,14 @@ export function defines(name: string, bytes: string): string[] throws CompileErr
 /// The load commands of the Mach-O file bytes, read from the file name, of filetype: each its cmd and where it is.
 function commands(name: string, bytes: string, filetype: u64): [u64, i32][] throws CompileError {
 	if (bytes.length < 32 || u(bytes, 0, 4) != MH_MAGIC_64 || u(bytes, 12, 4) != filetype) {
-		const what = if (filetype == MH_OBJECT) "relocatable object" else "dynamic library"
-		throw new CompileError(`${name}: not a 64-bit Mach-O ${what}`)
+		const what = if (filetype == MH_OBJECT) "object file" else "dynamic library"
+		throw new CompileError(`${described(name)}: not a 64-bit Mach-O ${what}`)
 	}
 	const cmds: [u64, i32][] = []
 	let at = 32
 	for (const _ of 1 ... (u(bytes, 16, 4) as i32)) {
 		if (at + 8 > bytes.length) {
-			throw new CompileError(`${name}: truncated`)
+			throw new CompileError(`${described(name)}: truncated`)
 		}
 		cmds.push([u(bytes, at, 4), at])
 		at += u(bytes, at + 4, 4) as i32
@@ -567,7 +573,7 @@ function exports(name: string, bytes: string): string[] throws CompileError {
 			}
 		}
 	} catch (e: ParseError) {
-		throw new CompileError(`${name}: its export trie is truncated`)
+		throw new CompileError(`${name}: its list of exported symbols is truncated`)
 	}
 	return names.map(named)
 }
@@ -767,7 +773,8 @@ function write(image: Image) throws CompileError {
 	command(LC_BUILD_VERSION, le(1, 4) + le(0xe0000, 4) + le(0xe0000, 4) + le(0, 4))
 	command(LC_CODE_SIGNATURE, le(limit, 4) + le(signed, 4))
 	if (32 + (cmds.length as u64) > headers) {
-		throw new CompileError(`the Mach-O headers need ${32 + cmds.length} bytes, more than ${headers}`)
+		const need = `the Mach-O headers need ${32 + cmds.length} bytes, the limit is ${headers}`
+		throw new CompileError(`too many libraries: ${need}`)
 	}
 	const x64 = image.arch == "x86_64"
 	const head = le(MH_MAGIC_64, 4) + le(if (x64) CPU_TYPE_X86_64 else CPU_TYPE_ARM64, 4) + le(if (x64) 3 else 0, 4)
