@@ -2,7 +2,7 @@
 "$bober" dbg -h
 "$bober" -v dbg -h > verbose
 awk '/^  -/ { print $1 }' verbose
-grep -qx 'tune:' verbose
+grep -q '^ *small ' verbose
 for command in run test build; do
 	"$bober" "$command" -h -v > "$command.help"
 done
