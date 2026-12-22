@@ -156,14 +156,20 @@ static void altStack(void) {
 
 static void fault(int sig, siginfo_t *info, void *c) {
   uintptr_t sp = bober_os_sp(c), at = (uintptr_t)info->si_addr;
-  if (bober_frozen((void *)at)) {
+  bool overflow = at - sp + (1 << 16) < 1 << 17;  // within a frame of sp
+#ifdef __APPLE__
+  bool constant = sig == SIGBUS;
+#else
+  bool constant = sig == SIGSEGV && info->si_code == SEGV_ACCERR;
+#endif
+  if (bober_frozen((void *)at) || constant && !overflow) {  // a T[n] const's elements are read-only data
     const char *what = "trap: cannot write frozen value";
     size_t n = strlen(what);
     memcpy(msg, what, n + 1);
     if (trap_jmp) siglongjmp(*trap_jmp, 1);
     put(saved[1], what, n), put(saved[1], "\n", 1), _exit(1);
   }
-  if (at - sp + (1 << 16) < 1 << 17) put(saved[1], "trap: stack overflow\n", 21), _exit(1);  // within a frame of sp
+  if (overflow) put(saved[1], "trap: stack overflow\n", 21), _exit(1);
   signal(sig, SIG_DFL), raise(sig);
 }
 

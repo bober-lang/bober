@@ -361,6 +361,8 @@ class Emitter {
 	/// Per local, the New whose instances it alone holds, as their owner, else -1, as newsOf has them; and the values
 	/// loaded from an owner, by it.
 	private newAt: i32[] = []
+	/// Per local, how a T[n] it alone holds is kept (unshared).
+	private kept: i32[] = []
 	private owned: HashMap[Value, i32] | null = null
 	/// Whether it returns by value, where to, and which locals hold a tuple or object by value.
 	private val = false
@@ -720,14 +722,16 @@ class Emitter {
 			const q = this.gep(self, n, k)
 			const set = this.p.decls[s.decl].code() != null
 			if (s.embed) {
-				this.initialize(q, this.norm(s.t), [])
+				if (this.kindOf(s.t) == kind.FixedArray) {
+					this.clear(q, s.t)
+				} else {
+					this.initialize(q, this.norm(s.t), [])
+				}
 				if (set) {
 					this.initial(s.decl, s.t, [self])
 				}
 			} else if (set) {
 				this.write(q, this.initial(s.decl, s.t, [self]), s.t)
-			} else if (this.kindOf(s.t) == kind.FixedArray) {
-				this.ir().store(this.zero(s.t), q, false) // a constant, not held by address as write takes it
 			} else if (!this.packed(s.t)) {
 				// a packed union's zero is its zero bytes, as allocated (tagByte)
 				this.write(q, { v: this.zero(s.t), t: this.norm(s.t) }, s.t)
@@ -770,11 +774,7 @@ class Emitter {
 		// its own runs; in the const phase too, as a const's may (builtin/sys.bob's scratch).
 		for (const d of vars.filter(d => this.isLet(d))) {
 			const t = p.decls[d].type
-			if (this.kindOf(t) != kind.FixedArray) {
-				this.put(this.varPlace(d), { v: this.zero(t), t: this.norm(t) }, t)
-			} else {
-				this.ir().store(this.zero(t), this.varPlace(d), false)
-			}
+			this.put(this.varPlace(d), { v: this.zero(t), t: this.norm(t) }, t)
 		}
 		for (const d of vars) {
 			const x = p.decls[d]
@@ -930,16 +930,17 @@ class Emitter {
 		const ts = if (this.p.compares) [this.ptr, this.ptr] else [this.ptr]
 		const envAt = ts.length
 		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
-			ts.push(if (copied[k]) this.mem(c.locals[caps[k]].type) else this.ref)
+			ts.push(if (copied[k]) this.ll(c.locals[caps[k]].type) else this.ref)
 		}
 		this.held = if (this.facts.phase == "learned" && !env) this.heldLocals(c, np, val, this.facts.byValue)
 			else c.locals.map(_ => false)
 		this.newAt = this.newsOf(c, np)
 		const sets = this.settled(c, np)
+		this.kept = this.unshared(c, np)
 		this.values = c.locals.map(_ => false)
 		for (const i of 0 ... c.locals.length - 1) {
 			const t = c.locals[i].type
-			const mem = this.mem(t)
+			const mem = this.ll(t)
 			this.locals.push(0)
 			this.given.push(0)
 			if (mem == this.void) {
@@ -965,7 +966,17 @@ class Emitter {
 				}
 			} else if (this.fresh[i]) {
 				this.locals[i] = b.alloca(this.ref, 0)
-			} else if (sets[i] == 1 && !cells[i] && !shown && this.kindOf(t) != kind.FixedArray && !this.inlined(t)
+			} else if (this.kept[i] == inFrame) {
+				const l = b.alloca(this.body(t), 0)
+				this.locals[i] = l
+				if (sets[i] < 0) {
+					b.store(b.constZero(this.body(t)), l, false) // as it may be read before it is set
+				}
+				if (shown) {
+					const declared = if (setAt[i] < 0) line else this.src.lineCol(setAt[i])[0]
+					b.debugLocal(this.p.strings[c.locals[i].name], l, this.debugEmbedded(t), declared, 0)
+				}
+			} else if (sets[i] == 1 && !cells[i] && !shown && !this.inlined(t)
 				&& (i >= np || params[i + first] == mem)) {
 				// Set once, before every use: the value it is set to, a param's its arg.
 				this.values[i] = true
@@ -974,11 +985,9 @@ class Emitter {
 					this.readable(p, p, t)
 				}
 			} else {
-				// A T[n] holding refs is a cell too: its refs are elements, not values the collector finds in the frame.
 				const k = this.kindOf(t)
-				const cell = cells[i] || k == kind.FixedArray && this.b.holdsRef(mem)
-				cells[i] = cell
-				const l = if (cell) this.fixed(t) else b.alloca(mem, 0)
+				const cell = cells[i]
+				const l = if (cell) this.alloc(mem) else b.alloca(mem, 0)
 				this.locals[i] = l
 				if (shown && !cell && i >= np) {
 					const declared = if (setAt[i] < 0) line else this.src.lineCol(setAt[i])[0]
@@ -988,8 +997,6 @@ class Emitter {
 					if (sets[i] < 0) {
 						b.store(this.zero(t), l, false) // as it may be read before it is set
 					}
-				} else if (k == kind.FixedArray) {
-					this.put(l, { v: p, t }, t)
 				} else if (params[i + first] != mem) {
 					// An optional param: its value and, for Default, whether it was given.
 					b.store(b.extract(p, 0), l, false)
@@ -1051,6 +1058,9 @@ class Emitter {
 			b.line(line, col)
 		}
 		if ((o == op.Add || o == op.Concat) && this.grow(i, if (o == op.Add) 2 else n)) {
+			return i + 1
+		}
+		if ((o == op.Const || o == op.Call) && c.ops[i + 1] == op.SetLocal && this.makes(i, c.a(i + 1))) {
 			return i + 1
 		}
 		switch (o) {
@@ -1122,7 +1132,8 @@ class Emitter {
 				const v = if (this.held[n]) this.unbox(at, this.norm(t))
 					else if (n == 0 && this.self != 0) this.self
 					else if (this.values[n]) at
-					else this.fetch(at, t)
+					else if (this.kept[n] == inFrame) this.gc(at)
+					else this.ir().load(this.ll(t), at, false)
 				const w = if (this.words == null) null else this.words.get(at)
 				if (w != null) {
 					if (this.homes == null) {
@@ -1153,7 +1164,12 @@ class Emitter {
 					this.touchByIdOf(d)
 					this.push(this.value(d, false), t)
 				} else if (o == op.Global) {
-					this.push(this.cast({ v: this.fetch(this.global(d), t), t: this.own(t) }, t), t)
+					const sc = this.staticConst(d)
+					if (sc >= 0 && this.defines(d) && this.usage(c, i, 1, t) == asConst) {
+						this.push(this.constRef(sc), t) // else as if unknown, or LLVM drops a write that has to trap
+					} else {
+						this.push(this.cast({ v: this.ir().load(this.ll(t), this.global(d), false), t: this.own(t) }, t), t)
+					}
 				} else {
 					this.put(this.global(d), this.pop(), t)
 				}
@@ -1183,7 +1199,7 @@ class Emitter {
 					this.ir().store(v.v, q, false)
 					this.written(q, this.b.typeOf(v.v))
 				} else if (s.embed) {
-					this.copy(v, { v: q, t: this.norm(s.t) })
+					this.embed(v, q, s.t)
 				} else {
 					this.write(q, this.heap(v), s.t)
 				}
@@ -1204,7 +1220,7 @@ class Emitter {
 				}
 			case op.Init:
 				if (c.b(i) == 0) {
-					const held = this.facts.phase == "learned" && this.holdable(n)
+					const held = this.facts.phase == "learned" && this.holdable(n) || this.fillsFrame(i)
 					this.lits.push(if (held) ({ t: n, n: c.c(i), filled: 0, r: 0 }) else this.literal(n, c.c(i)))
 				}
 				const l = this.lits[this.lits.length - 1]
@@ -1220,6 +1236,15 @@ class Emitter {
 				if (l != null && l.r != 0) {
 					this.stack = this.stack.slice(0, this.stack.length - l.n) // the Inits' stand-ins
 					this.finish(l)
+				} else if (o == op.Array && c.items(c.c(i)).length == 0 && c.ops[i + 1] == op.SetLocal
+					&& this.kept[c.a(i + 1)] == inFrame) {
+					// Its elements straight into the local's, as the values are all made.
+					const vs = this.popN(c.b(i))
+					const to = { t: n, n: vs.length, filled: 0, r: this.gc(this.locals[c.a(i + 1)]) }
+					for (const j of 0 ... vs.length - 1) {
+						this.fill(to, j, vs[j])
+					}
+					return i + 1
 				} else {
 					this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
 				}
@@ -1235,7 +1260,8 @@ class Emitter {
 				for (const k of 0 ... list.length - 1) {
 					const l = list[k]
 					captures.push(if (this.values[l]) this.locals[l]
-						else if (copied[k]) this.fetch(this.local(l), c.locals[l].type) else this.local(l))
+						else if (copied[k]) this.ir().load(this.ll(c.locals[l].type), this.local(l), false)
+						else this.local(l))
 				}
 				const desc = this.closureDesc(d, list.map(l => c.locals[l].type), copied)
 				this.push(this.closure(this.callee(d).fn, captures, desc), p.decls[d].type)
@@ -1283,9 +1309,13 @@ class Emitter {
 			this.locals[n] = this.housed(this.cast(v, t), t)
 			return
 		}
+		if (this.kept[n] == inFrame) {
+			this.move(q, this.cast(v, t), t)
+			return
+		}
 		this.put(q, v, t)
 		if (this.cells[n]) {
-			this.written(q, this.mem(t))
+			this.written(q, this.ll(t))
 		}
 		if (this.rooms[n] != 0) {
 			this.ir().store(this.i64Const(0), this.rooms[n], false)
@@ -1319,7 +1349,7 @@ class Emitter {
 	private open(o: Opcode, t: i32, at: i32): Frame {
 		const f = new Frame(o, t, at, this.stack.length, this.label())
 		if (t != kind.None) {
-			f.slot = this.slot(this.mem(t))
+			f.slot = this.slot(this.ll(t))
 		}
 		this.frames.push(f)
 		return f
@@ -1346,7 +1376,7 @@ class Emitter {
 		this.start(f.exit)
 		this.stack = this.stack.slice(0, f.height)
 		if (f.slot != 0) {
-			this.push(this.fetch(f.slot, f.t), f.t)
+			this.push(this.ir().load(this.ll(f.t), f.slot, false), f.t)
 		}
 	}
 
@@ -1356,7 +1386,7 @@ class Emitter {
 			this.ir().store(this.unboxed(this.stack.pop()), this.out, false)
 		}
 		const v = if (this.val || this.result(this.ret) == this.void) 0
-			else this.returning(this.retval(this.popOrNull(), this.ret), this.ret)
+			else this.returning(this.cast(this.popOrNull(), this.ret), this.ret)
 		this.leave(0)
 		if (v == 0) {
 			this.ir().retVoid()
@@ -1495,7 +1525,7 @@ class Emitter {
 	/// Makes local l a new variable, where a closure captures its cell (Fresh).
 	private renew(l: i32) {
 		if (this.fresh[l]) {
-			this.ir().store(this.fixed(this.code.locals[l].type), this.locals[l], false)
+			this.ir().store(this.alloc(this.ll(this.code.locals[l].type)), this.locals[l], false)
 		}
 	}
 
@@ -1829,11 +1859,6 @@ class Emitter {
 				const buf = b.cast("ptrtoint", b.alloca(b.array(b.int(8), cBuf as u64), 0), this.i64)
 				args.push(b.call(cStr.type, cStr.fn, [p, buf, this.i64Const(cBuf)]))
 				done.push([cStrDone, [args[args.length - 1], buf]])
-			} else if (this.p.kind(u) == kind.FixedArray && b.typeOf(p) == this.ref) {
-				const mt = this.mem(u)
-				const q = b.alloca(mt, 0)
-				b.copy(q, this.raw(p), b.bytes(mt) as i64)
-				args.push(q)
 			} else {
 				args.push(if (t.kind == "bool") b.cast("zext", p, b.int(8))
 					else if (b.typeOf(p) == this.ref) this.raw(p)
@@ -1978,7 +2003,8 @@ class Emitter {
 			case kind.U64: c.ULong
 			case kind.F32: c.Float
 			case kind.F64: c.Double
-			case kind.FixedArray: new c.Arr(this.cType(this.p.a(n), false), this.p.b(n))
+			case kind.FixedArray: if (held) new c.Arr(this.cType(this.p.a(n), false), this.p.b(n))
+				else new c.Ptr(this.cType(this.p.a(n), false))
 			default: null
 		}
 		if (s == null) {
@@ -2014,6 +2040,11 @@ class Emitter {
 		return this.ir().gep(this.b.int(8), this.rt("lets_base", [], false), [this.ir().load(this.i64, off, false)])
 	}
 
+	/// Whether the unit being emitted defines var decl d.
+	private defines(d: i32): bool {
+		return this.here.has(d) && (this.keys.length == 0 || this.home(d) == this.keys[this.unit])
+	}
+
 	/// Declares var decl d: a global for a const (or static .rodata initializer for a const T[n]), or for a let the
 	/// global of its offset in the lets, in bober_lets.
 	private varGlobal(d: i32): Value {
@@ -2023,8 +2054,8 @@ class Emitter {
 			return have
 		}
 		const x = this.p.decls[d]
-		const t = this.mem(x.type)
-		const here = this.here.has(d) && (this.keys.length == 0 || this.home(d) == this.keys[this.unit])
+		const t = this.ll(x.type)
+		const here = this.defines(d)
 		const own = this.onlyHere(this.copies.has(d) || x.owner >= 0 && this.p.classOf(d) < 0)
 		if (this.isLet(d)) {
 			if (!here) {
@@ -2039,7 +2070,7 @@ class Emitter {
 		}
 		const sc = this.staticConst(d)
 		if (sc >= 0) {
-			const g = this.b.global(sym, this.constInit(sc, x.type), own, this.constAlign(x.type))
+			const g = this.b.global(sym, this.constRef(sc), own, 0)
 			this.b.readonly(g)
 			return g
 		}
@@ -2054,8 +2085,8 @@ class Emitter {
 		return if (this.isLet(d)) this.atLet(g) else g
 	}
 
-	/// The constant pool id of var decl d if it is a top-level readonly FixedArray initialized directly by op.Const
-	/// with flat value data (emitted directly in .rodata / .data.rel.ro with no init function), else -1.
+	/// The constant pool id of var decl d if it is a top-level readonly FixedArray initialized directly by op.Const, of
+	/// static data (isFixedConst): its global is that of a ref to the data, with no init function; else -1.
 	private staticConst(d: i32): i32 {
 		const x = this.p.decls[d]
 		if (x.kind != decl.Var || (x.mods & decl.Readonly) == 0 || this.lazy(d) || x.code() == null) {
@@ -2067,11 +2098,12 @@ class Emitter {
 		}
 		const id = c.a(0)
 		const n = this.norm(x.type)
-		return if (this.p.kind(n) == kind.FixedArray && this.isInlineConst(id)) id else -1
+		return if (this.p.kind(n) == kind.FixedArray && this.isFixedConst(id)) id else -1
 	}
 
-	/// Whether var decl d's initializer is a constant: its code one op of a value held inline (isInlineConst), maybe cast,
-	/// which is written where its function would be called, and that function not defined.
+	/// Whether var decl d's initializer is a constant: its code one op of a value held inline (isInlineConst) or a
+	/// T[n] of static data, maybe cast, which is written where its function would be called, and that function not
+	/// defined.
 	private constant(d: i32): bool {
 		const c = this.p.decls[d].code()
 		if (c == null || c.ops.length != 2 && (c.ops.length != 3 || c.ops[1] != op.Cast)) {
@@ -2079,7 +2111,7 @@ class Emitter {
 		}
 		const o = c.ops[0]
 		return [op.False, op.True, op.Null, op.Int, op.Float, op.Str].includes(o)
-			|| o == op.Const && this.isInlineConst(c.a(0))
+			|| o == op.Const && (this.isInlineConst(c.a(0)) || this.isFixedConst(c.a(0)))
 	}
 
 	/// Pushes the value of op i of code c, a constant's (constant).
@@ -2170,11 +2202,13 @@ class Emitter {
 		return true
 	}
 
-	/// Concrete class layout and size hint for bober_export (handles embedded fields at any offset); [-1] otherwise.
+	/// Concrete class or T[n] layout and size hint for bober_export (handles embedded fields at any offset); [-1]
+	/// otherwise.
 	private classHint(t: i32): [Value, Value] {
 		const n = this.norm(t)
-		if (this.p.kind(n) == kind.Named && !this.isInterface(n)) {
-			const st = this.struct(n)
+		const k = this.p.kind(n)
+		if (k == kind.FixedArray || k == kind.Named && !this.isInterface(n)) {
+			const st = this.placedAs(n)
 			return [this.b.layout(st), this.b.sizeOf(st)]
 		}
 		// Of an array, -2: its elements may be a block of their own, copied with it (src/gc.c).
@@ -2202,7 +2236,7 @@ class Emitter {
 				hints.push([this.b.constZero(this.ptr), this.i64Const(-1)])
 			} else {
 				const target = if (this.kindOf(pt) == kind.Optional) this.p.a(pt) else pt
-				const v = this.heap({ v: this.retval(xs[k], target), t: this.own(target) })
+				const v = this.heap({ v: this.cast(xs[k], target), t: this.own(target) })
 				vals.push(this.cast(v, this.any))
 				hints.push(this.classHint(xs[k].t))
 			}
@@ -2273,7 +2307,7 @@ class Emitter {
 			const t = f.params[k]
 			const at = this.ir().gep(this.unionTy, b.param(entryFn, 0), [this.i64Const(k)])
 			if (this.kindOf(t) != kind.Optional) {
-				args.push(this.retval({ v: this.ir().load(this.unionTy, at, false), t: this.any }, t))
+				args.push(this.cast({ v: this.ir().load(this.unionTy, at, false), t: this.any }, t))
 				continue
 			}
 			const q = this.spill(b.constZero(this.ll(t)), this.ll(t))
@@ -2327,7 +2361,7 @@ class Emitter {
 		if (void) {
 			this.ir().retVoid()
 		} else {
-			this.ir().ret(this.returning(this.retval({ v: resU, t: this.any }, f.ret), f.ret))
+			this.ir().ret(this.returning(this.cast({ v: resU, t: this.any }, f.ret), f.ret))
 		}
 		this.start(errBlk)
 		const errU = this.ir().load(this.unionTy, errSlot, false)
@@ -2473,10 +2507,8 @@ class Emitter {
 			case "alloc": this.push(this.alloc(this.stored(t), this.pop().v), ret)
 			case "array": this.push(this.cellOf(t, this.pop().v), ret)
 			case "zero": if (this.kindOf(t) == kind.FixedArray) {
-				// Held by address, as array makes one: in the frame if of no refs and no more than bulk bytes.
-				const m = this.mem(t)
-				const q = if (this.b.bytes(m) <= bulk && !this.b.holdsRef(m)) this.gc(this.slot(m)) else this.fixed(t)
-				this.ir().store(this.zero(t), q, false)
+				const q = this.alloc(this.body(t))
+				this.clear(q, t)
 				this.push(q, t)
 			} else {
 				this.push(this.zero(t), t)
@@ -2524,9 +2556,7 @@ class Emitter {
 	private args(vs: V[], ps: i32[]): Value[] {
 		const r: Value[] = []
 		for (const k of 0 ... vs.length - 1) {
-			// Once learned, a T[n] by its place, which the callee copies on entry.
-			r.push(if (this.facts.phase == "learned" && this.kindOf(ps[k]) == kind.FixedArray) vs[k].v
-				else this.retval(vs[k], ps[k]))
+			r.push(this.cast(vs[k], ps[k]))
 		}
 		return r
 	}
@@ -2920,11 +2950,32 @@ class Emitter {
 			}
 			const [sp, f] = r
 			const [dp, d] = this.place(dst, s.name)
+			const x = { v: if (f.embed) sp else this.read(sp, f.t), t: this.norm(f.t) }
 			if (d.embed) {
-				this.copy({ v: sp, t: this.norm(f.t) }, { v: dp, t: this.norm(d.t) })
+				this.embed(x, dp, d.t)
 			} else {
-				this.write(dp, { v: this.read(sp, f.t), t: this.norm(f.t) }, d.t)
+				this.write(dp, x, d.t)
 			}
+		}
+	}
+
+	/// Copies v into the field at q that embeds a t.
+	private embed(v: V, q: Value, t: i32) {
+		if (this.kindOf(t) == kind.FixedArray) {
+			this.move(q, this.cast(this.heap(v), t), t)
+			this.written(q, this.body(t))
+		} else {
+			this.copy(v, { v: q, t: this.norm(t) })
+		}
+	}
+
+	/// Copies the elements of the T[n] from, of type t, to q, one of more than bulk bytes and no refs by memcpy.
+	private move(q: Value, from: Value, t: i32) {
+		const m = this.body(t)
+		if (this.b.bytes(m) > bulk && !this.b.holdsRef(m)) {
+			this.ir().copy(q, from, this.b.bytes(m) as i64)
+		} else {
+			this.ir().store(this.ir().load(m, from, false), q, false)
 		}
 	}
 
@@ -2975,16 +3026,21 @@ class Emitter {
 			this.push(x, t)
 			return
 		}
-		if (k == kind.Array && spreads.length > 0) {
+		if ((k == kind.Array || k == kind.FixedArray) && spreads.length > 0) {
 			// The elements, each converted, in a block of the length, which the spreads' lengths make up; a string
 			// spreads its bytes.
 			const e = this.p.a(n)
-			let len = this.i64Const(vs.length - spreads.length)
-			for (const s of spreads) {
-				len = this.ir().binary("add", len, this.lenOf(vs[s]))
+			let r: Value = 0
+			if (k == kind.FixedArray) {
+				r = this.alloc(this.body(n))
+			} else {
+				let len = this.i64Const(vs.length - spreads.length)
+				for (const s of spreads) {
+					len = this.ir().binary("add", len, this.lenOf(vs[s]))
+				}
+				r = this.cellOf(e, len)
 			}
-			const r = this.cellOf(e, len)
-			const at = this.ir().gep(this.arrayTy, r, [this.i64Const(1)])
+			const at = if (k == kind.FixedArray) r else this.ir().gep(this.arrayTy, r, [this.i64Const(1)])
 			const i = this.slot(this.i64)
 			this.ir().store(this.i64Const(0), i, false)
 			const set = (v: V) => {
@@ -3027,12 +3083,7 @@ class Emitter {
 	private literal(t: i32, n: i32): Lit {
 		const u = this.norm(t)
 		const k = this.p.kind(u)
-		const st = if (k == kind.FixedArray) this.mem(u) else 0
-		// A T[n] is copied where stored, so one holding no refs, which would have the collector find it, is in the frame.
-		const r = if (k == kind.Array) this.cellOf(this.p.a(u), this.i64Const(n), n == 0)
-			else if (k != kind.FixedArray) this.instance(u)
-			else if (!this.b.holdsRef(st)) this.gc(this.spill(this.zero(u), st, this.slot(st)))
-			else this.fixed(u)
+		const r = if (k == kind.Array) this.cellOf(this.p.a(u), this.i64Const(n), n == 0) else this.instance(u)
 		return { t, n, filled: 0, r }
 	}
 
@@ -3056,72 +3107,51 @@ class Emitter {
 	/// GC invariant: inline constants hold NO GC heap pointers (ConstStr has a null ref word), so omitting GC roots on
 	/// staticConst globals and write barriers on b.copy is sound.
 	private isInlineConst(id: i32): bool {
+		return [ConstNull, ConstBool, ConstInt, ConstFloat, ConstStr].includes(this.p.consts[id].kind)
+	}
+
+	/// Whether constant pool entry id is a T[n] whose elements can be static data: inline ones, or such T[n]s, each a
+	/// ref to its own, which only a frozen const may share; not if shared is false.
+	private isFixedConst(id: i32, shared = true): bool {
 		const p = this.p
 		const c = p.consts[id]
 		const n = this.norm(c.type)
-		const k = p.kind(n)
-		return switch (c.kind) {
-			case ConstNull, ConstBool, ConstInt, ConstFloat, ConstStr: true
-			case ConstBlob: k == kind.FixedArray
-			case ConstComposite: k == kind.FixedArray
+		return p.kind(n) == kind.FixedArray
+			&& (c.kind == ConstBlob
+				|| c.kind == ConstComposite
 				&& p.kind(this.norm(p.a(n))) != kind.Union
-				&& c.items.every(x => this.isInlineConst(x))
-		}
+				&& c.items.every(x => this.isInlineConst(x) || shared && this.isFixedConst(x)))
 	}
 
-	/// Raw little-endian bytes for a primitive ConstBlob or arbitrarily nested FixedArray/Array of FixedArray blobs,
-	/// else null.
-	private flatBytes(id: i32): string | null {
-		const p = this.p
-		const c = p.consts[id]
-		if (c.kind == ConstBlob) {
-			return p.strings[c.val]
-		}
-		if (c.kind != ConstComposite) {
-			return null
-		}
-		const n = this.norm(c.type)
-		const k = p.kind(n)
-		if ((k != kind.FixedArray && k != kind.Array)
-			|| c.items.length == 0
-			|| p.kind(this.norm(p.a(n))) != kind.FixedArray) {
-			return null
-		}
-		let raw = ""
-		for (const x of c.items) {
-			const part = this.flatBytes(x)
-			if (part == null) {
-				return null
-			}
-			raw += part
-		}
-		return raw
+	/// A ref to the static data of T[n] constant pool entry id.
+	private constRef(id: i32): Value {
+		const b = this.b
+		const n = this.norm(this.p.consts[id].type)
+		const g = this.constGlobal(id, () => this.constInit(id), this.constAlign(this.p.a(n)))
+		return b.constCast("inttoptr", b.constCast("ptrtoint", g, this.i64), this.ref)
 	}
 
-	/// Required alignment for a static constant global of type t.
+	/// Required alignment for a static constant global of elements of type t.
 	private constAlign(t: i32): u32 {
-		const n = this.norm(t)
-		const k = this.p.kind(n)
-		if (k == kind.FixedArray || k == kind.Array) {
-			return this.constAlign(this.p.a(n))
-		}
-		if (k == kind.String || k == kind.Tuple || k == kind.Object || k == kind.Union) {
+		const k = this.kindOf(t)
+		if (k == kind.String || k == kind.Union || composite(k) || k == kind.FixedArray || k == kind.Array) {
 			return 8
 		}
 		const w = kind.width(k) / 8
 		return if (w > 1) w as u32 else 1
 	}
 
-	/// Static initializer Value for a standalone global of constant pool entry id (prefers raw bytes for nested blobs).
-	private constInit(id: i32, targetType: i32): Value {
-		const raw = this.flatBytes(id)
-		if (raw != null) {
-			return this.b.constBytes(raw)
+	/// Static initializer Value for the elements of T[n] constant pool entry id.
+	private constInit(id: i32): Value {
+		const c = this.p.consts[id]
+		if (c.kind == ConstBlob) {
+			return this.b.constBytes(this.p.strings[c.val])
 		}
-		return this.constInitVal(id, targetType)
+		const e = this.p.a(this.norm(c.type))
+		return this.b.constArray(this.stored(e), c.items.map(x => this.constInitVal(x, e)))
 	}
 
-	/// Builds a Backend constant Value of exact IR type this.stored(targetType) for non-blob inline entry id.
+	/// Builds a Backend constant Value of exact IR type this.stored(targetType) for entry id, inline or a T[n].
 	private constInitVal(id: i32, targetType: i32): Value {
 		const p = this.p
 		const b = this.b
@@ -3133,10 +3163,7 @@ class Emitter {
 			case ConstInt: return b.constInt(this.ll(n), p.ints[c.val])
 			case ConstFloat: return b.constFloat(this.ll(n), fromBits[f64](p.ints[c.val] as u64))
 			case ConstStr: return this.str(p.strings[c.val])
-			case ConstBlob: return b.constBytes(p.strings[c.val])
-			default:
-				const e = p.a(n)
-				return b.constArray(this.stored(e), c.items.map(x => this.constInitVal(x, e)))
+			default: return this.constRef(id)
 		}
 	}
 
@@ -3167,6 +3194,14 @@ class Emitter {
 		this.push(r, t)
 	}
 
+	/// Pushes a new T[n] of type t, its elements copied from the read-only global of id.
+	private copyConstFixed(id: i32, t: i32) {
+		const m = this.body(t)
+		const r = this.alloc(m)
+		this.b.copy(this.raw(r), this.raw(this.constRef(id)), this.b.bytes(m) as i64)
+		this.push(r, t)
+	}
+
 	/// Emits op.Const id, pushing its runtime value onto the operand stack.
 	private emitConst(id: i32) {
 		const p = this.p
@@ -3184,25 +3219,20 @@ class Emitter {
 			case ConstBlob:
 				const raw = p.strings[c.val]
 				if (k == kind.FixedArray) {
-					this.push(this.gc(this.constGlobal(id, () => b.constBytes(raw), this.constAlign(t))), t)
+					this.copyConstFixed(id, t)
 					return
 				}
 				const esize = b.bytes(this.stored(p.a(n))) as i64
 				const len = if (esize > 0) (raw.length as i64) / esize else 0
 				this.copyConstArray(id, t, len, raw.length as i64, () => b.constBytes(raw))
 			case ConstComposite:
-				// 1. FixedArray of inline values (2D/3D+ primitives, string[_]): zero-copy pointer into .rodata.
-				if (k == kind.FixedArray && this.isInlineConst(id)) {
-					this.push(this.gc(this.constGlobal(id, () => this.constInit(id, t), this.constAlign(t))), t)
+				// 1. FixedArray of inline values (string[n]): 1 alloc + 1 memcpy.
+				if (this.isFixedConst(id, false)) {
+					this.copyConstFixed(id, t)
 					return
 				}
-				// 2. Mutable Array of flat bytes (T[n][]) or non-blob inline values (string[]): 1 alloc + 1 memcpy.
+				// 2. Array of non-blob inline values (string[]): 1 alloc + 1 memcpy.
 				if (k == kind.Array) {
-					const raw = this.flatBytes(id)
-					if (raw != null) {
-						this.copyConstArray(id, t, c.items.length as i64, raw.length as i64, () => b.constBytes(raw))
-						return
-					}
 					const e = p.a(n)
 					if (p.kind(this.norm(e)) != kind.Union && c.items.every(x => this.isInlineConst(x))) {
 						const len = c.items.length as i64
@@ -3238,8 +3268,8 @@ class Emitter {
 		this.push(if (this.inlined(n)) this.unbox(q, n) else q, t)
 	}
 
-	/// A new zero struct of class instance, object or tuple type n.
-	private instance(n: i32): Value { return this.alloc(this.struct(n)) }
+	/// A new zero struct of class instance, object, tuple or T[n] type n.
+	private instance(n: i32): Value { return this.alloc(this.placedAs(n)) }
 
 	/// The function initializing an instance of class decl c in place, defined where c is listed.
 	private initializer(c: i32): Value {
@@ -3428,8 +3458,8 @@ class Emitter {
 		return this.union(tag, bits, ref)
 	}
 
-	/// The ref of a union holding x of type n, no number: the box of a string or of a class held by value, a fixed
-	/// array's as retval makes it, zero for null.
+	/// The ref of a union holding x of type n, no number: the box of a string or of a class held by value,
+	/// zero for null.
 	private refIn(x: Value, n: i32): Value {
 		const k = this.p.kind(n)
 		if (k == kind.String || this.inlined(n)) {
@@ -3437,7 +3467,7 @@ class Emitter {
 			this.ir().store(this.cast({ v: x, t: n }, n), r, false)
 			return r
 		}
-		return if (k == kind.Null || k == kind.None) this.b.constZero(this.ref) else this.retval({ v: x, t: n }, n)
+		return if (k == kind.Null || k == kind.None) this.b.constZero(this.ref) else this.cast({ v: x, t: n }, n)
 	}
 
 	/// The union of the tag, bits and ref.
@@ -3529,14 +3559,13 @@ class Emitter {
 	}
 
 	/// Whether a value of t is a union packed in memory ([Unions]): not of any type, nor of more than 256 members, which
-	/// its tag byte tells apart, nor with a T[n] member.
+	/// its tag byte tells apart.
 	private packed(t: i32): bool {
 		const n = this.norm(t)
 		const ms = this.p.members(n)
 		return this.p.kind(n) == kind.Union
 			&& n != this.any
 			&& ms.length <= 256
-			&& !ms.some(m => this.p.kind(m) == kind.FixedArray)
 	}
 
 	/// Whether a value of t is thin: a union of null and one member held by a ref, itself that ref, zero for null, as
@@ -3701,7 +3730,7 @@ class Emitter {
 		this.cases(ms.length, to => this.switch(tag, bytes, to), i => {
 			const boxed = this.inlined(ms[i])
 			const p = this.ir().gep(this.b.int(8), q, [this.i64Const(this.placed(r, ms[i]))])
-			let x = if (boxed) this.ir().load(this.ref, p, false) else this.fetch(p, ms[i])
+			let x = this.ir().load(if (boxed) this.ref else this.ll(ms[i]), p, false)
 			const k = this.spare(ms[i])
 			if (k >= 0) {
 				// Without the tag, in the top byte of its ref: a pointer derived from it, which statepoints move with it.
@@ -3866,9 +3895,8 @@ class Emitter {
 		let r: Value = 0
 		if (k == kind.Null) {
 			r = this.bool(o != op.Ne)
-		} else if (k == kind.String && eqs || k == kind.FixedArray || k == kind.Union && !this.thin(t)) {
+		} else if (k == kind.String && eqs || k == kind.Union && !this.thin(t)) {
 			r = if (k == kind.String) this.strEq(x, y)
-				else if (k == kind.FixedArray) this.fixedEq(x, y, t)
 				else if (!this.strOrNull(t)) this.unionEq(x, y, t)
 				else if (a.t == kind.Null || b.t == kind.Null) this.none({ v: if (a.t == kind.Null) y else x, t: t })
 				else this.strOrNullEq({ v: x, t: t }, { v: y, t: t })
@@ -3903,40 +3931,13 @@ class Emitter {
 		return this.ir().load(this.i1, r, false)
 	}
 
-	/// Whether T[n]s x and y of type t hold equal elements, each compared as Eq compares it.
-	private fixedEq(x: Value, y: Value, t: i32): Value {
-		const e = this.elem(t)
-		const r = this.slot(this.i1)
-		const i = this.slot(this.i64)
-		this.ir().store(this.bool(true), r, false)
-		this.ir().store(this.i64Const(0), i, false)
-		const loop = this.label()
-		const body = this.label()
-		const done = this.label()
-		this.jump(loop)
-		this.start(loop)
-		const k = this.ir().load(this.i64, i, false)
-		const more = this.ir().icmp("slt", k, this.length(t))
-		this.condBr(this.ir().binary("and", more, this.ir().load(this.i1, r, false)), body, done)
-		this.start(body)
-		for (const a of [x, y]) {
-			this.push(this.read(this.at(a, e, k), e), this.own(e))
-		}
-		this.compare(op.Eq)
-		this.ir().store(this.pop().v, r, false)
-		this.ir().store(this.ir().binary("add", k, this.i64Const(1)), i, false)
-		this.jump(loop)
-		this.start(done)
-		return this.ir().load(this.i1, r, false)
-	}
-
 	/// Whether strOrNull x and y are both null or equal strings, compared with their tags taken off, null's "".
 	private strOrNullEq(x: V, y: V): Value {
 		const bare = (s: V) => this.moved(s.v, this.ir().select(this.none(s), this.i64Const(0), this.i64Const(-strTag)))
 		return this.ir().binary("and", this.ir().icmp("eq", this.none(x), this.none(y)), this.strEq(bare(x), bare(y)))
 	}
 
-	/// Whether unions x and y hold one value: one tag, and one string, float or T[n] by value, else the same bits and ref.
+	/// Whether unions x and y hold one value: one tag, and one string or float by value, else the same bits and ref.
 	private unionEq(x: Value, y: Value, t: i32): Value {
 		const ta = this.tagOf(x)
 		const same = this.ir().icmp("eq", ta, this.tagOf(y))
@@ -3952,27 +3953,18 @@ class Emitter {
 			}
 		}
 		const strings = alike(kind.String)
-		const fixed = if (t == this.any) [] else this.p.members(t).filter(m => this.kindOf(m) == kind.FixedArray)
-		if (strings.length == 0 && fixed.length == 0) {
+		if (strings.length == 0) {
 			return plain
 		}
 		const r = this.slot(this.i1)
 		this.ir().store(plain, r, false)
-		const when = (ms: i32[], eq: () => Value) => {
-			const yes = this.label()
-			const join = this.label()
-			this.condBr(this.ir().binary("and", same, this.tagIn(ta, ms)), yes, join)
-			this.start(yes)
-			this.ir().store(eq(), r, false)
-			this.jump(join)
-			this.start(join)
-		}
-		if (strings.length > 0) {
-			when(strings, () => this.strEq(this.unbits(x, kind.String), this.unbits(y, kind.String)))
-		}
-		for (const m of fixed) {
-			when([m], () => this.fixedEq(this.unbits(x, m), this.unbits(y, m), m))
-		}
+		const yes = this.label()
+		const join = this.label()
+		this.condBr(this.ir().binary("and", same, this.tagIn(ta, strings)), yes, join)
+		this.start(yes)
+		this.ir().store(this.strEq(this.unbits(x, kind.String), this.unbits(y, kind.String)), r, false)
+		this.jump(join)
+		this.start(join)
 		return this.ir().load(this.i1, r, false)
 	}
 
@@ -4063,7 +4055,7 @@ class Emitter {
 	}
 
 	/// The classes, tuples and objects held by value: each of which no instance is touched, a class of no C header or
-	/// builtin/, with no field embedded or a T[n] and at most tune.refs holding a ref, embedded in none, and none
+	/// builtin/, with no field embedded and at most tune.refs holding a ref, embedded in none, and none
 	/// holding itself.
 	private inlines(): HashMap[i32, bool] {
 		const p = this.p
@@ -4082,7 +4074,7 @@ class Emitter {
 			}).length
 			if ((path == null || !builtin(path) && endsWith(path, ".bob"))
 				&& !this.facts.touched.has(t)
-				&& !slots.some(s => s.embed || this.kindOf(s.t) == kind.FixedArray)
+				&& !slots.some(s => s.embed)
 				&& refs <= this.o.tune.refs) {
 				r.set(t, true)
 				all.push(t)
@@ -4269,13 +4261,13 @@ class Emitter {
 	private same(a: i32, b: i32): bool { return this.struct(this.norm(a)) == this.struct(this.norm(b)) }
 
 	/// Whether a value of t can be held by value: a class held so, or a tuple or object, as the struct of its fields,
-	/// none embedded or a T[n].
+	/// none embedded.
 	private holdable(t: i32): bool {
 		const n = this.norm(t)
 		const k = this.p.kind(n)
 		return this.inlined(n)
 			|| (k == kind.Tuple || k == kind.Object)
-				&& !this.layout(n).some(s => s.embed || this.kindOf(s.t) == kind.FixedArray)
+				&& !this.layout(n).some(s => s.embed)
 	}
 
 	/// Whether v is held by value, not by a ref.
@@ -4372,6 +4364,144 @@ class Emitter {
 		return r
 	}
 
+	/// Per local of c, of np params, how a T[n] it alone holds, of no refs and at most framed bytes, is kept off the
+	/// heap: inFrame, its elements in the frame, or asConst, a ref to a constant's data, which nothing writes; else 0.
+	/// It alone does if no closure captures it, it is only set to a T[n] just made, and each use of it is an element's,
+	/// its length's, a loop's over it or its address's.
+	private unshared(c: Code, np: i32): i32[] {
+		const r = c.locals.map(_ => 0)
+		for (const l of np ... r.length - 1) {
+			const t = c.locals[l].type
+			if (this.kindOf(t) == kind.FixedArray) {
+				const m = this.body(t)
+				r[l] = if (this.b.holdsRef(m) || this.b.bytes(m) > (framed as u64)) 0 else asConst
+			}
+		}
+		if (!r.some(x => x != 0)) {
+			return r
+		}
+		const sets = r.map(_ => 0)
+		for (const l of c.captures) {
+			r[l] = 0
+		}
+		for (const k of 0 ... c.ops.length - 1) {
+			const l = this.assigned(c, k)
+			if (l >= 0) {
+				sets[l]++
+			}
+		}
+		for (const k of 0 ... c.ops.length - 1) {
+			const o = c.ops[k]
+			const l = if (o == op.Local) c.a(k) else this.assigned(c, k)
+			if (o == op.Closure) {
+				for (const x of c.items(c.c(k))) {
+					r[x] = 0
+				}
+			} else if (l >= 0 && r[l] != 0) {
+				const by = if (k > 0) c.ops[k - 1] else op.End
+				r[l] = min(r[l], if (o == op.Local) this.usage(c, k, sets[l], c.locals[l].type)
+					else if (o != op.SetLocal) 0
+					else if (by == op.Const && this.isFixedConst(c.a(k - 1), false)) asConst
+					else if (by == op.Array || by == op.Call && this.isZero(c.a(k - 1))) inFrame
+					else 0)
+			}
+		}
+		return r
+	}
+
+	/// How the T[n] of type t that op i of c pushes, of a var set sets times, is used: asConst, only read, as are the
+	/// T[n]s it holds; inFrame, written too; else 0, or not known, as where a block opens before.
+	private usage(c: Code, i: i32, sets: i32, t: i32): i32 {
+		const e = this.p.a(this.norm(t))
+		const nested = this.kindOf(e) == kind.FixedArray
+		let above = 0 // the values on the stack above it
+		for (const k of i + 1 ... c.ops.length - 1) {
+			const o = c.ops[k]
+			const n = c.a(k)
+			switch (o) {
+				case op.Local, op.Global, op.False, op.True, op.Int, op.Float, op.Str, op.Null, op.Missing, op.Const:
+					above++
+				case op.Subscript:
+					if (above == 1) {
+						return if (nested) this.usage(c, k, 1, e) else asConst
+					}
+					above--
+				case op.SetSubscript: return if (above == 2) inFrame else 0
+				case op.Each: return if (above == 0 && sets == 1 && !nested) asConst else 0
+				case op.Member, op.Field, op.Cast, op.Is, op.Not, op.Neg:
+					if (above == 0) {
+						return if (o == op.Field && this.p.strings[n] == "length") asConst else 0
+					}
+				case op.Call:
+					const takes = this.p.items(this.p.decls[n].type).length + (if (this.p.method(n)) 1 else 0)
+					if (above < takes) {
+						return if (above == 0 && this.isLang(n, "addr") || above == 2 && this.isLang(n, "set")) inFrame
+							else if (above == 1 && this.isLang(n, "get")) asConst
+							else 0
+					}
+					above += 1 - takes
+				case op.Eq, op.Ne, op.Lt, op.Gt, op.Le, op.Ge, op.Add, op.Sub, op.Mul, op.Div, op.Rem, op.Pow, op.And, op.Or,
+					op.Xor, op.Shl, op.Shr:
+					if (above < 2) {
+						return 0
+					}
+					above--
+				default: return 0
+			}
+		}
+		return 0
+	}
+
+	/// Whether the literal whose first Init is op i is only stored in a local kept inFrame, so its values stay on the
+	/// stack until all are made, as they may read what the local held.
+	private fillsFrame(i: i32): bool {
+		const c = this.code
+		if (this.kindOf(c.a(i)) != kind.FixedArray) {
+			return false
+		}
+		let depth = 0
+		for (const k of i ... c.ops.length - 3) {
+			if (c.ops[k] == op.Init) {
+				if (c.b(k) == 0) {
+					depth++
+				}
+				if (c.b(k) == c.c(k) - 1) {
+					depth--
+				}
+				if (depth == 0) {
+					return c.ops[k + 1] == op.Array && c.items(c.c(k + 1)).length == 0 && c.ops[k + 2] == op.SetLocal
+						&& this.kept[c.a(k + 2)] == inFrame
+				}
+			}
+		}
+		return false
+	}
+
+	/// Whether d is an instance of the zero intrinsic (builtin/mem.bob).
+	private isZero(d: i32): bool { return this.isLang(d, "zero") }
+
+	/// If op i makes a constant or zero T[n] that the next stores in local l, which alone holds it (unshared), does
+	/// both, allocating none; whether it did.
+	private makes(i: i32, l: i32): bool {
+		const c = this.code
+		const d = c.a(i)
+		const fixed = c.ops[i] == op.Const
+		if (this.kept[l] == 0 || !fixed && !this.isZero(d)) {
+			return false
+		}
+		const t = c.locals[l].type
+		if (this.kept[l] == asConst) {
+			this.push(this.constRef(d), t)
+			this.setLocal(l, this.stack.pop())
+		} else if (fixed) {
+			this.b.copy(this.locals[l], this.raw(this.constRef(d)), this.b.bytes(this.body(t)) as i64)
+		} else {
+			this.ir().store(this.b.constZero(this.body(t)), this.locals[l], false)
+			this.clear(this.locals[l], t)
+		}
+		return true
+	}
+
 	/// The locals of c a closure can capture by value, as none is set once they are captured: each captured set at most
 	/// once, before the closures, and out of a loop unless made fresh in it, and set by none of the closures; of c's own
 	/// captures, as own has them, those copied in, which nothing sets.
@@ -4381,7 +4511,7 @@ class Emitter {
 		const looped = c.locals.map(_ => false)
 		const first = c.locals.map(_ => c.ops.length)
 		const fresh = c.locals.map(_ => false)
-		const ok = c.locals.map(l => this.kindOf(l.type) != kind.FixedArray)
+		const ok = c.locals.map(_ => true)
 		for (const k of 0 ... c.captures.length - 1) {
 			ok[c.captures[k]] = own[k]
 		}
@@ -4492,14 +4622,20 @@ class Emitter {
 		return if (this.fresh[n]) this.ir().load(this.ref, this.locals[n], false) else this.locals[n]
 	}
 
-	/// The length of array or string xs.
+	/// The length of array, T[n] or string xs.
 	private lenOf(xs: V): Value {
-		return if (this.kindOf(xs.t) == kind.String) this.strLen(xs.v) else this.arrLen(xs.v)
+		const k = this.kindOf(xs.t)
+		return if (k == kind.String) this.strLen(xs.v)
+			else if (k == kind.FixedArray) this.length(xs.t)
+			else this.arrLen(xs.v)
 	}
 
-	/// Where the elements of array xs, or the bytes of string xs, are.
+	/// Where the elements of array or T[n] xs, or the bytes of string xs, are.
 	private startOf(xs: V): Value {
-		return if (this.kindOf(xs.t) == kind.String) this.strBytes(xs.v) else this.elements(xs.v)
+		const k = this.kindOf(xs.t)
+		return if (k == kind.String) this.strBytes(xs.v)
+			else if (k == kind.FixedArray) xs.v
+			else this.elements(xs.v)
 	}
 
 	/// The type of an element of array type t, or of a byte of string type t.
@@ -4531,46 +4667,18 @@ class Emitter {
 		return this.header(this.ir().load(this.ref, this.ir().field(this.arrayTy, a, 2), false))
 	}
 
-	/// The value at place q of type t; a fixed array is its place.
-	private fetch(q: Value, t: i32): Value {
-		return if (this.kindOf(t) == kind.FixedArray) this.gc(q) else this.ir().load(this.ll(t), q, false)
-	}
-
-	/// Stores v at place q of type t, an array's element if elem, copying a fixed array, one of more than bulk bytes
-	/// and no refs by memcpy.
+	/// Stores v at place q of type t, an array's element if elem.
 	private put(q: Value, v: V, t: i32, elem = false) {
-		if (this.kindOf(t) == kind.FixedArray) {
-			const m = this.mem(t)
-			if (this.b.bytes(m) > bulk && !this.b.holdsRef(m)) {
-				this.ir().copy(q, this.cast(v, t), this.b.bytes(m) as i64)
-			} else {
-				this.ir().store(this.ir().load(m, this.cast(v, t), false), q, false)
-			}
-		} else {
-			const x = this.cast(v, t)
-			const s = this.ir().store(x, q, false)
-			if (elem) {
-				this.b.aliasing(s, false)
-			}
-			const w = if (this.words == null) null else this.words.get(q)
-			if (w != null) {
-				this.keep(x, w)
-			}
+		const x = this.cast(v, t)
+		const s = this.ir().store(x, q, false)
+		if (elem) {
+			this.b.aliasing(s, false)
+		}
+		const w = if (this.words == null) null else this.words.get(q)
+		if (w != null) {
+			this.keep(x, w)
 		}
 	}
-
-	/// v as a result or argument of type to: a fixed array copied to the heap, where it outlives the frame.
-	private retval(v: V, to: i32): Value {
-		if (this.kindOf(to) != kind.FixedArray) {
-			return this.cast(v, to)
-		}
-		const q = this.fixed(to)
-		this.put(q, v, to)
-		return q
-	}
-
-	/// A new cell of a value of t, of zero bytes.
-	private fixed(t: i32): Value { return this.alloc(this.mem(t)) }
 
 	/// A ref to n new zero values of t, one if n is 0, in which the collector finds refs as t lays them out.
 	private alloc(t: IrType, n: Value = 0): Value {
@@ -4659,7 +4767,7 @@ class Emitter {
 		const words = [this.ptr, this.ptr]
 		for (const k of 0 ... ts.length - 1) {
 			refs.push(copied == null || !copied[k])
-			words.push(if (refs[k]) this.ref else this.mem(ts[k]))
+			words.push(if (refs[k]) this.ref else this.ll(ts[k]))
 		}
 		const env = b.struct(words)
 		this.aside(fn, () => {
@@ -4674,7 +4782,7 @@ class Emitter {
 				for (const i of 0 ... 1) {
 					const at = this.ir().field(env, b.param(fn, i as u32), (k + 2) as u32)
 					const q = if (refs[k]) this.ir().load(this.ref, at, false) else at
-					this.push(if (copied == null) q else this.fetch(q, ts[k]), this.own(ts[k]))
+					this.push(if (copied == null) q else this.ir().load(this.ll(ts[k]), q, false), this.own(ts[k]))
 				}
 				this.invoke(eq, 0)
 				const next = this.label()
@@ -4897,7 +5005,7 @@ class Emitter {
 
 	/// The value of type t at place q.
 	private read(q: Value, t: i32): Value {
-		return if (this.packed(this.norm(t))) this.unpack(q, t) else this.fetch(q, t)
+		return if (this.packed(this.norm(t))) this.unpack(q, t) else this.ir().load(this.ll(t), q, false)
 	}
 
 	/// Stores v at place q, a field or an element, which elem says it is, of type t.
@@ -4994,12 +5102,9 @@ class Emitter {
 
 	private isInterface(n: i32): bool { return this.p.decls[this.p.a(n)].kind == decl.Interface }
 
-	/// The type of t in a frame or global, a fixed array's elements in place.
-	private mem(t: i32): IrType {
+	/// The elements of T[n] t, to which a value of it refers.
+	private body(t: i32): IrType {
 		const n = this.norm(t)
-		if (this.p.kind(n) != kind.FixedArray) {
-			return this.ll(n)
-		}
 		const e = this.stored(this.p.a(n))
 		this.fits(this.b.bytes(e) * (this.p.b(n) as u64), n) // before the type is made, as TPDE's lists its scalars
 		return this.b.array(e, this.p.b(n) as u64)
@@ -5017,7 +5122,7 @@ class Emitter {
 	private stored(t: i32): IrType {
 		const n = this.norm(t)
 		if (!this.packed(n)) {
-			return this.mem(n)
+			return this.ll(n)
 		}
 		const [_, r, size, align] = this.shape(n)
 		if (align < 8) {
@@ -5078,10 +5183,15 @@ class Emitter {
 		if (known != null) {
 			return known
 		}
-		const fields = this.layout(n).map(s => if (s.embed) this.struct(s.t) else this.stored(s.t))
+		const fields = this.layout(n).map(s => if (s.embed) this.placedAs(s.t) else this.stored(s.t))
 		const s = this.b.struct(fields)
 		this.fits(this.b.bytes(s), n)
 		return put(this.structs, n, if (this.b.bytes(s) == 0) this.b.struct([...fields, this.b.int(8)]) else s)
+	}
+
+	/// What a value of class, object, tuple or T[n] type t refers to, which an embedded field holds.
+	private placedAs(t: i32): IrType {
+		return if (this.kindOf(t) == kind.FixedArray) this.body(t) else this.struct(t)
 	}
 
 	/// Parameters start at local 0, including a method's receiver. The closure environment is implicit.
@@ -5148,8 +5258,7 @@ class Emitter {
 					return [this.debugOf(kind.I64), word(), b.debugPointer(this.debugStored(this.elem(n)), false)]
 				}), true)
 			else if (k == kind.Union) this.debugUnion(n, this.strOrNull(n))
-			else if (k == kind.FixedArray) b.debugNamed(name, this.key(n),
-				b.debugArray(this.mem(n), this.debugStored(p.a(n)), p.b(n)))
+			else if (k == kind.FixedArray) b.debugPointer(this.debugEmbedded(n), true)
 			else if (k == kind.Func) b.debugPointer(b.debugStruct(name, this.key(n), b.struct([this.ptr]), ["code"],
 				self => {
 					this.debugTypes.set(n, b.debugPointer(self, true))
@@ -5158,7 +5267,7 @@ class Emitter {
 				}), true)
 			else if (k == kind.Optional) b.debugStruct(name, this.key(n), this.ll(n), ["value", "given"],
 				_ => [this.debugOf(p.a(n)), this.debugOf(kind.Bool)])
-			else b.debugStruct(name, this.key(n), this.mem(n), [], _ => [])
+			else b.debugStruct(name, this.key(n), this.ll(n), [], _ => [])
 		this.debugTypes.set(n, d)
 		return d
 	}
@@ -5166,9 +5275,13 @@ class Emitter {
 	/// t as the checker shows it, but … if made of over 256 types, lest a name grow threefold as its parts nest.
 	private display(t: i32): string { return if (this.p.size(t) <= 256) showType(this.p, t) else "…" }
 
-	/// An embedded instance has the same fields as the object a reference points to, in place.
+	/// An embedded instance or T[n] is what a reference points to, in place.
 	private debugEmbedded(t: i32): u64 {
 		const n = this.norm(t)
+		if (this.p.kind(n) == kind.FixedArray) {
+			return this.debugRecords.get(n) ?? put(this.debugRecords, n, this.b.debugNamed(this.display(n), this.key(n),
+				this.b.debugArray(this.body(n), this.debugStored(this.p.a(n)), this.p.b(n))))
+		}
 		this.debugOf(n)
 		return this.debugRecords.get(n)!
 	}
@@ -5203,7 +5316,7 @@ class Emitter {
 					const m = ms[i]
 					const k = this.kindOf(m)
 					const t = this.debugOf(m)
-					types.push(if (!packed && (k == kind.String || k == kind.FixedArray)) b.debugPointer(t, true) else t)
+					types.push(if (!packed && k == kind.String) b.debugPointer(t, true) else t)
 					values.push(if (packed) this.tagByte(n, i) else this.id(this.own(m)))
 					offsets.push(if (packed) this.placed(r, m) else if (isNumber(k)) 8 else 16)
 				}
@@ -5218,7 +5331,19 @@ class Emitter {
 	private sizeOf(t: i32): Value { return this.b.sizeOf(this.stored(t)) }
 	private elem(t: i32): i32 { return this.p.a(this.norm(t)) }
 
-	/// The zero value of t ([Variables]) as a constant; a fixed array's is its elements'.
+	/// Stores the zero value of T[n] type t's elements at q, of zero bytes, where a boxed union's is not all zero bits.
+	private clear(q: Value, t: i32) {
+		const e = this.elem(t)
+		if (this.kindOf(e) == kind.Union && !this.packed(e)) {
+			const zs: Value[] = []
+			for (const _ of 1 ... this.p.b(this.norm(t))) {
+				zs.push(this.zero(e))
+			}
+			this.ir().store(this.b.constArray(this.stored(e), zs), q, false)
+		}
+	}
+
+	/// The zero value of t ([Variables]) as a constant; null for one that is new each time.
 	private zero(t: i32): Value {
 		const n = this.norm(t)
 		const k = this.p.kind(n)
@@ -5226,17 +5351,7 @@ class Emitter {
 			const z = if (this.holds(n, kind.Null)) kind.Null else this.p.members(n)[0]
 			return this.b.constStruct([this.tag(z), this.i64Const(0), this.b.constZero(this.ref)])
 		}
-		const e = if (k == kind.FixedArray) this.elem(n) else -1
-		if (e >= 0
-			&& (this.kindOf(e) == kind.Union && !this.packed(this.norm(e)) || this.kindOf(e) == kind.FixedArray)) {
-			// A boxed union's zero is not all zero bits.
-			const zs: Value[] = []
-			for (const _ of 1 ... this.p.b(n)) {
-				zs.push(this.zero(e))
-			}
-			return this.b.constArray(this.stored(e), zs)
-		}
-		return this.b.constZero(this.mem(n))
+		return this.b.constZero(this.ll(n))
 	}
 
 	// Decls.
@@ -5281,6 +5396,11 @@ export function listed(p: Program, ds: i32[]): i32[] {
 	}
 	return r
 }
+
+/// How a local alone holding a T[n] keeps it (Emitter.unshared), and the most bytes of one in the frame.
+const inFrame = 1
+const asConst = 2
+const framed = 4096
 
 /// The scratch pools: slots a call takes the address of, slots only loaded and stored, and the results calls return in.
 const addressed = 0

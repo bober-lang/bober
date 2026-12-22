@@ -806,12 +806,14 @@ class Unit {
 	}
 
 	/// The code of the initializer of variable or field n, converted to t; a field's runs with this. That of a field
-	/// embedded under the given key copies its object literal into the T new placed there, as assigning it does, and
-	/// gives that T. Without one, it makes the zero value where that is new ([Variables]), of a variable or of a field
-	/// new sets to it.
+	/// embedded under the given key copies its literal into the T new placed there, as assigning it does, and gives that
+	/// T. Without one, it makes the zero value where that is new ([Variables]), of a variable or of a field new sets to
+	/// it; of an embedded `T[n]`, where its elements' are.
 	private initializer(d: i32, n: Node, t: Type, self: Type | null, tps: Type[], embedded: string = ""): Code | null {
 		const init = after(n, "=")
-		if (init == null && (!fresh(t) || self != null && !members(self).some(f => f.name == this.key(n.t) && f.made))) {
+		const held = if (embedded != "" && t.kind == "fixed") t.base! else t
+		if (init == null
+			&& (!fresh(held) || self != null && !members(self).some(f => f.name == this.key(n.t) && f.made))) {
 			return null
 		}
 		const g = new Gen(this, d, Null, null, tps)
@@ -819,14 +821,20 @@ class Unit {
 		if (self != null) {
 			g.local("this", this.ty(self), decl.Readonly, thisBinding)
 		}
-		if (init == null) {
-			g.zero(t)
-		} else if (embedded == "") {
-			g.value(init, t)
+		if (embedded == "") {
+			if (init == null) {
+				g.zero(t)
+			} else {
+				g.value(init, t)
+			}
 		} else {
 			const key = this.prog.intern(embedded)
 			g.op(op.Local, 0)
-			g.expr(init)
+			if (init == null) {
+				g.zero(t)
+			} else {
+				g.expr(g.spreadOf(init, this.ty(t)) ?? init)
+			}
 			g.op(op.SetField, key)
 			g.op(op.Local, 0)
 			g.op(op.Field, key)
@@ -900,8 +908,6 @@ class Place {
 	/// The temps that keep its object and index for a compound assignment, or -1.
 	obj = -1
 	index = -1
-	/// The place of the fixed array an element of which this is, loaded instead of a copy kept in obj.
-	array: Place | null = null
 
 	constructor(load: Opcode, store: Opcode, a: i32 = 0, b: i32 = 0) {
 		this.load = load
@@ -2002,13 +2008,18 @@ class Gen {
 		this.mark(if (step) op.Step else op.Compound)
 	}
 
-	/// What `target = p` stores: of `{...v}` into a field embedding v's class, v, which storing copies into place without
-	/// making the literal first ([Classes and interfaces]); else p.
+	/// What `target = p` stores: of `{...v}` into a field embedding v's class, or `[...v]` into one embedding v's
+	/// `T[n]`, v, which storing copies into place without making the literal first ([Classes and interfaces]); else p.
 	private copied(target: Node, p: Node): Node {
 		const o = if (target.kind == "member") target.parts![0].type! else null
 		const f = if (o?.kind == "class") members(o!).find(f => f.name == this.text(target.parts![1])) else null
-		const s = if (f?.embedded == true && p.kind == "object" && p.parts!.length == 1) p.parts![0] else null
-		return if (s?.kind == "unary" && this.ty(f!.type) == this.ty(s!.parts![0].type!)) s!.parts![0] else p
+		return if (f?.embedded == true) this.spreadOf(p, this.ty(f!.type)) ?? p else p
+	}
+
+	/// The v of type t that literal p, `{...v}` or `[...v]`, only spreads, else null.
+	spreadOf(p: Node, t: i32): Node | null {
+		const s = if ((p.kind == "object" || p.kind == "array") && p.parts!.length == 1) p.parts![0] else null
+		return if (s?.kind == "unary" && this.ty(s!.parts![0].type!) == t) s!.parts![0] else null
 	}
 
 	/// Stores the tuple on the stack, or the elements temps hold, into the places array pattern p lists, each assigned
@@ -2075,24 +2086,11 @@ class Gen {
 			return at
 		}
 		const r = p.parts![0]
-		if (saved
-			&& p.kind == "index"
-			&& r.type!.kind == "fixed"
-			&& (r.kind == "token" || r.kind == "member" || r.kind == "index")) {
-			// A fixed array is a value; a copy of it in a temp would take the update.
-			const at = new Place(op.Subscript, op.SetSubscript)
-			at.type = this.ty(p.type!)
-			at.array = this.place(r, true)
-			this.expr(p.parts![1])
-			at.index = this.temp(this.ty(p.parts![1].type!))
-			this.op(op.SetLocal, at.index)
-			this.mark(op.Kept)
-			return at
-		}
-		// A local's member's object is the local, loaded again before the value, not kept in a temp; unless narrowed, as
-		// loaded it is cast.
-		const loc = if (saved && p.kind == "member" && r.kind == "token") this.localOf(r) else null
 		const i = if (p.kind == "index") p.parts![1] else null
+		// A local's member's object is the local, loaded again before the value, not kept in a temp, as a local T[n] whose
+		// index assigns nothing, which may so be kept off the heap; unless narrowed, as loaded it is cast.
+		const again = i == null || r.type!.kind == "fixed" && quiet(i)
+		const loc = if (saved && again && r.kind == "token") this.localOf(r) else null
 		const key = if (i == null) this.text(p.parts![1]) else this.fieldKey(i, r.type!)
 		const own = if (loc != null
 			&& (access(i ?? p.parts![1])?.path.length ?? 0) == 0
@@ -2121,9 +2119,6 @@ class Gen {
 
 	/// Pushes the object and index of place at kept in temps.
 	private parts(at: Place) {
-		if (at.array != null) {
-			this.load(at.array)
-		}
 		if (at.obj >= 0) {
 			this.op(op.Local, at.obj)
 		}
@@ -2715,7 +2710,7 @@ class Gen {
 				this.operand(caller, o)
 				caller.expr(ys)
 				this.operand(caller, ys.type!)
-				if (elementOf(ys.type!) != elementOf(o)) {
+				if (elementOf(ys.type!) != elementOf(o) || ys.type!.kind == "fixed") {
 					this.op(op.Array, this.ty(o), 1, this.code.list([0]))
 				} else if (ys.type!.kind != "array") {
 					this.callBuiltin("pushBytes", 0)
@@ -3143,6 +3138,9 @@ class Gen {
 					const f = Type.async(t.types![1])
 					if (fs.kind != "array" || fs.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
 						this.expr(fs)
+						if (fs.type!.kind == "fixed") {
+							this.op(op.Array, this.ty(Type.array(fs.type!.base!)), 1, this.code.list([0]))
+						}
 					} else if (fs.parts!.some(q => q.type != f)) {
 						this.race(fs.parts!, t)
 						return id
@@ -3320,7 +3318,7 @@ class Gen {
 	/// Compares the two values of type t on the stack by operator how; in an assert, == and != of references by value
 	/// ([Tests and assertions]), but of Types, one per type.
 	private compare(how: string, t: Type) {
-		const references = ["array", "tuple", "object", "class", "interface", "union"]
+		const references = ["array", "fixed", "tuple", "object", "class", "interface", "union"]
 		if (!this.asserting || how != "==" && how != "!=" || !references.includes(t.kind) || isTypeValue(t)) {
 			return this.op(opcode(how))
 		}
@@ -3415,10 +3413,9 @@ function access(k: Node | null): Access | null {
 	return if (r instanceof Access) r else null
 }
 
-/// Whether a for over t is an Each: of an array, or of a param only ever an array or fixed array, which a fixed array
-/// local is not, as the for goes over a copy of it.
+/// Whether a for over t is an Each: of an array or fixed array, or of a param only ever one.
 function eached(t: Type): bool {
-	return t.kind == "array" || t.kind == "param" && t.each(m => m.kind == "array" || m.kind == "fixed")
+	return t.kind == "array" || t.kind == "fixed" || t.kind == "param" && t.each(m => m.kind == "array" || m.kind == "fixed")
 }
 
 function holdsTypes(t: Type): bool { return isTypeValue(t) || t.kind == "array" && holdsTypes(t.params![0]) }
@@ -3516,12 +3513,17 @@ function singleDiffers(s: string, value: f64): bool {
 	return single != narrowed || float(`${value}`, true) != single
 }
 
+/// Whether evaluating p assigns nothing, as it calls and awaits nothing.
+function quiet(p: Node): bool {
+	return (p.kind == "token" || p.kind == "paren" || p.kind == "binary" || p.kind == "member" || p.kind == "index")
+		&& (p.parts ?? []).every(quiet)
+}
+
 /// Whether the zero value of t is new each time, not a constant: of an array, tuple or class, or as of a param's
-/// instantiation or a T[n]'s elements ([Variables]).
+/// instantiation ([Variables]).
 function fresh(t: Type): bool {
 	return switch (t.kind) {
-		case "array", "tuple", "class", "param": true
-		case "fixed": fresh(t.base!)
+		case "array", "fixed", "tuple", "class", "param": true
 		default: false
 	}
 }
