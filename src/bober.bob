@@ -216,8 +216,8 @@ class Skill {}
 export class Build @optarg.Cc @optarg.Verbose {
 	/// write the output to this file
 	o: string @optarg.Value["<file>"] = ""
-	/// write LLVM IR instead of an object
-	emitLLVM: bool @optarg.Name["emit-llvm"] @optarg.Verbose = false // as LLVM gets it
+	/// write LLVM IR instead of an object; with -release, of the whole program, optimized, into directory -o
+	emitLLVM: bool @optarg.Name["emit-llvm"] @optarg.Verbose = false // without -release, as LLVM gets it
 	compile: ...Compile
 	args: string[] @optarg.Rest @optarg.Value["[file]"] = []
 }
@@ -517,6 +517,8 @@ function command(c: Command): i32 {
 				buildPackage(c.compile)
 			} else if (c.o == "") {
 				throw new CompileError("build <file.bob> takes -o <out>")
+			} else if (c.emitLLVM && c.compile.release) {
+				inspectProgram(given(c.args[0]), given(c.o), c.compile)
 			} else if (c.compile.wasm || c.compile.js) {
 				toTarget(given(c.args[0]), false, c.compile, given(c.o))
 			} else {
@@ -916,7 +918,10 @@ export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
 }
 
 /// The name of main's files in build/tmp and build/kept, which no other path has.
-function flat(main: string): string { return replace(replace(normal(main), "%", "%25"), "/", "%2F") }
+function flat(main: string): string { return escaped(normal(main)) }
+
+/// path as one file name, its own for each path.
+function escaped(path: string): string { return replace(replace(path, "%", "%25"), "/", "%2F") }
 
 /// The tests of main to run: the lock of their log, held till their report is kept, which a bober test running them at
 /// once waits for, when, by the files' clock, before their build reads any, and what is kept of them by the same code.
@@ -1847,7 +1852,6 @@ export function ignored(c: Builds): string | null {
 	}
 	const llvm = f.release || ir || !build
 	return first(if (build) "build" else "-release", if (build || f.release) levels else [])
-		?? first("-emit-llvm", [["-release", ir && f.release]])
 		?? first("a build but -release or -emit-llvm", [["-baseline", f.baseline && !f.release && !ir]])
 		?? first("a build by TPDE alone", [["-mllvm", mllvm[1] && !llvm]])
 }
@@ -2045,6 +2049,38 @@ function inspect(path: string, out: string, f: Compile, ir: bool) {
 		save(out, b.text())
 	} else {
 		b.emit(out, false)
+	}
+}
+
+/// The build command on the file of a program's main module, if -release -emit-llvm: writes into the directory out what
+/// -release makes the program's code of, as LLVM assembly: each of its modules as LLVM optimized it (program), named by
+/// its path, / as %2F, and main.ll, C's main (starter). Not the run time nor other C, which release links as objects.
+/// Throws if out holds another .ll, as of a module the program had, lest it be taken for one of the program's.
+function inspectProgram(path: string, out: string, f: Compile) {
+	const p = monomorphized([path], false, f, streamSources([path]), [], 0)[0]
+	const main = p.module(normal(path))
+	const ms = program(p, [main])
+	const o = { main: -1, tests: false, tune: f.tuned }
+	const facts = learned(p, o, ms)
+	const file = (m: i32) => {
+		const path = shown(p.modules[m].path)
+		const source = split(path, ": ")[0]
+		// a C header's has the names imported of it, more than a file name holds
+		return `${escaped(source)}${if (source == path) "" else `.${hash(path)}`}.ll`
+	}
+	const files = ["main.ll", ...ms.map(file)]
+	mkdirAll(out)
+	const other = readDir(out).find(e => endsWith(e.name, ".ll") && !files.includes(e.name))
+	if (other != null) {
+		throw new CompileError(`${join(out, other.name)} is not of ${path}: remove it, or give -o another directory`)
+	}
+	const write = (file: string, b: LLVM) => {
+		save(join(out, file), b.optimized())
+		b.dispose()
+	}
+	write("main.ll", starter(p, main, false, shown(`${dir}/${name(path)}`)))
+	for (const m of ms) {
+		write(file(m), releaseModule(p, m, o, f, facts))
 	}
 }
 
@@ -2251,8 +2287,8 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	const ms = program(p, mains)
 	// It is compiled as tuned; a release build's, <path>^R@..., as its program whole learns, as LLVM is
 	// told, and against builtin/ as it is: of those too.
-	let facts: Facts | null = if (c.release) learn(p, o, m => new LLVM(p.modules[m].sourcePath), ms) else new Facts()
-	const learned = encode(c.tuned)
+	let facts: Facts | null = if (c.release) learned(p, o, ms) else new Facts()
+	const told = encode(c.tuned)
 		+ (if (c.release) `${facts!.names}${c.baseline}${c.mllvm}${ms.filter(m => builtin(p.modules[m].path)).map(m => abi(p, m))}`
 			else "")
 	const parts: string[] = []
@@ -2312,7 +2348,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
 		p.modules[m].bc = if (fine) "" else bc
 		names.push(`${path}^bc@${hash(madeOf(p, m, bc))}`)
-		versions.push(unitVersion(p, m, bc, learned) + marker(lang))
+		versions.push(unitVersion(p, m, bc, told) + marker(lang))
 		if ((fine || !ms.includes(m)) && lacks(names[m])) {
 			l.add(cached(new Object(names[m], machine.arch), l.sink, bc, bound.get(path)?.bytes(path) ?? "", ""))
 		}
@@ -2376,7 +2412,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 			}
 			continue
 		}
-		const version = unitVersion(p, m, bc, `${signatures(p, m, bodies!)[0]}${learned}${facts!.version.get(m) ?? ""}`)
+		const version = unitVersion(p, m, bc, `${signatures(p, m, bodies!)[0]}${told}${facts!.version.get(m) ?? ""}`)
 		const opt = `${path}^R${version}`
 		if (lacks(opt, [`${path}^R`])) {
 			made.push(opt)
@@ -2777,16 +2813,27 @@ function pinned(at: string, tmp: string): string {
 	return own
 }
 
-/// Module m of p, compiled by LLVM as o says and facts say, of a release build, as the object name. It holds bc, its
-/// bytecode as lowered, in section bober_bc, which a build links rather than checks the module of (lowered), its Bound,
-/// if any (src/lift.bob), in bober_bind, and the object file LLVM made, in bober_obj, which executable links.
-function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts,
-	sink: Sink): Object {
+/// What emitting p's program of the modules ms whole, a release build's, learns, each made and dropped once for it.
+function learned(p: Program, o: Options, ms: i32[]): Facts throws CompileError {
+	return learn(p, o, m => new LLVM(p.modules[m].sourcePath), ms)
+}
+
+/// Module m of p for LLVM to optimize and compile, as o says and facts (learned) say, of a release build.
+function releaseModule(p: Program, m: i32, o: Options, f: Compile, facts: Facts): LLVM throws CompileError {
 	const b = new LLVM(p.modules[m].sourcePath, 2, !f.baseline)
 	emit(p, m, b, o, facts)
 	if (f.verify) {
 		b.verify()
 	}
+	return b
+}
+
+/// Module m of p, compiled by LLVM as o says and facts say, of a release build, as the object name. It holds bc, its
+/// bytecode as lowered, in section bober_bc, which a build links rather than checks the module of (lowered), its Bound,
+/// if any (src/lift.bob), in bober_bind, and the object file LLVM made, in bober_obj, which executable links.
+function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: string, f: Compile, facts: Facts,
+	sink: Sink): Object {
+	const b = releaseModule(p, m, o, f, facts)
 	const bytes = b.object()
 	b.dispose()
 	return cached(new Object(name, machine.arch), sink, bc, bound, "", bytes)
@@ -3087,20 +3134,24 @@ function cached(x: Object, sink: Sink, bc: string, bound: string, record: string
 	return x
 }
 
+/// The module, named name, of a C main calling the entry of p's module m, or of its tests.
+function starter(p: Program, m: i32, tests: bool, name: string): LLVM {
+	const b = new LLVM(name)
+	const f = b.function("main", b.fn(b.int(32), [b.int(32), b.ptr()]), false)
+	b.at(b.block(f))
+	const start = b.fn(b.int(32), [b.int(32), b.ptr(), b.int(32)])
+	b.ret(b.call(start, b.function(entry(p, m, tests), start, false),
+		[b.param(f, 0), b.param(f, 1), b.constInt(b.int(32), -1)]))
+	return b
+}
+
 /// The executable of main, or of its tests, of p's program of mains, a release build's, build/<name> or
 /// build/<name>.test: linked, as ld does, of the object file that the image at, this build's own link to it, removed
 /// once read, holds of each of its modules, of files, and of a C main calling the entry.
 function executable(p: Program, mains: i32[], files: string[], at: string, main: string, tests: bool): string {
 	const exe = `${dir}/${name(main)}${if (tests) ".test" else ""}`
-	const b = new LLVM(shown(exe))
-	const t = b.fn(b.int(32), [b.int(32), b.ptr()])
-	const f = b.function("main", t, false)
-	b.at(b.block(f))
-	const start = b.fn(b.int(32), [b.int(32), b.ptr(), b.int(32)])
-	b.ret(b.call(start, b.function(entry(p, p.module(normal(main)), tests), start, false),
-		[b.param(f, 0), b.param(f, 1), b.constInt(b.int(32), -1)]))
 	const objects = [`${exe}.o`]
-	b.emit(objects[0], false)
+	starter(p, p.module(normal(main)), tests, shown(exe)).emit(objects[0], false)
 	const l = new Linker(machine, format, new Bytes(mapFile(at)))
 	for (const m of program(p, mains)) {
 		objects.push(`${exe}.${m}.o`)

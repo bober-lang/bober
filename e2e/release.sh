@@ -78,3 +78,12 @@ without() { # program, then what of Bober and of C it is not to hold
 without One bobTwo c_two
 without Two bobOne c_one
 without unread "bobTwo neverCalled unused" c_two
+# build -release -emit-llvm writes the LLVM of what it links, a file per module, again as before, but not beside another
+# program's.
+ll() { CI=1 "$bober" build -release -emit-llvm -o ll $1.bob 2>&1; }
+ll unread
+ll unread
+ls ll | grep -v '%2Fbober\|both.c'
+if grep -l 'define.*neverCalled\|define.*bobTwo' ll/*; then echo "ll has what main does not reach"; fi
+grep -c 'define.*@main(' ll/main.ll
+if ll One; then echo "took another program's directory"; fi
