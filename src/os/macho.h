@@ -11,6 +11,5 @@
   extern type s##_end[] __asm("section$end$" name) __attribute__((weak))
 
 #define SYM(s) "_" #s
-#define IMAGE 0  // whose stack maps' addresses are pointers
 #define PROBES
 #define PROBE(name, v)

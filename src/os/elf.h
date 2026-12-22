@@ -17,7 +17,6 @@
 
 /// The image's first byte (Format.image, src/link), or 0 where lld links.
 extern const char bober_image[] __attribute__((weak));
-#define IMAGE ((uintptr_t)bober_image)
 
 /// A USDT probe bober:name of an int64_t, which perf and bpftrace can attach to: a nop until they do. Its ELF note says
 /// where the nop is and in which register the value. perf finds the nop's file offset by that of .stapsdt.base, so
