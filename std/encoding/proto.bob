@@ -4,6 +4,8 @@
 //! in proto3, fields that are zero, false, "" or [] are not written, but an enum always is, so give them zero initial
 //! values. Decoding is strict: a known field of another wire type, or a value out of its type's range or enum, fails.
 
+import { zero } from "../../builtin/mem"
+import { Encoding } from "../../builtin/tag"
 import { bits, fromBits } from "../../builtin/math"
 import * as encoding from "../encoding"
 import { maxOf, minOf } from "../limits"
@@ -13,18 +15,18 @@ import { Reader, Writer } from "./binary"
 
 /// Tags a field to be number N, from 1 to 536870911 and above the field before; the fields after it are numbered on
 /// from N.
-export class Field[N extends i32] {}
+export class Field[N extends i32] @Encoding {}
 /// Tags a union field to be a oneof, which holds member T as field N, from 1 to 536870911 and above the field before;
 /// each member but null needs one. The fields after it are numbered on from its largest N.
-export class Case[T, N extends i32] {}
+export class Case[T, N extends i32] @Encoding {}
 /// Tags an integer field to be a sint32 or sint64: a varint, ZigZag-encoded.
-export class ZigZag {}
+export class ZigZag @Encoding {}
 /// Tags an integer field to be fixed32 or sfixed32 if of 32 bits or fewer, else fixed64 or sfixed64.
-export class Fixed {}
+export class Fixed @Encoding {}
 /// Tags a string field to hold the unknown fields decoding skips, as they were, and to encode them back.
-export class Rest {}
+export class Rest @Encoding {}
 /// ../encoding's Skip, for protobuf alone.
-export class Skip {}
+export class Skip @Encoding {}
 
 /// How an integer is encoded, by its field's tags.
 type Int = "varint" | "zigzag" | "fixed"
@@ -131,15 +133,16 @@ function wireOf[T](how: Int): u64 {
 function fields[T](w: Writer, v: T): void {
 	let n: u64 = 0
 	for (const f of T.fields) {
-		if (has(f.tags, Rest)) {
+		const tags = encoding.tagsOf(T, f)
+		if (has(tags, Rest)) {
 			if (f.type == string) {
 				w.raw(v[f.name])
 			}
-		} else if (!encoding.skips(f.tags, Skip)) {
-			n = number(f.tags, n)
+		} else if (!encoding.skips(tags, Skip)) {
+			n = number(tags, n)
 			const x = v[f.name]
 			if (!empty(x)) {
-				field(w, n, x, f.tags)
+				field(w, n, x, tags)
 			}
 		}
 	}
@@ -231,12 +234,74 @@ function delimited(w: Writer, s: string) {
 	w.raw(s)
 }
 
-/// The message T that s holds, a class or tuple; fields left out keep their initial values.
+/// The message T that s holds, a class or tuple; fields left out keep their initial values. Of a class whose constructor
+/// has params, one left out without a default is false, zero, "" or [], or null if its type holds it; of another type,
+/// as a message, it is an error.
 export function decode[T extends Decodable](s: string): T throws ParseError {
 	switch (T.kind) {
-		case "class", "tuple": return new Decoder(s).fields(new T())
+		case "class":
+			const d = new Decoder(s)
+			return if (encoding.made(T)) d.made[T]([[0, s.length]], 0) else d.fields(encoding.fresh[T]())
+		case "tuple": return new Decoder(s).fields(new T())
 		default: throw new ParseError("syntax", 0) // not a message
 	}
+}
+
+/// Whether T is a message of a class whose constructor has params, or a union of one: made once all its fields are read.
+function late(T: Type): bool {
+	for (const M of T.members) {
+		if (M.kind == "class" && encoding.made(M) && !encoding.unmarshals(M)) {
+			return true
+		}
+	}
+	return T.kind == "class" && encoding.made(T) && !encoding.unmarshals(T)
+}
+
+/// Whether a field of T is late.
+function anyLate(T: Type): bool {
+	for (const f of T.fields) {
+		if (late(f.type)) {
+			return true
+		}
+	}
+	return false
+}
+
+/// Whether number n is of the field of type T and tags, itself numbered k.
+function numbers(T: Type, tags: Type[], k: u64, n: u64): bool {
+	for (const M of T.members) {
+		if (M.kind != "null" && enum(T) == "" && numberOf(T, tags, M, k) == n) {
+			return true
+		}
+	}
+	return k == n && T.kind != "fixed"
+}
+
+/// Field n of a message, its key at key, its value of wire type wire from at to end.
+class Entry {
+	n: u64
+	wire: u64
+	key: i32
+	at: i32
+	end: i32
+	known = false
+
+	constructor(n: u64, wire: u64, key: i32, at: i32, end: i32) {
+		this.n = n
+		this.wire = wire
+		this.key = key
+		this.at = at
+		this.end = end
+	}
+}
+
+/// The entries of the field of type T and tags, numbered k, marked known.
+function its(T: Type, tags: Type[], k: u64, entries: Entry[]): Entry[] {
+	return entries.filter(e => {
+		const known = numbers(T, tags, k, e.n)
+		e.known = e.known || known
+		return known
+	})
 }
 
 /// Reads up to end, where the message or packed field being read ends.
@@ -254,6 +319,29 @@ class Decoder {
 
 	/// Message r, with the fields up to end read into it.
 	fields[T extends Decodable](r: T): T throws ParseError {
+		if (anyLate(T)) {
+			const end = this.end
+			const entries = this.entries([[this.pos, end]])
+			let k: u64 = 0
+			for (const f of T.fields) {
+				if (!has(f.tags, Rest) && !encoding.skips(f.tags, Skip)) {
+					k = number(f.tags, k)
+					const es = its(f.type, f.tags, k, entries)
+					if (es.length > 0) {
+						r[f.name] = this.read[f.type](r[f.name], es, k, f.tags)
+					}
+				}
+			}
+			for (const f of T.fields) {
+				if (f.type == string && has(f.tags, Rest)) {
+					const rest: string = r[f.name]
+					r[f.name] = rest + this.unknown(entries)
+				}
+			}
+			this.pos = end
+			this.end = end
+			return r
+		}
 		while (this.pos < this.end) {
 			const at = this.pos
 			const [n, wire] = this.next()
@@ -288,6 +376,119 @@ class Decoder {
 			}
 		}
 		return r
+	}
+
+	/// The T made of the params that the message in spans, each from a start to an end, holds, its field's key at key.
+	made[T extends Decodable](spans: [i32, i32][], key: i32): T throws ParseError {
+		const args = zero[T.constructor.args]()
+		const entries = this.entries(spans)
+		let k: u64 = 0
+		for (const p of T.constructor.params) {
+			if (!has(p.tags, Rest)) {
+				if (!encoding.skips(p.tags, Skip)) {
+					k = number(p.tags, k)
+				}
+				const es = if (encoding.skips(p.tags, Skip)) [] else its(p.type, p.tags, k, entries)
+				if (es.length > 0) {
+					args[p.index] = this.read[p.type](null, es, k, p.tags)
+				} else if (!p.optional) {
+					args[p.index] = encoding.absent[p.type](true, p.name, key)
+				}
+			}
+		}
+		for (const p of T.constructor.params) {
+			if (p.type == string && has(p.tags, Rest)) {
+				args[p.index] = this.unknown(entries)
+			}
+		}
+		return new T(...args)
+	}
+
+	/// The fields of the message in spans.
+	entries(spans: [i32, i32][]): Entry[] throws ParseError {
+		const entries: Entry[] = []
+		const outer = this.end
+		for (const [start, end] of spans) {
+			this.pos = start
+			this.end = end
+			while (this.pos < end) {
+				const key = this.pos
+				const [n, wire] = this.next()
+				const at = this.pos
+				this.skip(n, wire)
+				entries.push(new Entry(n, wire, key, at, this.pos))
+			}
+		}
+		this.end = outer
+		return entries
+	}
+
+	/// The bytes of those of entries not known.
+	unknown(entries: Entry[]): string {
+		let s = ""
+		for (const e of entries) {
+			if (!e.known) {
+				s += this.bytes.slice(e.key, e.end)
+			}
+		}
+		return s
+	}
+
+	/// The value of a field of type T and tags, numbered k, that entries, one or more, hold, over v, that before.
+	read[T extends Decodable](v: T | null, entries: Entry[], k: u64, tags: Type[]): T throws ParseError {
+		if (T.kind == "union" && enum(T) == "") {
+			let x = v
+			let from = 0
+			while (from < entries.length) {
+				// Entries of one member in a row merge, one of another replaces.
+				const n = entries[from].n
+				let to = from + 1
+				while (to < entries.length && entries[to].n == n) {
+					to++
+				}
+				for (const M of T.members) {
+					if (M.kind != "null" && numberOf(T, tags, M, k) == n) {
+						x = this.member[M](if (x instanceof M) x else null, entries.slice(from, to), tags)
+					}
+				}
+				from = to
+			}
+			return x as T
+		}
+		return this.member[T](v, entries, tags)
+	}
+
+	/// As read, of a T that is no oneof.
+	member[T extends Decodable](v: T | null, entries: Entry[], tags: Type[]): T throws ParseError {
+		const outer = this.end
+		if (late(T)) {
+			const spans: [i32, i32][] = []
+			for (const e of entries) {
+				this.key = e.key
+				this.want(e.wire, len)
+				spans.push([e.end - this.sized(e), e.end])
+			}
+			this.key = entries[0].key
+			this.open()
+			const r = this.made[T](spans, entries[0].key)
+			this.depth--
+			return r
+		}
+		let x = v
+		for (const e of entries) {
+			this.key = e.key
+			this.pos = e.at
+			this.end = e.end
+			x = if (x == null) this.value[T](e.wire, ints(tags)) else this.field[T](x, e.wire, ints(tags))
+		}
+		this.end = outer
+		return x as T
+	}
+
+	/// The bytes of e's length-delimited value.
+	sized(e: Entry): i32 throws ParseError {
+		this.pos = e.at
+		return this.uleb() as i32
 	}
 
 	/// v, the value so far of a field of type T, with the value of wire type wire here read into it: appended, if
@@ -328,7 +529,22 @@ class Decoder {
 				this.want(wire, len)
 				return this.raw(this.length() - this.pos).copy() // not keeping all of s alive
 			case "array": return this.field[T]([], wire, how)
-			case "class", "tuple": return this.merge(new T(), wire)
+			case "class":
+				if (encoding.unmarshals(T)) {
+					return encoding.unmarshal[T](this.value[string](wire, "varint"), this.key)
+				}
+				if (encoding.made(T)) {
+					const key = this.key
+					this.want(wire, len)
+					const end = this.length()
+					this.open()
+					const r = this.made[T]([[this.pos, end]], key)
+					this.depth--
+					this.pos = end
+					return r
+				}
+				return this.merge(encoding.fresh[T](), wire)
+			case "tuple": return this.merge(new T(), wire)
 			case "union":
 				const at = this.pos
 				const numeric = enum(T) == "int"

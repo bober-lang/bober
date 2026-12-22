@@ -3,6 +3,8 @@
 //! class is an element with a child element per field, a scalar its element's text; tags make a field an attribute or
 //! the text. Decoding is strict as json's.
 
+import { zero } from "../../builtin/mem"
+import { Encoding } from "../../builtin/tag"
 import { unredacted } from "../../builtin/show"
 import { indexOf, occurs, startsWith } from "../algo"
 
@@ -135,15 +137,15 @@ export function serialize(n: Node): string {
 }
 
 /// Tags a scalar field to be an attribute.
-export class Attr {}
+export class Attr @Encoding {}
 /// Tags a string field to be the element's text.
-export class Text {}
+export class Text @Encoding {}
 /// Tags a class or field to be named K.
-export class Name[K extends string] {}
+export class Name[K extends string] @Encoding {}
 /// Tags a field to leave out of encoding and decoding.
-export class Skip {}
+export class Skip @Encoding {}
 /// ../encoding's OmitEmpty, for XML alone.
-export class OmitEmpty {}
+export class OmitEmpty @Encoding {}
 
 export function encode[T](v: T): string {
 	return serialize(element(encoding.key((typeof v).tags, Name, (typeof v).name), v))
@@ -1011,15 +1013,16 @@ function element[T](n: string, v: T): Node {
 			}
 		}
 		case "class", "object", "interface": for (const f of t.fields) {
-			const k = encoding.key(f.tags, Name, f.name)
-			if (encoding.omits(f.tags, Skip, OmitEmpty, v[f.name])) {
+			const tags = encoding.tagsOf(t, f)
+			const k = encoding.key(tags, Name, f.name)
+			if (encoding.omits(tags, Skip, OmitEmpty, v[f.name])) {
 				continue
-			} else if (has(f.tags, Attr)) {
+			} else if (has(tags, Attr)) {
 				const s = format(v[f.name])
 				if (s != null) {
 					el.attrs.push(new Attribute(k, s))
 				}
-			} else if (has(f.tags, Text)) {
+			} else if (has(tags, Text)) {
 				el.insert(new Node("text", "", format(v[f.name]) ?? ""))
 			} else {
 				children(el, k, v[f.name])
@@ -1088,7 +1091,10 @@ function value[T extends Decodable](n: Node): T throws ParseError {
 			if (encoding.unmarshals(T)) {
 				return encoding.unmarshal[T](value[string](n), n.at)
 			}
-			const r = new T()
+			if (encoding.made(T)) {
+				return made[T](n)
+			}
+			const r = encoding.fresh[T]()
 			for (const a of n.attrs) {
 				let known = a.ns == xmlnsNS
 				for (const f of T.fields) {
@@ -1146,6 +1152,90 @@ function value[T extends Decodable](n: Node): T throws ParseError {
 			}
 			return scalar[T](n.text(), n.at)
 	}
+}
+
+/// The T made of the params that the element n holds; an array one without an element is [].
+function made[T extends Decodable](n: Node): T throws ParseError {
+	const args = zero[T.constructor.args]()
+	const attrs = n.attrs.map(a => a.ns == xmlnsNS) // whether each is known
+	const nodes = n.children.map(c => c.kind == "comment" || c.kind == "instruction"
+		|| c.kind == "text" && trim(c.data) == "")
+	for (const p of T.constructor.params) {
+		const k = encoding.key(p.tags, Name, p.name)
+		const skip = encoding.skips(p.tags, Skip)
+		const may = p.type.kind == "array" || encoding.omitsEmpty(p.tags, OmitEmpty)
+		if (!skip && has(p.tags, Attr)) {
+			let text: string | null = null
+			for (const i of 0 ... n.attrs.length - 1) {
+				const a = n.attrs[i]
+				if (a.name == k) {
+					text = a.value
+					attrs[i] = true
+				}
+			}
+			if (text != null) {
+				args[p.index] = scalar[p.type](text, n.at)
+			} else if (!p.optional) {
+				args[p.index] = encoding.absent[p.type](may, k, n.at)
+			}
+		} else if (!skip && has(p.tags, Text) && p.type == string) {
+			let text = ""
+			for (const i of 0 ... n.children.length - 1) {
+				const c = n.children[i]
+				if (c.kind == "text") {
+					text += c.data
+					nodes[i] = true
+				}
+			}
+			if (text != "" || !p.optional) {
+				args[p.index] = text
+			}
+		} else {
+			const its: Node[] = []
+			for (const i of 0 ... n.children.length - 1) {
+				const c = n.children[i]
+				if (!skip && c.kind == "element" && c.name == k) {
+					its.push(c)
+					nodes[i] = true
+				}
+			}
+			if (its.length > 0) {
+				args[p.index] = each[p.type](its)
+			} else if (!p.optional) {
+				args[p.index] = encoding.absent[p.type](may, k, n.at)
+			}
+		}
+	}
+	if (attrs.indexOf(false) >= 0) {
+		throw new ParseError("syntax", n.at)
+	}
+	const bad = nodes.indexOf(false)
+	if (bad >= 0) {
+		throw new ParseError("syntax", n.children[bad].at)
+	}
+	return new T(...args)
+}
+
+/// The T that the elements ns, one or more, hold: an array, or an array or null, of each, else the last's.
+function each[T extends Decodable](ns: Node[]): T throws ParseError {
+	if (T.kind == "array") {
+		const xs: T = []
+		for (const n of ns) {
+			xs.push(value[T.elem](n))
+		}
+		return xs
+	}
+	if (T.kind == "union" && T.members.length == 2 && T.members[0].kind == "array" && T.members[1].kind == "null") {
+		for (const A of T.members) {
+			if (A.kind != "null") {
+				return each[A](ns)
+			}
+		}
+	}
+	for (const n of ns.slice(0, ns.length - 1)) {
+		value[T](n)
+	}
+	return value[T](ns[ns.length - 1])
 }
 
 /// xs, or a new array if null, with the item c holds pushed; A is an array.
