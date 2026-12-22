@@ -7,9 +7,9 @@ import { showUint } from "./string"
 import { Redact } from "./tag"
 import { typeHash } from "./type"
 
-/// A class and the mixin at offset zero share an address, so track cycles per type. A const initializer can
-/// throw before the top-level lets have run.
-let showing: [u64, u64][] | null = null
+/// The ids and type hashes of the class instances a show is within, the outermost first: a cycle passes through one,
+/// as a type refers to itself only through a class; a class and the mixin at its offset zero share an id.
+type Within = [u64, u64][]
 
 /// x as a template converts it when its type has no toString of its own: by its structure, as JSON writes it.
 ///
@@ -19,7 +19,8 @@ let showing: [u64, u64][] | null = null
 /// string as is, an integer in decimal, a float in the shortest decimal that round-trips, a bool as `true`/`false`,
 /// `null` as `null`, a `Type` by its name, an array, fixed array or tuple as `[a, b]`, and an object or class as `{"k": v}`, its
 /// elements and fields each by their own `toString`, strings among them quoted, and an instance met again within
-/// itself as `[Circular]`. A value of a distinct type or class tagged `@Redact` (builtin/tag.bob) converts as
+/// itself as `[Circular]`, though not past a `toString` a class declares or an interface dispatches to, which starts
+/// afresh: a cycle through one recurses without end. A value of a distinct type or class tagged `@Redact` (builtin/tag.bob) converts as
 /// `[REDACTED]`, though its class declares a toString, there too; `as` its base gives what it holds.
 ///
 /// ```
@@ -31,44 +32,47 @@ let showing: [u64, u64][] | null = null
 /// `${{ user: "ann", pw: pw }}` == `{"user": "ann", "pw": [REDACTED]}`
 /// (pw as string) == "hunter2"
 /// ```
-export function show[T](x: T): string {
+export function show[T](x: T): string { return showIn(x, []) }
+
+/// x as show shows it within the instances seen, which a toString of x's own does not see: a cycle through one
+/// recurses without end ([String conversion]).
+function showIn[T](x: T, seen: Within): string {
 	if (redacted[T]()) {
 		return "[REDACTED]"
 	}
 	switch (T.kind) {
 		case "null": return "null"
 		case "bool", "int", "float", "string": return unredacted(x)
-		case "literal": return show[string | bool | i64 | null](T.value)
+		case "literal": return showIn[string | bool | i64 | null](T.value, seen)
 		case "type": return x.name
 		case "array", "fixed":
 			const es: string[] = []
 			for (const e of x) {
-				es.push(item(e))
+				es.push(itemIn(e, seen))
 			}
 			return `[${es.join(", ")}]`
 		case "tuple":
 			const es: string[] = []
 			for (const f of T.fields) {
-				es.push(item(x[f.name]))
+				es.push(itemIn(x[f.name], seen))
 			}
 			return `[${es.join(", ")}]`
-		case "object": return fields(x)
+		case "object": return fields(x, seen)
 		case "class":
 			const id = idOf(x)
-			showing ??= []
-			const seen = showing!
-			for (const [other, t] of seen) {
-				if (id == other && typeHash[T]() == t) {
+			const t = typeHash[T]()
+			for (const [other, u] of seen) {
+				if (id == other && t == u) {
 					return "[Circular]"
 				}
 			}
-			seen.push([id, typeHash[T]()])
-			const s = fields(x)
+			seen.push([id, t])
+			const s = fields(x, seen)
 			seen.pop()
 			return s
 		case "union": for (const M of T.members) {
 			if (x instanceof M) {
-				return `${x}`
+				return textIn(x, seen)
 			}
 		}
 	}
@@ -79,7 +83,7 @@ export function show[T](x: T): string {
 /// (std/encoding), which is no human-facing output.
 export function unredacted[T](x: T): string { return scalar(x) ?? show(x) }
 
-/// A scalar's text for encoding, independent of the state show uses to detect cycles.
+/// A bool's, number's or string's text for encoding, else null.
 export function scalar[T](x: T): string | null {
 	switch (T.kind) {
 		case "bool": return if (x) "true" else "false"
@@ -103,12 +107,12 @@ export function redacted[T](): bool {
 	return false
 }
 
-/// x, an object or class instance, as show shows it: `{"k": v}`.
-function fields[T](x: T): string {
+/// x, an object or class instance, as show shows it within seen: `{"k": v}`.
+function fields[T](x: T, seen: Within): string {
 	const fs: string[] = []
 	for (const f of T.declaredFields) {
 		if (f.type.kind != "function") {
-			fs.push(`${quoted(f.name)}: ${item(x[f.name])}`)
+			fs.push(`${quoted(f.name)}: ${itemIn(x[f.name], seen)}`)
 		}
 	}
 	return `{${fs.join(", ")}}`
@@ -116,20 +120,48 @@ function fields[T](x: T): string {
 
 /// x as an element or field of what show shows, or a value a failed assert shows: a string quoted, also as a union's
 /// member or a literal, but a redacted one as show shows it, else by its toString.
-export function item[T](x: T): string {
+export function item[T](x: T): string { return itemIn(x, []) }
+
+/// x as item shows it within seen.
+function itemIn[T](x: T, seen: Within): string {
 	if (redacted[T]()) {
-		return show(x)
+		return showIn(x, seen)
 	}
 	switch (T.kind) {
 		case "string": return quoted(x)
-		case "literal": return item[string | bool | i64 | null](T.value)
+		case "literal": return itemIn[string | bool | i64 | null](T.value, seen)
 		case "union": for (const M of T.members) {
 			if (x instanceof M) {
-				return item(x)
+				return itemIn(x, seen)
 			}
 		}
 	}
-	return `${x}`
+	return textIn(x, seen)
+}
+
+/// x by its toString, as `${x}` gives it: one of its type's own, or an interface's, which sees nothing of seen, else
+/// show's within seen.
+function textIn[T](x: T, seen: Within): string {
+	if (T.kind == "interface" || ownToString[T]()) {
+		return `${x}`
+	}
+	return showIn(x, seen)
+}
+
+/// Whether T has a toString of its own: one it declares, or one a mixin of it has, a mixin being a field declaredFields
+/// lists and fields does not.
+function ownToString[T](): bool {
+	for (const m of T.methods) {
+		if (m.name == "toString") {
+			return true
+		}
+	}
+	for (const d of T.declaredFields) {
+		if (!T.fields.some(f => f.name == d.name) && ownToString[d.type]()) {
+			return true
+		}
+	}
+	return false
 }
 
 /// a and b, which an assert failed to find equal, as it shows them: on a line each after two spaces, the lines only in a
