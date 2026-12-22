@@ -2,7 +2,7 @@
 //! owners' type params; Copy copies a decl's code for one, substituting the env and folding what it knows.
 
 import { bits, fromBits } from "../builtin/math"
-import { lastIndexOf, startsWith } from "../std/algo"
+import { endsWith, lastIndexOf, startsWith } from "../std/algo"
 import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { parseFloat } from "../std/float"
@@ -740,7 +740,7 @@ export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
 /// Whether member d embeds its type.
 export function embedded(p: Program, d: i32): bool { return (p.decls[d].mods & decl.Embed) != 0 }
 /// Whether member d is a `...T`, whose members it has as its own.
-function mixin(p: Program, d: i32): bool { return (p.decls[d].mods & decl.Mixin) != 0 }
+export function mixin(p: Program, d: i32): bool { return (p.decls[d].mods & decl.Mixin) != 0 }
 
 /// The types whose members class or interface decl d has as its own: those it embeds, and those it extends or implements.
 function bases(p: Program, d: i32): i32[] {
@@ -833,6 +833,29 @@ export function takesType(p: Program, d: i32, env = 0): bool {
 /// Whether a value of t holds a Type, and so is never at run time.
 export function holdsType(p: Program, t: i32): bool { return p.holdsType(t) }
 
+/// Whether comparing values of type t compares functions: it is one, or a union or T[n] of some.
+function functional(p: Program, t: i32): bool {
+	return switch (p.kind(t)) {
+		case kind.Func: true
+		case kind.Union: p.members(t).some(m => functional(p, m))
+		case kind.FixedArray: functional(p, p.a(t))
+		default: false
+	}
+}
+
+/// What names a method of a class of builtin/ or a generic one taken as a value, the closure lower makes of it.
+export const boundSuffix = ".bound"
+
+/// What closure decl d is told by from others if it is such a method taken as a value, wherever that is: its name, and
+/// by key its type and that of the value it is of; else null.
+export function boundKey(p: Program, d: i32, key: (t: i32) => string): string | null {
+	const x = p.decls[d]
+	const name = p.strings[x.name]
+	const c = x.code()
+	return if (c == null || !endsWith(name, boundSuffix)) null
+		else `${name} ${key(c.locals[c.captures[0]].type)} ${key(x.type)}`
+}
+
 /// Whether t is a function type taking or giving a Type, so that a value of it is known as its code (see Known.fn).
 function coded(p: Program, t: i32): bool {
 	if (p.kind(t) != kind.Func) {
@@ -848,6 +871,16 @@ function coded(p: Program, t: i32): bool {
 		}
 	}
 	return false
+}
+
+/// Type t, where it is a function type, as at run time (runtime), its params and result too, as mono lowers it.
+function called(p: Program, t: i32): i32 {
+	if (p.kind(t) != kind.Func) {
+		return t
+	}
+	const f = runtime(p, t)
+	const r = called(p, p.b(f))
+	return p.type(kind.Func, p.list(p.items(f).map(x => called(p, x))), r)
 }
 
 /// Whether decl x is a module's const of a number literal, which its uses take, as they do an untyped one's, rather
@@ -1200,6 +1233,7 @@ class Copy {
 				}
 			case op.SetLocal: this.store(a, (s.locals[a].mods & decl.Readonly) != 0)
 			case op.Fresh: this.fresh(a)
+			case op.Uses: this.emit(o, a)
 			case op.Global, op.SetGlobal:
 				const d = ins.instance(a, ins.env(a, this.types(b)))
 				const t = p.rawType(d)
@@ -1547,6 +1581,9 @@ class Copy {
 		if (i != null) {
 			i.idle = takesType(p, d, env)
 		}
+		for (const l of kept) {
+			this.uses(this.dst.locals[l].type)
+		}
 		const t = p.rawType(k)
 		this.push(t, if (coded(p, t)) closureValue(k) else null, this.emit(op.Closure, k, 0, this.dst.list(kept)))
 	}
@@ -1600,6 +1637,7 @@ class Copy {
 			const d = if (this.ins.nominal(r.t) == decl.Class) this.ins.memberOf(this.ins.owner(r.t, name), name)
 				else -1
 			if (d >= 0 && this.p.decls[d].kind == decl.Function) {
+				this.uses(this.ins.owner(r.t, name))
 				this.emit(op.Member, d)
 			} else {
 				this.note(this.emit(op.Field, name), r.t)
@@ -1755,9 +1793,30 @@ class Copy {
 	/// Whether s is a string literal, or of a string literal type, and so the one value of it ([Literal types]).
 	private literal(s: Slot): bool { return s.v?.op?.op == op.Str || this.spelled(s.t) }
 
-	/// An Eq or Ne of the two values on top: of two string literals a Same, as equal ones are one value
-	/// ([Literal types]).
+	/// Names what compares values of type t where a function capturing one is made, if the program compares functions.
+	private uses(t: i32) throws CompileError {
+		const p = this.p
+		if (p.compares) {
+			this.emit(op.Uses, this.ins.instance(p.lang("equal"), p.list([if (coded(p, t)) called(p, t) else t])))
+		}
+	}
+
+	/// An Eq or Ne of the two values on top: of functions, or what holds them, a call of builtin/'s same; of two
+	/// string literals a Same, as equal ones are one value ([Literal types]).
 	private eq(o: Opcode) throws CompileError {
+		const p = this.p
+		const [x, y] = [this.stack[this.stack.length - 2].t, this.top().t]
+		if (x != kind.Null && y != kind.Null && (functional(p, x) || functional(p, y))) {
+			if (!p.compares) {
+				p.compares = true
+				throw this.ins.error("functions compared")
+			}
+			this.call(p.lang("same"), p.list([if (p.kind(y) == kind.Union) y else x]))
+			if (o == op.Ne) {
+				this.plain(op.Not, 1, kind.Bool)
+			}
+			return
+		}
 		if (!this.literal(this.top()) || !this.literal(this.stack[this.stack.length - 2])) {
 			this.plain(o, 2, kind.Bool)
 			return

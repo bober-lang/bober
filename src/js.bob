@@ -6,6 +6,7 @@ import { bits, fromBits } from "../builtin/math"
 import { HashMap } from "../std/collections/hashmap"
 import { formatFloat } from "../std/float"
 import { writeFile } from "../std/fs"
+import { hash } from "../std/hash"
 import { chr, split } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -17,7 +18,7 @@ import { showType } from "./bc/show"
 import { listed } from "./emit"
 import { specifier } from "./dts"
 import { CompileError } from "./error"
-import { fieldOf, fits, instanceMember } from "./resolve"
+import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
 import { builtin, builtinPath } from "./root"
 
 /// Translates p, monomorphized for its module main, into the ES module at path, whose export start($h) runs main, or
@@ -79,6 +80,8 @@ class Js {
 	private closures = new HashMap[i32, bool]()
 	/// The vars and functions made or to be made, by name.
 	private made = new HashMap[string, bool]()
+	/// By type, the instance of builtin/'s equal for it, as Uses names them.
+	private equals = new HashMap[i32, i32]()
 	/// The module's statements after prelude: its vars and functions.
 	private top: string[] = []
 	/// Thunks to make once the decls are: thrown values' showing and functions' adapters.
@@ -535,6 +538,7 @@ class Js {
 			case op.Local: this.push(this.load(n), c.locals[n].type)
 			case op.SetLocal: this.setLocal(n, this.pop())
 			case op.Fresh: this.renew(n)
+			case op.Uses: this.equals.set(this.norm(p.items(p.decls[n].type)[0]), n)
 			case op.Global:
 				const x = p.decls[n]
 				this.touch(n)
@@ -578,7 +582,13 @@ class Js {
 				const ls = c.items(c.c(i)).map(l => this.locals[l])
 				const ft = this.norm(p.decls[n].type)
 				this.edge(`t:${ft}`, `d:${n}`)
-				this.push(`$cl(${this.fn(n)}, [${ls.join(", ")}])`, ft)
+				if (p.compares) {
+					const id = boundKey(p, n, t => `${this.norm(t)}`) ?? this.fn(n)
+					const eq = this.capturesEq(this.fn(n), c.items(c.c(i)).map(l => c.locals[l].type))
+					this.push(this.told(`${this.fn(n)}.bind(null, _e)`, id, `[${ls.join(", ")}]`, eq), ft)
+				} else {
+					this.push(`$cl(${this.fn(n)}, [${ls.join(", ")}])`, ft)
+				}
 			case op.Cast: this.push(this.cast(this.pop(), n), n)
 			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
 			case op.Assert: this.check(this.cond(), "assert failed")
@@ -866,6 +876,12 @@ class Js {
 		switch (name) {
 			case "array": this.push(`Array.from({ length: Number(${this.pop().e}) }, () => ${this.zero(t)})`, ret)
 			case "zero": this.push(this.zero(t), t)
+			case "closureId": this.push(`${this.pop().e}.$i ?? 1n`, ret)
+			case "closureOf": {}
+			case "closureEq":
+				const g = this.pop()
+				const f = this.pop()
+				this.push(`!${f.e}.$q || ${this.calls("q:all", `${f.e}.$q(${f.e}.$e, ${g.e}.$e)`)}`, ret)
 			case "jsSlice":
 				const xs = this.popN(3)
 				this.push(`${xs[0].e}.slice(${xs[1].e}, ${xs[2].e})`, kind.String)
@@ -961,16 +977,57 @@ class Js {
 			const h = this.name(d)
 			this.edge(`t:${ft}`, `h:${h}`)
 			const k = this.kindOf(this.p.b(ft))
-			return `(..._a) => ${wrapHost(`$h.${h}(..._a)`, k)}`
+			return this.told(`(..._a) => ${wrapHost(`$h.${h}(..._a)`, k)}`, h, "[]", "null")
 		}
 		this.edge(`t:${ft}`, `d:${d}`)
-		return if (this.closures.has(d)) `${this.fn(d)}.bind(null, null)` else this.fn(d)
+		return this.told(if (this.closures.has(d)) `${this.fn(d)}.bind(null, null)` else this.fn(d), this.fn(d), "[]",
+			"null")
 	}
 
 	/// Method d bound to obj.
 	private bound(d: i32, obj: V): string {
 		this.edge(`t:${this.norm(this.p.decls[d].type)}`, `d:${d}`)
-		return `${this.fn(d)}.bind(null, ${(this.upcast(obj, this.p.decls[d].owner) ?? obj).e})`
+		const e = (this.upcast(obj, this.p.decls[d].owner) ?? obj).e
+		const eq = if (this.p.compares) this.capturesEq(`${this.fn(d)}_bound`, [obj.t]) else ""
+		return this.told(`${this.fn(d)}.bind(null, ${e})`, `${this.fn(d)} bound`, `[{ v: ${e} }]`, eq)
+	}
+
+	/// Function value f, which may name its env _e; of a program that compares functions (Program.compares) with $i,
+	/// what tells it from those of another id, as closureId of builtin/mem.bob has it, $e, its env, and $q, the
+	/// function telling whether two such are equal, or null.
+	private told(f: string, id: string, env: string, eq: string): string {
+		return if (!this.p.compares) f
+			else `((_e) => Object.assign(${f}, { $i: ${hash(id) | 2}n, $e: _e, $q: ${eq} }))(${env})`
+	}
+
+	/// The function telling whether two envs of the functions name names, of captures of types ts, hold equal ones, as
+	/// the instances of builtin/'s equal of them (Uses) say; "null" of none.
+	private capturesEq(name: string, ts: i32[]): string {
+		if (ts.length == 0) {
+			return "null"
+		}
+		const f = `$eq_${name}`
+		if (!this.made.has(f)) {
+			this.made.set(f, true)
+			const m = this.mod
+			this.edge("q:all", `q:${name}`)
+			this.pending.push(() => {
+				this.emitFn(f, `q:${name}`, m, ["_x", "_y"], () => {
+					for (const k of 0 ... ts.length - 1) {
+						const eq = this.equals.get(this.norm(ts[k]))
+						if (eq == null) {
+							throw new CompileError(`js: nothing compares ${showType(this.p, ts[k])}, captured`)
+						}
+						this.push(`_x[${k}].v`, ts[k])
+						this.push(`_y[${k}].v`, ts[k])
+						this.invoke(eq, 0)
+						this.emit(`if (!(${this.cond()})) return false;`)
+					}
+					this.emit("return true;")
+				})
+			})
+		}
+		return f
 	}
 
 	/// Function value f adapted to type to.
@@ -997,7 +1054,8 @@ class Js {
 			})
 		}
 		this.edge(`t:${toNorm}`, node)
-		return `${name}.bind(null, ${f.e})`
+		const g = `${name}.bind(null, ${f.e})`
+		return if (!p.compares) g else `Object.assign(${g}, { $i: ${f.e}.$i, $e: ${f.e}.$e, $q: ${f.e}.$q })`
 	}
 
 	/// Whether d is Array's push, pop or slice, which are JS Array's.

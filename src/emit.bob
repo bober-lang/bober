@@ -9,6 +9,7 @@ import { endsWith, sort, startsWith } from "../std/algo"
 import { HashMap } from "../std/collections/hashmap"
 import { encode as hex } from "../std/encoding/hex"
 import { join } from "../std/fs/path"
+import { hash } from "../std/hash"
 import { max, min } from "../std/math"
 import { Frame as AbiFrame, attrs, call as cCall, held as heldAs, params as cParams, ret as cRet,
 	signature } from "./backend/abi"
@@ -25,7 +26,7 @@ import { system } from "./c/bind"
 import * as c from "./c/type"
 import { CompileError } from "./error"
 import { sha256 } from "./link/bytes"
-import { fieldOf, fits, instanceMember } from "./resolve"
+import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
 import { builtin, builtinPath, root, runtime } from "./root"
 import { chr } from "../std/string"
 
@@ -300,6 +301,8 @@ class Emitter {
 	/// The globals holding the positions of the decls sites are relative to, by decl.
 	private poses = new HashMap[i32, Value]()
 	private thunks: HashMap[string, Value] | null = null
+	/// By type, the instance of builtin/'s equal for it, as Uses names them.
+	private equals = new HashMap[i32, i32]()
 	/// Static read-only globals emitted for constant pool entries, by ConstId.
 	private constGlobals: HashMap[i32, Value] | null = null
 	/// The capture counts of the module's closures' functions, by decl, and once learned which captures each one's env
@@ -924,7 +927,8 @@ class Emitter {
 			capAt[caps[k]] = k
 		}
 		const copied = if (env) this.envOf(this.fnDecl)! else []
-		const ts = [this.ptr]
+		const ts = if (this.p.compares) [this.ptr, this.ptr] else [this.ptr]
+		const envAt = ts.length
 		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
 			ts.push(if (copied[k]) this.mem(c.locals[caps[k]].type) else this.ref)
 		}
@@ -953,7 +957,7 @@ class Emitter {
 				b.store(b.constZero(this.struct(this.norm(t))), this.locals[i], false)
 			} else if (capAt[i] >= 0) {
 				const k = capAt[i]
-				const at = b.field(b.struct(ts), b.param(f, 0), (k + 1) as u32)
+				const at = b.field(b.struct(ts), b.param(f, 0), (k + envAt) as u32)
 				this.locals[i] = if (copied[k]) at else b.load(this.ref, at, false)
 				cells[i] = true
 				if (!copied[k]) {
@@ -1141,6 +1145,7 @@ class Emitter {
 				this.push(v, t)
 			case op.SetLocal: this.setLocal(n, this.stack.pop())
 			case op.Fresh: this.renew(n)
+			case op.Uses: this.equals.set(this.norm(p.items(p.decls[n].type)[0]), n)
 			case op.Global, op.SetGlobal:
 				const d = n
 				const t = p.decls[d].type
@@ -1232,7 +1237,8 @@ class Emitter {
 					captures.push(if (this.values[l]) this.locals[l]
 						else if (copied[k]) this.fetch(this.local(l), c.locals[l].type) else this.local(l))
 				}
-				this.push(this.closure(this.callee(d).fn, captures), p.decls[d].type)
+				const desc = this.closureDesc(d, list.map(l => c.locals[l].type), copied)
+				this.push(this.closure(this.callee(d).fn, captures, desc), p.decls[d].type)
 			case op.Cast: this.push(this.cast(this.pop(), n), n)
 			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
 			case op.Assert: this.check(this.cond(), "assert failed")
@@ -2214,7 +2220,7 @@ class Emitter {
 		const [entryFn, joinFn] = this.spawnWrappers(d)
 		const handle = this.rt("spawn_start",
 			[entryFn, argsBuf, givenBuf, this.i64Const(n), ...this.site()], false)
-		this.push(this.closure(joinFn, [handle]), this.p.type(kind.Func, 0, f.ret))
+		this.push(this.closure(joinFn, [handle], this.desc(1)), this.p.type(kind.Func, 0, f.ret))
 	}
 
 	/// Declares the local entry and join wrapper functions for spawning decl d, queuing them for defineSpawn.
@@ -2447,6 +2453,23 @@ class Emitter {
 		}
 		switch (name) {
 			case "sizeOf": this.push(this.sizeOf(t), ret)
+			case "closureId": this.push(this.ir().load(this.i64, this.descOf(this.pop().v), false), ret)
+			case "closureOf": this.push(this.captured(this.pop().v, 1, this.ref), t)
+			case "closureEq":
+				const g = this.pop().v
+				const f = this.pop().v
+				const at = this.ir().field(this.b.struct([this.i64, this.ptr]), this.descOf(f), 1)
+				const eq = this.ir().load(this.ptr, at, false)
+				const r = this.spill(this.bool(true), this.i1)
+				const some = this.label()
+				const join = this.label()
+				this.condBr(this.ir().icmp("eq", eq, this.b.constZero(this.ptr)), join, some)
+				this.start(some)
+				const x = this.returned(this.call(this.codeType(kind.Bool, [t]), eq, [f, g]), kind.Bool)
+				this.ir().store(x, r, false)
+				this.jump(join)
+				this.start(join)
+				this.push(this.ir().load(this.i1, r, false), ret)
 			case "alloc": this.push(this.alloc(this.stored(t), this.pop().v), ret)
 			case "array": this.push(this.cellOf(t, this.pop().v), ret)
 			case "zero": if (this.kindOf(t) == kind.FixedArray) {
@@ -2682,7 +2705,7 @@ class Emitter {
 				b.ret(this.returning(r, f.ret))
 			}
 		})
-		const v = if (bound) thunk else this.closure(thunk, [])
+		const v = if (bound) thunk else this.closure(thunk, [], this.desc(this.idOf(sym)))
 		thunks.set(sym, v)
 		return v
 	}
@@ -2800,7 +2823,9 @@ class Emitter {
 				else this.ir().cast("trunc", this.length(t), this.i32), kind.I32)
 		} else if (method >= 0 && p.decls[method].kind == decl.Function) {
 			this.touch(t) // bound, by ref
-			const f = this.closure(this.value(method, true), [this.taken(obj).v])
+			const eq = if (p.compares) this.capturesEq(this.symbolOf(method) + ".bound", [t], null) else 0
+			const f = this.closure(this.value(method, true), [this.taken(obj).v],
+				this.desc(this.idOf(this.symbolOf(method) + ".bound"), eq))
 			this.push(f, p.subst(p.decls[method].type, p.b(t)))
 		} else {
 			// First mixin with the member wins, whether it is a field or a method.
@@ -3326,7 +3351,7 @@ class Emitter {
 			})
 		}
 		if (fk == kind.Func && tk == kind.Func) {
-			return this.closure(this.adapter(f, t), [v.v])
+			return this.closure(this.adapter(f, t), [v.v], this.desc(0))
 		}
 		if ((fk == kind.Named || fk == kind.Object) && tk == kind.Named && (fk != tk || p.a(f) != p.a(t))) {
 			// Of another class or an object, as mono holds an interface of one: a type param's value cast down, or after
@@ -4567,25 +4592,108 @@ class Emitter {
 	}
 
 	/// A closure: a new env { code, capture... } of code and the captures, each a cell's ref or copied in, stored once,
-	/// as captured loads them; of none, a constant { code }, no ref of the collector's.
-	private closure(code: Value, words: Value[]): Value {
+	/// as captured loads them; of none, a constant { code }, no ref of the collector's. Its desc, if any, is after the
+	/// code.
+	private closure(code: Value, words: Value[], desc: Value): Value {
+		const head = if (desc == 0) [code] else [code, desc]
 		if (words.length == 0) {
 			const b = this.b
-			return b.constCast("inttoptr", b.constCast("ptrtoint", b.constant(b.constStruct([code])), this.i64),
-				this.ref)
+			return b.constCast("inttoptr", b.constCast("ptrtoint", b.constant(b.constStruct(head)), this.i64), this.ref)
 		}
-		const t = this.b.struct([this.ptr, ...words.map(v => this.b.typeOf(v))])
+		const all = [...head, ...words]
+		const t = this.b.struct(all.map(v => this.b.typeOf(v)))
 		const env = this.alloc(t)
 		this.b.invariant(this.ir().store(code, env, false))
-		for (const k of 0 ... words.length - 1) {
-			this.b.invariant(this.ir().store(words[k], this.ir().field(t, env, (k + 1) as u32), false))
+		for (const k of 1 ... all.length - 1) {
+			this.b.invariant(this.ir().store(all[k], this.ir().field(t, env, k as u32), false))
 		}
 		return env
 	}
 
+	/// Of a program that compares functions (Program.compares), else none, the desc of the functions of id, as
+	/// closureId of builtin/mem.bob has it: a constant { id, eq }, eq the function telling whether the captures of two of
+	/// their envs are equal, null of none.
+	private desc(id: u64, eq: Value = 0): Value {
+		const b = this.b
+		return if (!this.p.compares) 0
+			else b.constant(b.constStruct([this.i64Const(id as i64), if (eq == 0) b.constZero(this.ptr) else eq]))
+	}
+
+	/// The desc of function value f.
+	private descOf(f: Value): Value {
+		const at = this.ir().gep(this.ptr, f, [this.i64Const(1)])
+		return this.ir().load(this.ptr, at, false)
+	}
+
+	/// The id of the functions symbol sym names, in each unit that has code of theirs.
+	private idOf(sym: string): u64 { return hash(sym) | 2 }
+
+	/// The desc of closures of decl d, of captures of types ts, held as copied says.
+	private closureDesc(d: i32, ts: i32[], copied: bool[]): Value {
+		if (!this.p.compares) {
+			return 0
+		}
+		const sym = this.symbolOf(d)
+		return this.desc(this.idOf(boundKey(this.p, d, t => this.key(this.norm(t))) ?? sym), this.capturesEq(sym, ts, copied))
+	}
+
+	/// The function telling whether the captures of two envs of the functions sym names, of types ts, are equal, as the
+	/// instances of builtin/'s equal of them (Uses) say: each held as copied says, or a method's object; 0 if none.
+	private capturesEq(sym: string, ts: i32[], copied: bool[] | null): Value throws CompileError {
+		if (ts.length == 0) {
+			return 0
+		}
+		const b = this.b
+		const name = `${sym}.eq`
+		if (this.thunks == null) {
+			this.thunks = new HashMap[string, Value]()
+		}
+		const thunks = this.thunks
+		const have = thunks.get(name)
+		if (have != null) {
+			return have
+		}
+		const fn = b.function(name, this.codeType(kind.Bool, [this.p.type(kind.Func, 0, kind.Null)]), true)
+		thunks.set(name, fn)
+		const refs: bool[] = []
+		const words = [this.ptr, this.ptr]
+		for (const k of 0 ... ts.length - 1) {
+			refs.push(copied == null || !copied[k])
+			words.push(if (refs[k]) this.ref else this.mem(ts[k]))
+		}
+		const env = b.struct(words)
+		this.aside(fn, () => {
+			const start = this.label()
+			const no = this.label()
+			this.start(start)
+			for (const k of 0 ... ts.length - 1) {
+				const eq = this.equals.get(this.norm(ts[k]))
+				if (eq == null) {
+					throw new CompileError(`emit: nothing compares ${showType(this.p, ts[k])}, captured`)
+				}
+				for (const i of 0 ... 1) {
+					const at = this.ir().field(env, b.param(fn, i as u32), (k + 2) as u32)
+					const q = if (refs[k]) this.ir().load(this.ref, at, false) else at
+					this.push(if (copied == null) q else this.fetch(q, ts[k]), this.own(ts[k]))
+				}
+				this.invoke(eq, 0)
+				const next = this.label()
+				this.condBr(this.pop().v, next, no)
+				this.start(next)
+			}
+			this.ir().ret(this.returning(this.bool(true), kind.Bool))
+			this.start(no)
+			this.ir().ret(this.returning(this.bool(false), kind.Bool))
+			b.at(this.entry)
+			b.br(start)
+		})
+		return fn
+	}
+
 	/// Slot k, of type t, of the env of a closure: its code for 0, else capture k.
 	private captured(env: Value, k: i32, t: IrType): Value {
-		const l = this.ir().load(t, if (k == 0) env else this.ir().gep(this.ptr, env, [this.i64Const(k)]), false)
+		const i = if (k > 0 && this.p.compares) k + 1 else k // past its desc
+		const l = this.ir().load(t, if (k == 0) env else this.ir().gep(this.ptr, env, [this.i64Const(i)]), false)
 		this.b.invariant(l)
 		return l
 	}
