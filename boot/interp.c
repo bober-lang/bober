@@ -1,5 +1,6 @@
 #include <alloca.h>
 #include <dlfcn.h>
+#include <errno.h>
 #if __has_include(<ffi/ffi.h>)
 #include <ffi/ffi.h>
 #else
@@ -54,7 +55,7 @@ static Node *thrownat;
 static int depth, argc_;
 static char **argv_;
 static Mod *mods, *prelude, *strmethods, *arrmethods, *mem, *hash;
-static Sym *s_length, *s_toString, *s_constructor, *s_main, *s_members, *s_value, *s_kind, *s_name, *s_fields, *s_elem, *s_tags, *s_base, *s_args, *s_bits, *s_statics, *s_methods, *s_field[4];
+static Sym *s_length, *s_toString, *s_constructor, *s_main, *s_members, *s_value, *s_kind, *s_name, *s_iter, *s_next, *s_current, *s_fields, *s_declaredFields, *s_elem, *s_tags, *s_base, *s_args, *s_bits, *s_statics, *s_methods, *s_field[4];
 static const char *primnames[] = {"null", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "", "f32", "f64", "",
   "string"};
 
@@ -80,6 +81,7 @@ static Val conv(Type *t, Val v);
 static Str *tostr(Val v);
 static Str *cat(Str *a, Str *b);
 static Val decl(Node *d, Frame *f);
+static Builtin bi_push;
 
 // Zeroed memory from Boehm's collector, which finds pointers to it in stacks, globals and collected memory, not in malloc's.
 void *alloc(long n) { return GC_MALLOC(n); }
@@ -372,6 +374,16 @@ static Fn *method(Class *c, Sym *s, Node *cache) {
   return g ? g->v.fn : 0;
 }
 
+/// The instance among o and those its class embeds as `...C` that has field or method s, whose members o's class takes
+/// where it and the ones embedded before have none so named; else 0.
+static Obj *holder(Obj *o, Sym *s) {
+  if (field(o, s, 0) >= 0 || method(o->cls, s, 0)) return o;
+  Obj *h = 0;
+  for (int i = 0; o->cls && i < o->n && !h; i++)
+    if (o->cls->fprops[i]->flags & F_SPREAD && o->v[i].k == K_OBJ) h = holder(o->v[i].o, s);
+  return h;
+}
+
 static Type *fieldtype(Type *t, Sym *s) {
   for (int i = 0; i < t->n; i++) if (t->names[i] == s) return t->mem[i];
   return 0;
@@ -392,9 +404,11 @@ static int is(Val v, Type *t) {
   case T_OBJ:
     if (v.k != K_OBJ) return 0;
     for (int i = 0; i < t->n; i++) {
-      int k = t->names[i] ? field(v.o, t->names[i], 0) : 0;
-      if (k < 0 ? !method(v.o->cls, t->names[i], 0) : t->mem[i] && t->mem[i]->tk == T_LIT && !eq(v.o->v[k], t->mem[i]->lit))
-        return 0;
+      if (!t->names[i]) continue;
+      Obj *h = holder(v.o, t->names[i]);
+      if (!h) return 0;
+      int k = field(h, t->names[i], 0);
+      if (k >= 0 && t->mem[i] && t->mem[i]->tk == T_LIT && !eq(h->v[k], t->mem[i]->lit)) return 0;
     }
     return 1;
   }
@@ -589,21 +603,39 @@ static Arr *tags(Node *l, Frame *f) {
   return a;
 }
 
-static Arr *fields(Type *t, Node *site) {
-  if (t->tk != T_CLASS && t->tk != T_OBJ && t->tk != T_TUP) trap(site, "no fields");
-  int n = nfields(t);
-  Arr *a = mkarr(n);
-  for (int i = 0; i < n; i++) {
+/// Adds to a the fields of t, those of a `...C` in its place, but not one of a name t declares or a has, or when
+/// declared the `...C` as a field C.
+static void fieldsof(Type *t, int declared, Arr *a, Node *site) {
+  Class *c = t->tk == T_CLASS ? t->cls : 0;
+  for (int i = 0; i < nfields(t); i++) {
     Obj *o = mkobj(4, s_field);
-    Sym *s = t->tk == T_CLASS ? t->cls->fnames[i] : t->names ? t->names[i] : 0;
-    Node *p = t->tk == T_CLASS ? t->cls->fprops[i] : 0;
+    Sym *s = c ? c->fnames[i] : t->names ? t->names[i] : 0;
+    Node *p = c ? c->fprops[i] : 0;
     char b[16];
+    if (!declared && p && p->flags & F_SPREAD) {
+      Arr *in = mkarr(0);
+      fieldsof(evaltype(p->a, c->frame), 0, in, site);
+      for (int j = 0; j < in->len; j++) {
+        int seen = 0;
+        Str *x = in->v[j].o->v[0].s;
+        for (int k = 0; k < c->nf; k++) seen |= !(c->fprops[k]->flags & F_SPREAD) && c->fnames[k] == intern(x->p, x->len);
+        for (int k = 0; k < a->len; k++) seen |= eq(a->v[k].o->v[0], S(x));
+        if (!seen) bi_push(A(a), &in->v[j], 1, site);
+      }
+      continue;
+    }
     o->v[0] = S(s ? mkstr(s->s, s->len) : mkstr(b, snprintf(b, sizeof b, "%d", i)));
-    o->v[1] = TY(!p ? t->mem[i] : p->a ? evaltype(p->a, t->cls->frame) : anytype);
+    o->v[1] = TY(!p ? t->mem[i] : p->a ? evaltype(p->a, c->frame) : anytype);
     o->v[2] = B(0);
-    o->v[3] = A(p ? tags(p->d, t->cls->frame) : mkarr(0));
-    a->v[i] = O(o);
+    o->v[3] = A(p ? tags(p->d, c->frame) : mkarr(0));
+    bi_push(A(a), (Val[]){O(o)}, 1, site);
   }
+}
+
+static Arr *fields(Type *t, int declared, Node *site) {
+  if (t->tk != T_CLASS && t->tk != T_OBJ && t->tk != T_TUP) trap(site, "no fields");
+  Arr *a = mkarr(0);
+  fieldsof(t, declared, a, site);
   return a;
 }
 
@@ -619,7 +651,11 @@ static Val member(Val o, Node *n, int bind) {
   switch (o.k) {
   case K_OBJ:
     if ((i = field(o.o, s, n)) >= 0) return o.o->v[i];
-    m = method(o.o->cls, s, n);
+    if ((m = method(o.o->cls, s, n))) break;
+    if (!(o.o = holder(o.o, s))) break;
+    if ((i = field(o.o, s, 0)) >= 0) return o.o->v[i];
+    m = method(o.o->cls, s, 0);
+    bind = 1;  // to the instance embedded, not the one evalcall would pass
     break;
   case K_STR:
   case K_ARR:
@@ -630,7 +666,7 @@ static Val member(Val o, Node *n, int bind) {
     if (o.t->tk == T_CLASS && (g = find(&o.t->cls->statics, s, n))) break;
     if (s == s_kind) return S(tstr(kind(o.t)));
     if (s == s_name) return S(typename(o.t));
-    if (s == s_fields) return A(fields(o.t, n));
+    if (s == s_fields || s == s_declaredFields) return A(fields(o.t, s == s_declaredFields, n));
     if (s == s_statics || s == s_methods) return A(mkarr(0)); // no text forms among what boot encodes
     if (s == s_tags) return A(o.t->tk == T_CLASS ? tags(o.t->cls->def->d, o.t->cls->frame) : mkarr(0));
     if (s == s_args) return A(o.t->args ? o.t->args : mkarr(0));
@@ -679,9 +715,11 @@ static Val subscript(Val o, Node *n, Frame *f) {
   Val i = n->n ? eval(n->v[0], f) : I(K_I32, -1);
   if (n->n && o.k == K_ARR) return o.a->v[idx(i, o.a->len, n)];
   if (n->n && o.k == K_OBJ && i.k == K_STR) {
-    int k = field(o.o, intern(i.s->p, i.s->len), 0);
+    Sym *s = intern(i.s->p, i.s->len);
+    Obj *h = holder(o.o, s);
+    int k = h ? field(h, s, 0) : -1;
     if (k < 0) trap(n, "no field %.*s", i.s->len, i.s->p);
-    return o.o->v[k];
+    return h->v[k];
   }
   if (n->n && o.k == K_STR) return I(K_U8, (uint8_t)o.s->p[idx(i, o.s->len, n)]);
   if (!n->n || (o.k == K_TYPE && isint(i.k))) {
@@ -706,6 +744,8 @@ static Val *fref(Obj *o, int k, Type **t, int *embed) {
 static Val *lref(Node *n, Frame *f, Type **t, int *embed, Arr **in) {
   Val o, i;
   Global *g = 0;
+  Obj *h;
+  Sym *s;
   int k;
   *t = 0, *embed = 0, *in = 0;
   switch (n->k) {
@@ -717,12 +757,14 @@ static Val *lref(Node *n, Frame *f, Type **t, int *embed, Arr **in) {
   case N_MEMBER:
     o = eval(n->a, f);
     if (o.k == K_OBJ && (k = field(o.o, n->sym, n)) >= 0) return fref(o.o, k, t, embed);
+    if (o.k == K_OBJ && (h = holder(o.o, n->sym)) && (k = field(h, n->sym, 0)) >= 0) return fref(h, k, t, embed);
     if (o.k == K_TYPE && o.t->tk == T_CLASS) g = find(&o.t->cls->statics, n->sym, n);
     break;
   case N_INDEX:
     o = eval(n->a, f), i = eval(n->v[0], f);
     if (o.k == K_ARR) return *t = o.a->elem, *in = o.a, &o.a->v[idx(i, o.a->len, n)];
-    if (o.k == K_OBJ && i.k == K_STR && (k = field(o.o, intern(i.s->p, i.s->len), 0)) >= 0) return fref(o.o, k, t, embed);
+    if (o.k == K_OBJ && i.k == K_STR && (h = holder(o.o, s = intern(i.s->p, i.s->len))) && (k = field(h, s, 0)) >= 0)
+      return fref(h, k, t, embed);
     break;
   }
   if (!g && n->k == N_MEMBER) trap(n, "cannot assign %.*s, no such member", n->sym->len, n->sym->s);
@@ -797,6 +839,10 @@ static Obj *mkobject(Node *n, Frame *f) {
   Obj *r = mkobj(c->nf, c->fnames);
   r->cls = c, r->lit = 1;
   for (int i = 0; i < c->nf; i++) r->v[i] = embedded(c, i, o->v[field(o, c->fnames[i], 0)]);
+  for (int j = 0; j < o->n; j++) {  // those written that a `...C` of the class holds
+    Obj *h = holder(r, o->names[j]);
+    if (h && h != r) h->v[field(h, o->names[j], 0)] = o->v[j];
+  }
   return r;
 }
 
@@ -880,6 +926,10 @@ static Val mkclass(Node *d, Frame *env) {
     if (p->flags & F_STATIC) global(&c->statics, p->sym, fn ? 0 : p, fn ? FN(fn) : NUL)->env = c->frame;
     else if (fn && p->sym == s_constructor) c->ctor = fn;
     else if (fn) global(&c->methods, p->sym, 0, FN(fn));
+    else if (p->flags & F_SPREAD) {  // `...C`, or `...C[T]`: a field embedded, named as C
+      Node *n = p->a->k == N_INDEX ? p->a->a : p->a;
+      p->flags |= F_EMBED, c->fnames[c->nf] = n->sym, c->fprops[c->nf++] = p;
+    }
     else c->fnames[c->nf] = p->sym, c->fprops[c->nf++] = p;
   }
   for (int i = 0; i < d->ntp; i++) c->frame->s[i] = TY(anytype);
@@ -1181,8 +1231,9 @@ static Val eval(Node *n, Frame *f) {
     Str *s = n->v[0]->val.s;
     for (int i = 1; i < n->n; i++) {
       Val v = eval(n->v[i], f);
-      Fn *m = v.k == K_OBJ ? method(v.o->cls, s_toString, 0) : 0;
-      s = cat(s, m ? call(m, v, 0, 0, n).s : tostr(v));
+      Obj *h = v.k == K_OBJ ? holder(v.o, s_toString) : 0;
+      Fn *m = h ? method(h->cls, s_toString, 0) : 0;
+      s = cat(s, m ? call(m, O(h), 0, 0, n).s : tostr(v));
     }
     return S(s);
   }
@@ -1288,6 +1339,13 @@ static Frame *enter(Frame *it, Frame *f) {
 /// The frame of the iteration of loop n after it, or of its first: a new one if a closure may keep it ([for]).
 #define NEXT(n, f, it) ((it) && !((n)->flags & F_HEAP) ? (it) : enter(FRAME(n), f))
 
+/// The value of o's method s, called without args.
+static Val send(Val o, Sym *s, Node *n) {
+  Fn *m = method(o.o->cls, s, 0);  // n caches one name only
+  if (!m) trap(n, "no method %s", s->s);
+  return call(m, o, 0, 0, n);
+}
+
 static int exec(Node *n, Frame *f) {
   Val a, b, *p;
   Type *t;
@@ -1323,6 +1381,15 @@ static int exec(Node *n, Frame *f) {
       a = cast(k, a), b = cast(k, b);
       for (int64_t i = a.i; isuns(k) ? (uint64_t)i <= (uint64_t)b.i : i <= b.i; i++, it = NEXT(n, f, it)) {
         bind(n->c, I(k, i), it);
+        if ((st = exec(n->d, it)) == S_RET) return st;
+        if (st == S_BRK) break;
+      }
+      return S_NORMAL;
+    }
+    if (a.k == K_OBJ && a.o->cls) {
+      if (!method(a.o->cls, s_next, 0)) a = send(a, s_iter, n);
+      for (; truth(send(a, s_next, n)); it = NEXT(n, f, it)) {
+        bind(n->c, send(a, s_current, n), it);
         if ((st = exec(n->d, it)) == S_RET) return st;
         if (st == S_BRK) break;
       }
@@ -1404,6 +1471,17 @@ static Str *slurp(const char *path) {
 static Val bi_readFile(Val self, Val *a, int n, Node *site) {
   Str *s = slurp(cstr(n ? a[0] : NUL, site));
   return s ? S(s) : NUL;
+}
+
+/// std/fs's readFile, which src/c/bind.bob reads headers by: its own calls C, which binds src/rt.h first.
+static Val bi_readFs(Val self, Val *a, int n, Node *site) {
+  char *path = cstr(n ? a[0] : NUL, site);
+  Str *s = slurp(path);
+  if (s) return S(s);
+  const char *bober_io_kind(long);
+  Val args[] = {S(tstr(bober_io_kind(-errno))), S(tstr("open")), S(tstr(path))};
+  thrownat = site;
+  throwv(instantiate(gval(lookup(prelude, intern("IoError", 7))).t->cls, args, 3, site));
 }
 
 static Val bi_writeFile(Val self, Val *a, int n, Node *site) {
@@ -1861,7 +1939,7 @@ static void init(void) {
   builtin(arrmethods, "join", bi_join);
   s_length = intern("length", 6), s_toString = intern("toString", 8), s_members = intern("members", 7), s_value = intern("value", 5);
   s_constructor = intern("constructor", 11), s_main = intern("main", 4);
-  s_kind = intern("kind", 4), s_name = intern("name", 4), s_fields = intern("fields", 6), s_elem = intern("elem", 4);
+  s_kind = intern("kind", 4), s_name = intern("name", 4), s_iter = intern("iter", 4), s_next = intern("next", 4), s_current = intern("current", 7), s_fields = intern("fields", 6), s_declaredFields = intern("declaredFields", 14), s_elem = intern("elem", 4);
   s_tags = intern("tags", 4), s_base = intern("base", 4), s_args = intern("args", 4), s_bits = intern("bits", 4);
   s_statics = intern("statics", 7), s_methods = intern("methods", 7);
   s_field[0] = s_name, s_field[1] = intern("type", 4), s_field[2] = intern("readonly", 8), s_field[3] = s_tags;
@@ -1890,7 +1968,14 @@ static Mod *load(const char *path, Node *site) {
   for (; *tail; tail = &(*tail)->next) if (!strcmp((*tail)->path, real)) return *tail;
   Mod *m = *tail = alloc(sizeof(Mod));
   m->path = real;
-  return module(m, slurp(real), 0);
+  module(m, slurp(real), 0);
+  if (!strcmp(real, rooted("/std/fs.bob"))) {
+    Fn *fn = alloc(sizeof(Fn));
+    fn->bi = bi_readFs;
+    Global *g = lookup(m, intern("readFile", 8));
+    g->v = FN(fn), g->state = DONE;
+  }
+  return m;
 }
 
 /// path within the checkout the interpreter is built in, the parent of its executable's directory.
@@ -1977,11 +2062,17 @@ static Val cimport(Node *imp) {
   return gval(lookup(s->cmod, imp->sym));
 }
 
+/// A builtin module's function without a body that boot does not provide.
+static Val bi_intrinsic(Val self, Val *a, int n, Node *site) { trap(site, "an intrinsic boot lacks"); }
+
 static Mod *module(Mod *m, Str *src, int header) {
   Node *prog = m->prog = parse(m->path, src->p, src->len, m, header);
   for (int i = 0; i < prog->n; i++) {
     Node *s = prog->v[i];
-    if (s->k == N_VAR && s->c->k == P_ID) global(m, s->c->sym, s, NUL);
+    Global *own = !header && s->k == N_FN && !s->c ? lookup(prelude, s->sym) : 0;
+    if (own) add(m, s->sym, own);
+    else if (!header && s->k == N_FN && !s->c) builtin(m, s->sym->s, bi_intrinsic);
+    else if (s->k == N_VAR && s->c->k == P_ID) global(m, s->c->sym, s, NUL);
     else if (s->k == N_FN || s->k == N_CLASS || s->k == N_IFACE || s->k == N_TYPEDEF) global(m, s->sym, s, NUL);
     else if (s->k != N_IMPORT && s->k != N_TEST) fatal(s, "not allowed at the top level", "");
   }

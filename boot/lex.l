@@ -169,6 +169,8 @@ void lexall(const char *src, long len) {
     tsym = 0, tnode = 0, top = 0;
     t = scan();
     if (tnode) tnode->line = tl, tnode->col = tc, tnode->file = curfile;
+    // test is a name but before a test's.
+    if (ntoks && toks[ntoks - 1].t == TEST && t != STR && t != TPL && t != THEAD) toks[ntoks - 1].t = IDENT;
     int p = ntoks ? toks[ntoks - 1].t : -1;
     if (tsym && tsym->tok && (p == '.' || p == QDOT)) t = IDENT;
     if (t == AS && (nl || !in(p, ender)) && p != '*') t = IDENT;

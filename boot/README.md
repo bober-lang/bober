@@ -16,11 +16,11 @@ system's LLVM, as those are not built yet).
 
 Supported: the full surface grammar except async/await/spawn. That covers modules (named and `* as` imports),
 lazily initialized top-level vars with a cycle trap, numbers with a runtime kind (wrapping, unsigned ops, `as`),
-strings, fixed-length arrays and tuples, objects, classes (fields, methods, constructor, statics),
+strings, fixed-length arrays and tuples, objects, classes (fields, methods, constructor, statics, `...C` mixins),
 interfaces and type aliases as runtime type values, unions with dynamic tags, closures, default and rest parameters,
-spread, destructuring, switch and if expressions, `?.`, `??`, `!`, try/catch/finally, test and assert.
+spread, destructuring, `for` over a range, array, string or class with `next` and `current` or `iter`, switch and if expressions, `?.`, `??`, `!`, try/catch/finally, test and assert.
 Types are ordinary expressions; they are evaluated where they change behavior: conversions on store, zero values,
-`as`, `instanceof`, case labels, catch. Reflection covers `kind`, `name`, `fields`, `elem`, `length`, `members`,
+`as`, `instanceof`, case labels, catch. Reflection covers `kind`, `name`, `fields`, `declaredFields` (each a `name`, `type`, `readonly` and `tags`), `elem`, `length`, `members`,
 `value`, `tags` of classes and class fields, `statics` and `methods` as `[]`, `base` and `args` on a tag (a class not generic is its own `base`), and `v[name]` reads a field. A class's type parameter is its argument or default, one class per instantiation; a function's not given is that of the value of the first param of its type, else erased to `Type`, so `T.kind` is `"type"`; `typeof x` is the
 type of x's value, not its static type. A class's statics shadow its reflection members.
 
@@ -35,8 +35,8 @@ ELF's aliases.
 Boot is macOS-only here; building on a target that is not little-endian LP64 fails.
 
 Builtins: `print(v)`, `readFile(path): string | null`, `writeFile(path, data): bool`, `args(): string[]`,
-`chr(c): string`, `String.fromBytes(bytes): string`, `targetOs()` and `targetArch()` for std/os, `toC`, `fromC`, `toCN`, `fromCN`, `peek` and `poke`
-for std/c, builtin/mem's `addr`, `load[T]`, `memcpy` and `memcmp`, as boot provides that module itself (its intrinsics have no body), builtin/array's `elements` and builtin/string's `bytesAt` and `copy` for src/link/bytes.bob, and the methods of strings and arrays the compiler uses: `slice`, `at`, `push`, `append`, `pop`, `join`, `map`, `filter`, `find`, `some`, `every` and `equals`. A builtin's type arg comes as its `self`.
+std/fs's `readFile`, as `src/c/bind.bob` reads headers by it before C can be called, `chr(c): string`, `String.fromBytes(bytes): string`, `targetOs()` and `targetArch()` for std/os, `toC`, `fromC`, `toCN`, `fromCN`, `peek` and `poke`
+for std/c, builtin/mem's `addr`, `load[T]`, `memcpy` and `memcmp`, as boot provides that module itself (its intrinsics have no body), builtin/array's `elements` and builtin/string's `bytesAt` and `copy` for src/link/bytes.bob, and the methods of strings and arrays the compiler uses: `slice`, `at`, `push`, `append`, `pop`, `join`, `map`, `filter`, `find`, `some`, `every` and `equals`. A builtin's type arg comes as its `self`. Any other function without a body in builtin/ traps when called.
 
 Out of scope: type checking and static errors (it accepts more than the spec allows), async/await/spawn/isolates,
 freezing, private and readonly in `fields`, names of types other than classes and primitives, embedding without a field

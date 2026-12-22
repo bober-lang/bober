@@ -355,7 +355,7 @@ exprs: expr {} | exprs ',' expr {} ;
 
 fndecl: FUNCTION IDENT { $<n>$ = open(N_FN, $2, @1); } tparams '(' params ')' opttype throws tags optbody {
     $$ = close($<n>3, $6, $8, $11);
-    if (!$11 && !cheader) yyerror("expected a function body");
+    if (!$11 && !cheader && nctx) yyerror("expected a function body");  // at the top level, builtin/'s intrinsics
     if (!$11) $$->flags |= F_EXTERN; }
   ;
 
