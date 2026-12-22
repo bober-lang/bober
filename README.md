@@ -81,7 +81,7 @@ Use a blank line to group statements, declarations, fields, or comments. The for
 - `-O1` compiles with TPDE, but reuses code LLVM has already compiled. It is the default where the environment variable `CI` is set.
 - `-O2` compiles with LLVM. It wins over `-O1`.
 - `-Og` compiles with LLVM without optimizing, and keeps lines and local variables for a debugger. It wins over both.
-- `-release` compiles with LLVM and optimizes the most. On x86-64 it needs a CPU with x86-64-v2, from about 2009 on; add `-baseline` to support older ones.
+- `-release` compiles with LLVM, optimizes the most and leaves out the functions the program does not use. On x86-64 it needs a CPU with x86-64-v2, from about 2009 on; add `-baseline` to support older ones.
 
 `bober run -h -v` lists all options.
 

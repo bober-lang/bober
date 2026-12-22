@@ -29,10 +29,12 @@ import { Names, World, base, member } from "./world"
 /// the modules of what else it names. A function of fewer than small ops, but a closure, is a copy of each module that
 /// reaches it, which compiled by itself may so inline it, and but a root not its module's own. With small positive,
 /// small iterator initializers and some larger iterator factories are copied too (iteratorInit, iteratorFactory).
+/// If whole too, p is all there is, as a release build's: a module's roots and vars are made only as the program's reach
+/// them, but vars whose initializers do something, and listed once all are.
 /// Of modules kept (Module.kept), their facts are folded and their own code left uncopied, but what they demand of
 /// the others rooted.
-export function mono(p: Program, main: i32, units = false, small = 0) throws CompileError {
-	const s = new Mono(p, units, small)
+export function mono(p: Program, main: i32, units = false, small = 0, whole = false) throws CompileError {
+	const s = new Mono(p, units, small, whole)
 	s.prepare(main)
 	for (const m of 0 ... p.modules.length - 1) {
 		s.module(m)
@@ -64,6 +66,8 @@ export class Mono {
 	private structs = new HashMap[i32, i32]()
 	private main = 0
 	private units: bool
+	/// If units, whether each module's turn lists it, as nothing made later changes it, rather than finish.
+	private streams: bool
 	private small: i32
 	/// The decls listed as their module's own, and those apart, a copy of each module that reaches one: the functions
 	/// of fewer than small ops, of which a root is its module's own too, and if units the instances kept and the
@@ -135,10 +139,11 @@ export class Mono {
 	/// Of each decl, the last walk that reached it, which lists it once.
 	private reachedBy = new HashMap[i32, i32]()
 
-	constructor(p: Program, units: bool, small: i32) {
+	constructor(p: Program, units: bool, small: i32, whole = false) {
 		this.p = p
 		this.ins = new Instances(p)
 		this.units = units
+		this.streams = units && !whole
 		this.small = small
 	}
 
@@ -170,7 +175,7 @@ export class Mono {
 				m.roots.push(d)
 				m.roots.append(if (p.decls[d].kind == decl.Class) p.decls[d].members else [])
 			}
-			for (const d of [...m.inits.filter(d => this.lowers(d)), ...m.decls.filter(d => this.root(mi, d))]) {
+			for (const d of [...m.inits.filter(d => this.lowers(d)), ...m.decls.filter(d => this.root(mi, d, this.units))]) {
 				this.own.set(d, true)
 			}
 		}
@@ -279,11 +284,12 @@ export class Mono {
 		const p = this.p
 		const m = p.modules[mi]
 		if (!m.kept || builtin(m.path)) {
-			for (const d of [...m.inits.filter(d => this.lowers(d)), ...m.decls.filter(d => this.root(mi, d))]) {
+			for (const d of [...m.inits.filter(d => this.lowers(d) && !(this.units && !this.streams && this.idle(d))),
+				...m.decls.filter(d => this.root(mi, d, this.streams))]) {
 				this.ins.instance(d, 0)
 				// If units, the fields and plain methods of a class too, instanced else only where named, as they are
 				// listed now.
-				for (const k of p.rawMembersOf(d).filter(k => this.units
+				for (const k of p.rawMembersOf(d).filter(k => this.streams
 					&& !m.kept
 					&& (p.decls[k].kind == decl.Var || p.decls[k].kind == decl.Function && this.plain(k)))) {
 					this.ins.instance(k, 0)
@@ -300,7 +306,7 @@ export class Mono {
 			}
 			this.write()
 		}
-		if (this.units) {
+		if (this.streams) {
 			this.list(mi)
 			if (!m.kept) {
 				this.marks(mi)
@@ -320,15 +326,18 @@ export class Mono {
 			this.write()
 		}
 		for (const mi of 0 ... p.modules.length - 1) {
-			if (!this.units) {
+			if (!this.streams) {
 				this.list(mi)
 			}
-			if (!this.units || p.modules[mi].kept) {
+			if (!this.streams || p.modules[mi].kept) {
 				this.marks(mi)
 			}
 		}
 		if (!this.units) {
 			this.number()
+		}
+		if (this.units && !this.streams) {
+			p.main = this.main
 		}
 		p.rawTypes = null
 		p.rawMembers = null
@@ -423,8 +432,38 @@ export class Mono {
 		p.tags = tags
 	}
 
-	/// Whether decl d of module m is a root.
-	private root(m: i32, d: i32): bool {
+	/// Whether var d's initializer does nothing but make its value, so that none can tell it from one not run.
+	private idle(d: i32): bool {
+		const c = this.p.decls[d].code()
+		for (const i of 0 ... (if (c == null) 0 else c.ops.length) - 1) {
+			if (!this.quiet(c!, i)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	/// Whether op i of c neither traps, throws, calls, nor writes but to a local.
+	private quiet(c: Code, i: i32): bool {
+		const p = this.p
+		const o = c.ops[i]
+		switch (o) {
+			case op.Div, op.Rem:
+				// by a literal not 0, or a float
+				return i > 0 && (c.ops[i - 1] == op.Float || c.ops[i - 1] == op.Int && p.ints[c.b(i - 1)] != 0)
+			case op.Global:
+				// but a function only a number, which no Cast after traps on
+				const x = p.decls[c.a(i)]
+				return x.kind == decl.Function || kind.isInt(x.type) || kind.isFloat(x.type)
+			case op.Cast: return kind.isInt(c.a(i)) || kind.isFloat(c.a(i)) || c.ops[i + 1] == op.End
+			case op.Array, op.Object: return c.items(c.c(i)).length == 0
+			case op.End, op.Local, op.SetLocal, op.Closure, op.Neg, op.Not, op.Init, op.Const, op.Same, op.Concat: return true
+			default: return o >= op.False && o <= op.Type || o >= op.Eq && o <= op.Mul || o >= op.And && o <= op.Shr
+		}
+	}
+
+	/// Whether decl d of module m is a root; with all, any that is neither generic nor takes a Type.
+	private root(m: i32, d: i32, all: bool): bool {
 		const p = this.p
 		const x = p.decls[d]
 		const path = p.modules[m].path
@@ -432,10 +471,10 @@ export class Mono {
 			return true
 		} else if (builtin(path)) {
 			// Emit calls builtin/'s plain exports itself.
-			return this.units && this.plain(d)
+			return all && this.plain(d)
 				|| x.kind == decl.Function && (x.mods & decl.Export) != 0 && x.params.length == 0
 		}
-		return this.units && (x.kind == decl.Test || this.plain(d)) || x.kind == decl.Function && p.cName(d) != ""
+		return all && (x.kind == decl.Test || this.plain(d)) || x.kind == decl.Function && p.cName(d) != ""
 	}
 
 	/// Whether decl d is a class or function neither generic nor taking a Type.
@@ -1048,7 +1087,10 @@ export class Mono {
 			return out
 		}
 		if (this.units) {
-			m.decls = [...m.decls.filter(d => this.own.has(d)),
+			if (!this.streams) {
+				m.roots = m.roots.filter(d => this.of.has(d))
+			}
+			m.decls = [...m.decls.filter(d => this.own.has(d) && (this.streams || this.of.has(d))),
 				...byHash(this.staticVars.filter(k => p.decls[k].module == mi))]
 		} else {
 			m.decls = [...instances(m.decls),

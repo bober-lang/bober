@@ -14,9 +14,11 @@ prefix := -ffile-prefix-map=$(root)=/bober
 
 all: $(sysroot)/usr/lib/libc++.a $(sysroot)/usr/lib/mimalloc.o
 
-$(sysroot)/usr/lib/mimalloc.o: $(sysroot)/usr/lib/libc.a
+# Each function in a section of its own, for ld (src/bober.bob) to drop those a program does not call; made anew as this
+# file changes, since CI restores it from an older build.
+$(sysroot)/usr/lib/mimalloc.o: $(sysroot)/usr/lib/libc.a Makefile
 	clang --target=$(triple) --sysroot=$(sysroot) -O3 -DNDEBUG -DMI_MALLOC_OVERRIDE -DMI_LIBC_MUSL=1 -fno-builtin-malloc \
-		-I$(root)/vendor/mimalloc/include -c -o $@ $(root)/vendor/mimalloc/src/static.c
+		-ffunction-sections -I$(root)/vendor/mimalloc/include -c -o $@ $(root)/vendor/mimalloc/src/static.c
 
 $(sysroot)/usr/lib/libc++.a: $(sysroot)/runtimes-flags | $(sysroot)/usr/lib/libc.a
 	mkdir -p $(src) && curl -sSL $(llvm) | tar xz -C $(src) --strip-components=1
