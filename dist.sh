@@ -1,10 +1,11 @@
 #!/bin/sh
 # dist.sh: makes build/dist/bober.tar.gz, bober to unpack anywhere: bin/bober, built -release; lib/, the bundle of
-# builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, and version, the
-# line naming the commit (src/update.bob); skills/; spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl,
-# but C++'s headers, with libc.so, which loads images; macOS's is the system's. With LICENSE, and NOTICES, the licences
-# of the code of others it holds: each as it lies in vendor/, or in vendor/NOTICES if its code is fetched (bober.pkg) or
-# ported into std/, and on Linux the host's of the sysroot's Linux headers. Runs in the repo.
+# builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, version, the line
+# naming the commit (src/update.bob), and target, that of all these, others being targets.sh's to add; skills/;
+# spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers, with libc.so, which loads
+# images; macOS's is the system's. With LICENSE, and NOTICES, the licences of the code of others it holds: each as it
+# lies in vendor/, or in vendor/NOTICES if its code is fetched (bober.pkg) or ported into std/, and on Linux the
+# host's of the sysroot's Linux headers. Runs in the repo.
 set -e
 notice() { printf '== %s\n\n' "$1"; shift; cat "$@"; echo; }
 rm -rf build/dist

@@ -1,0 +1,49 @@
+# A package compiles for each target whose files it has (targets.sh), its own too: a program of Bober alone, one of std/'s
+# C libraries and one of its own C on the target's headers, which run where the host or qemu can.
+pkg=$(dirname "$(dirname "$bober")")
+[ -d "$pkg/targets" ] || exit 77
+cat > hello.bob <<'E'
+import { arch, os } from "std/os"
+
+function main() { print(`${arch}-${os}`) }
+E
+cat > libs.bob <<'E'
+import { sha256, sha512 } from "std/crypto/hash"
+import { mldsaPublicKey, mlkemPublicKey } from "std/crypto/pq"
+import { serve, text } from "std/http"
+import { args } from "std/process"
+import { open } from "std/sqlite"
+
+function main() {
+	if (args().length > 9) {
+		serve(_ => text(""))
+	}
+	print(`${sha256("").length} ${sha512("").length} ${mldsaPublicKey(sha256("")).length} ${
+		mlkemPublicKey(sha512("")).length} ${open(":memory:").query("select 6 * 7")[0][0] as i64}`)
+}
+E
+cat > own.c <<'E'
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+int own(void) { struct stat s; return stat("/", &s) == 0 && S_ISDIR(s.st_mode) ? (int)strlen("own") : -1; }
+E
+cat > own.bob <<'E'
+import { own } from "./own.c"
+
+function main() { print(`${own()}`) }
+E
+host=$(cat "$pkg/lib/target")
+for t in arm64-linux x86_64-linux; do
+	case $t in arm64-linux) qemu=qemu-aarch64 ;; *) qemu=qemu-x86_64 ;; esac
+	if [ $t = "$host" ]; then run=env; else run=$(command -v $qemu) || run=; fi
+	for n in hello libs own; do
+		exe=$("$bober" run -release -target $t $n.bob) || { echo "$exe"; exit 1; }
+		case $n in hello) want=$t ;; libs) want="32 64 1952 1184 42" ;; own) want=3 ;; esac
+		[ -z "$run" ] || got=$($run "$exe") && [ "${got-$want}" = "$want" ] || echo "$n prints $got"
+		echo "$t $n of ELF machine $(od -An -tu1 -j18 -N1 "$exe" | tr -d ' ')"
+		unset got
+	done
+done
+"$bober" run -release -target riscv-linux hello.bob || echo "exit $?"
+"$bober" run -target arm64-linux hello.bob || echo "exit $?"
