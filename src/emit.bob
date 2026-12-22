@@ -110,16 +110,18 @@ export function emitUnits(p: Program, m: i32, b: Backend, o: Options,
 
 /// What a release build learns of program p by emitting each module into a backend of its own, thrown away, so that it
 /// may hold values in place where it can. Of the modules linked together, only one emits code for a shared @Cold
-/// function or method; normal copies stay local so LLVM can inline and IPSCCP-specialize them freely.
+/// function or method; normal copies stay local so LLVM can inline and IPSCCP-specialize them freely, unless small,
+/// which shares each, and the initializers of classes.
 export function learn(p: Program, o: Options, backend: (m: i32) => Backend,
-	linked: i32[] = []): Facts throws CompileError {
+	linked: i32[] = [], small = false): Facts throws CompileError {
 	const f = new Facts()
 	const shareable = (d: i32) => {
 		const x = p.decls[d]
-		return x.kind == decl.Function && (x.mods & decl.Cold) != 0
+		return (if (small) x.kind == decl.Class || x.kind == decl.Function && x.code() != null
+			else x.kind == decl.Function && (x.mods & decl.Cold) != 0)
 			&& (x.owner < 0 || p.decls[x.owner].kind == decl.Class)
 	}
-	// A plain @Cold function or method already has a definition in its module. For an instance only listed as a copy,
+	// A plain one already has a definition in its module. For an instance only listed as a copy,
 	// use the first linked module that needs it. A lone copy stays local.
 	const first = new HashMap[i32, i32]()
 	for (const m of linked) {
@@ -175,7 +177,7 @@ export class Facts {
 	calls = new HashMap[i32, i32[]]()
 	/// While learning, by module, the decls of the functions it names.
 	uses = new HashMap[i32, i32[]]()
-	/// By shared @Cold function or method, the module providing the out-of-line definition.
+	/// By shared function, method or class (learn), the module providing the out-of-line definition.
 	shared = new HashMap[i32, i32]()
 	/// Once learned, by module, the nounwind symbols and shared definitions and references it is compiled with.
 	version = new HashMap[i32, string]()
@@ -1646,7 +1648,7 @@ class Emitter {
 		if (have != null) {
 			return have
 		}
-		const thunk = this.b.function(sym, this.b.fn(this.stringTy, [this.unionTy]), this.onlyHere(this.copies.has(d)))
+		const thunk = this.linked(d, sym, this.b.fn(this.stringTy, [this.unionTy]), false)
 		thunks.set(sym, thunk)
 		return thunk
 	}
@@ -1729,12 +1731,7 @@ class Emitter {
 		const nested = this.here.has(d)
 			&& x.owner >= 0
 			&& (this.p.classOf(d) < 0 && (x.mods & decl.Export) == 0 || x.kind == decl.Var)
-		const copy = this.onlyHere(this.copies.has(d))
-		const owner = if (copy && !nested) this.facts.shared.get(d) else null
-		const f = this.b.function(this.symbolOf(d), t, copy && owner == null || nested)
-		if (owner != null && owner != this.m) {
-			this.b.inlineOnly(f)
-		}
+		const f = this.linked(d, this.symbolOf(d), t, nested)
 		const code = x.code()
 		const cold = (x.mods & decl.Cold) != 0
 		const inline = (x.mods & decl.Inline) != 0
@@ -1752,6 +1749,18 @@ class Emitter {
 			this.b.attr(f, -1, "noinline", 0)
 		}
 		return this.of(f, d)
+	}
+
+	/// The function name of type t, d's or made of it: local if nested or an unshared copy, only to inline if a copy
+	/// another module provides (Facts.shared).
+	private linked(d: i32, name: string, t: IrType, nested: bool): Value {
+		const copy = this.onlyHere(this.copies.has(d))
+		const owner = if (copy && !nested) this.facts.shared.get(d) else null
+		const f = this.b.function(name, t, copy && owner == null || nested)
+		if (owner != null && owner != this.m) {
+			this.b.inlineOnly(f)
+		}
+		return f
 	}
 
 	/// Function f of decl d, nounwind if d cannot throw.
@@ -3209,8 +3218,8 @@ class Emitter {
 
 	/// The function initializing an instance of class decl c in place, defined where c is listed.
 	private initializer(c: i32): Value {
-		return this.of(this.b.function(this.symbolOf(c) + ":init", this.b.fn(this.void, [this.ref]),
-			this.onlyHere(this.copies.has(c) || this.here.has(c) && this.p.decls[c].owner >= 0)), c)
+		return this.of(this.linked(c, this.symbolOf(c) + ":init", this.b.fn(this.void, [this.ref]),
+			this.onlyHere(this.here.has(c) && this.p.decls[c].owner >= 0)), c)
 	}
 
 	/// Whether the initializer of class n does nothing, each field a packed union of no initializer, whose zero is its
@@ -3970,7 +3979,7 @@ class Emitter {
 		}
 		for (const m of 0 ... this.p.modules.length - 1) {
 			const ds = (this.facts.uses.get(m) ?? []).filter(d => this.facts.calls.has(d))
-			// A change elsewhere may make this module supply a shared @Cold copy (+) or call another's (-).
+			// A change elsewhere may make this module supply a shared copy (+) or call another's (-).
 			const shared = listed(this.p, this.p.modules[m].copies).filter(d => this.facts.shared.has(d))
 			this.facts.version.set(m, ds.map(d => this.symbolOf(d)).join(" ") + "|"
 				+ shared.map(d => (if (this.facts.shared.get(d) == m) "+" else "-") + this.symbolOf(d)).join(" ")

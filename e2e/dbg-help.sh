@@ -11,7 +11,7 @@ reject() {
 	"$bober" dbg "$1" main.bob || status=$?
 	test "$status" = 2
 }
-for option in -O1 -O2 -Og -release -js -wasm -baseline; do
+for option in -O1 -O2 -Og -release -Os -js -wasm -baseline; do
 	reject "$option"
 	for command in run test build; do
 		grep -q "^  $option " "$command.help"

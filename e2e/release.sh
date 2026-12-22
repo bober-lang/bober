@@ -33,6 +33,26 @@ printf 'import { f } from "./f"\n\nfunction main() {\n\tprint(`${f([1])}`)\n}\n'
 "$bober" run -release copies.bob
 echo 'export function f(xs: i32[]): i32 { return xs.map(x => x + 2)[0] }' > f.bob
 "$bober" run -release copies.bob
+# -Os, whose modules share one definition of what they copy, has another provide it once an edit has its own not use it.
+cat > sum.bob <<'X'
+export function sum[T](xs: T[], of: (x: T) => i32): i32 {
+	let s = 0
+	for (const x of xs) {
+		s += of(x)
+	}
+	return s
+}
+X
+for n in a b; do
+	printf 'import { sum } from "./sum"\n\nexport function %s(xs: i32[]): i32 { return sum(xs, x => x * 2) }\n' $n > $n.bob
+done
+printf 'import { a } from "./a"\nimport { b } from "./b"\n\nfunction main() { print(`${a([1, 2])} ${b([3])}`) }\n' > shared.bob
+"$bober" run -release -Os shared.bob
+printf 'export function a(xs: i32[]): i32 { return xs.length as i32 }\n' > a.bob
+"$bober" run -release -Os shared.bob
+printf 'import { sum } from "./sum"\n\nexport function b(xs: i32[]): i32 { return sum(xs, x => x * 3) }\n' > b.bob
+printf 'import { sum } from "./sum"\n\nexport function a(xs: i32[]): i32 { return sum(xs, x => x) }\n' > a.bob
+"$bober" run -release -Os shared.bob
 # It holds nothing the program does not reach, of Bober or C, though another program of the same modules does; and runs
 # the initializers that do something, also those of a module imported by one that holds nothing.
 cat > both.c <<'X'
