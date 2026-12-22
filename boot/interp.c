@@ -2170,7 +2170,8 @@ void *LLVMDIBuilderCreateReferenceType(void *, unsigned, void *);
 
 /// Stand in for lld.cpp's debug info, as for bober_lld: a bootstrap is not debugged, so its compile unit is C's
 /// (LLVMDWARFSourceLanguageC, LLVMDWARFEmissionFull), a ref's type LLVM's DW_TAG_reference_type, and no variable moves
-/// to a relocated value.
+/// to a relocated value; nor is a
+/// stack map made, so that the compiler boot builds never collects (bootstrap.yml).
 void *bober_compile_unit(void *di, void *file, const char *producer, size_t n) {
   return LLVMDIBuilderCreateCompileUnit(di, 1, file, producer, n, 0, "", 0, 0, "", 0, 1, 0, 0, 0, "", 0, "", 0);
 }
@@ -2188,7 +2189,7 @@ void *bober_alias(void *di, void *file, const char *name, size_t n, void *type, 
 }
 void *bober_variants(void *di, void *file, void *tag, unsigned at, void **types, int64_t *values, int32_t *offsets,
                      size_t count) { return 0; }
-void bober_relocated(void *m) {}
+void *bober_statepoints(void *m, void *tm) { return 0; }
 
 int main(int argc, char **argv) {
   pthread_attr_t attr;

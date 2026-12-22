@@ -30,6 +30,7 @@
 #include <libunwind.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -428,14 +429,14 @@ static void clean(uint32_t p, int n) {
     if (w[i]) w[i] = 0;
 }
 
-// The stack maps, by which a call's return address, as an offset into its function, tells where the refs live across
-// it are. LLVM's are of its format (llvm.org/docs/StackMaps.html), version 3, each a header, functions, constants and
-// records, a record a call's; those of a statepoint are its calling convention, flags and deopts, then a base and
-// derived ref in pairs, then, uncounted, the frame's addresses among them, which do not move. TPDE's are of words, a
-// function's each (src/backend/tpde/compiler.hpp): 0, as LLVM's start 3; the function's address from that of this
-// word; its calls; then of each its return address, its refs, and the offset of each from the frame pointer. Section
-// bober_stackmaps lists them by address, as ELF has no bounds of section .llvm_stackmaps: each object's of LLVM, each
-// function's of TPDE.
+// The stack maps, by which a call's return address tells where the refs live across it are, each the start of an object
+// or no address in the heap. Section bober_maps holds them, a Map for each function with such a call, or more for one of
+// over 64 KiB, in 4-byte words; the calls without a ref are left out. Between them may be zeros.
+//
+// Until the edge writes them, LLVM's own maps too, which section bober_stackmaps lists
+// (llvm.org/docs/StackMaps.html, version 3): each a header, functions, constants and records, a record a call's; those
+// of a statepoint are its calling convention, flags and deopts, then a base and derived ref in pairs, then, uncounted,
+// the frame's addresses among them, which do not move.
 
 typedef struct { uint8_t type, reserved; uint16_t size, reg, reserved2; int32_t offset; } Location;
 typedef struct { uint64_t id; uint32_t offset; uint16_t reserved, locations; Location at[]; } Record;
@@ -445,10 +446,24 @@ BOBER_SECTION(const uint8_t *const, bober_stackmaps);
 /// collection, or, if all, every one (src/fiber.c).
 void bober_parked(void (*visit)(void **), int all);
 
-/// A function of the stack maps: its address, its calls' records, of LLVM's or TPDE's, and how many, its frame's size,
-/// and how far below its frame pointer its stack pointer is at a call, 0 until known, as never so for a frame with refs
-/// spilled; by address.
-static struct Fn { uintptr_t start; const void *calls; uint32_t n; bool llvm; int32_t size, below; } *fns;
+/// The refs across a function's calls: where the first call returns to, from this word; the calls; the bytes of a set of
+/// slots; how many sets there are, 0 if each call has its own; and where slot 0 is, from the frame pointer, or if odd,
+/// less 1, from the stack pointer at the call on x86 and the frame's top on arm64. Then where each call returns to, from
+/// the first, in order; if there are sets, a byte for each call, its set; and the sets, a bit for each 8 bytes of the
+/// frame.
+typedef struct { int32_t at, first; uint16_t calls, width, sets, ret[]; } Map;
+BOBER_CONSTS(const uint32_t, bober_maps);
+
+/// A function of the stack maps: the address its calls' are from, before each of them, so of a Map 1 before the first;
+/// its Map, or its calls' records, of LLVM's, and how many; its frame's size, and how far above its frame
+/// pointer its top is, 0 until known; by address.
+static struct Fn {
+  uintptr_t start;
+  const void *calls;
+  uint32_t n;
+  enum { MAP, LLVM } kind;
+  int32_t size, above;
+} *fns;
 static uint64_t nfns;
 static pthread_once_t indexed = PTHREAD_ONCE_INIT;
 
@@ -469,18 +484,24 @@ static int earlier(const void *a, const void *b) {
 static void records(void) {
   for (int pass = 0; pass < 2; pass++) {
     nfns = 0;
+    for (const uint32_t *w = bober_maps; w < bober_maps_end;) {
+      const Map *m = (const Map *)w;
+      if (!m->at) {
+        w++;
+        continue;
+      }
+      if (pass) fns[nfns] = (struct Fn){(uintptr_t)w + m->at - 1, m, m->calls, MAP};
+      nfns++;
+      uint64_t sets = m->sets ? m->calls + (uint64_t)m->sets * m->width : (uint64_t)m->calls * m->width;
+      w += (offsetof(Map, ret) + 2 * m->calls + sets + 3) / 4;
+    }
     for (const uint8_t *const *m = bober_stackmaps; m < bober_stackmaps_end; m++) {
       const uint32_t *w = (const uint32_t *)*m;
       if (!w) continue;
-      if (*w != 3) {
-        if (pass) fns[nfns] = (struct Fn){(uintptr_t)&w[1] + (int32_t)w[1], &w[3], w[2]};
-        nfns++;
-        continue;
-      }
       const uint64_t *fn = (const uint64_t *)&w[4];
       const Record *r = (const Record *)&fn[3 * w[1] + w[2]];
       for (uint32_t f = 0; pass && f < w[1]; f++) {
-        fns[nfns + f] = (struct Fn){IMAGE + fn[3 * f], r, fn[3 * f + 2], true, fn[3 * f + 1]};
+        fns[nfns + f] = (struct Fn){IMAGE + fn[3 * f], r, fn[3 * f + 2], LLVM, fn[3 * f + 1]};
         for (uint64_t k = 0; k < fn[3 * f + 2]; k++) r = after(r);
       }
       nfns += w[1];
@@ -501,8 +522,8 @@ static struct Fn *function(uintptr_t ret) {
   return lo ? &fns[lo - 1] : 0;
 }
 
-/// The DWARF numbers of the frame and the stack pointer, by which LLVM's stack maps place the refs of a frame; TPDE's
-/// are all from the frame pointer, which every function keeps (src/backend/llvm.bob).
+/// The DWARF numbers of the frame and the stack pointer, by which LLVM's stack maps place the refs of a frame. Every
+/// function keeps the frame pointer (src/backend/llvm.bob).
 #if defined(__aarch64__)
 #define FP 29
 #define SP 31
@@ -511,11 +532,11 @@ static struct Fn *function(uintptr_t ret) {
 #define SP 7
 #endif
 
-/// The stack pointer at a call of f, whose callee's frame pointer is fp: on x86 just past the return address; on arm64
-/// the frame's size below its top, which libunwind finds once for each function.
-static char *sp(struct Fn *f, void **fp) {
 #if defined(__aarch64__)
-  if (!f->below) {
+/// The top of the frame of f, whose callee's frame pointer is fp, which libunwind finds once for each function, as how
+/// far its frame pointer is below it only the function's prologue knows.
+static char *frame_top(struct Fn *f, void **fp) {
+  if (!f->above) {
     unw_context_t ctx;
     unw_cursor_t u;
     unw_word_t top;
@@ -528,12 +549,46 @@ static char *sp(struct Fn *f, void **fp) {
     if (unw_get_proc_info(&u, &info) || unw_step(&u) < 0)
       fputs("internal error: gc: a stack frame libunwind does not know\n", stderr), abort();
     unw_get_reg(&u, UNW_REG_SP, &top);
-    f->below = (char *)*fp - ((char *)top - f->size);
+    f->above = (char *)top - (char *)*fp;
   }
-  return (char *)*fp - f->below;
+  return (char *)*fp + f->above;
+}
+#endif
+
+/// The stack pointer at a call of f, whose callee's frame pointer is fp: on x86 just past the return address; on arm64
+/// the frame's size below its top.
+static char *sp(struct Fn *f, void **fp) {
+#if defined(__aarch64__)
+  return frame_top(f, fp) - f->size;
 #else
   return (char *)(fp + 2);
 #endif
+}
+
+/// Traces the refs a frame of f, of a Map, holds across its call, which returns to at from the first; fp is the
+/// callee's frame pointer.
+static void mapped(struct Fn *f, void **fp, uintptr_t at) {
+  const Map *m = f->calls;
+  uint32_t lo = 0, hi = m->calls;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if (m->ret[mid] < at) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == m->calls || m->ret[lo] != at) return;
+  const uint8_t *sets = (const uint8_t *)&m->ret[m->calls];
+  const uint8_t *set = m->sets ? sets + m->calls + (uint64_t)sets[lo] * m->width : sets + (uint64_t)lo * m->width;
+#if defined(__aarch64__)
+  char *from = m->first & 1 ? frame_top(f, fp) : *fp;
+#else
+  char *from = m->first & 1 ? (char *)(fp + 2) : *fp;
+#endif
+  void **slots = (void **)(from + (m->first & ~1));
+  for (uint32_t i = 0; i < m->width; i++)
+    for (uint32_t bits = set[i]; bits; bits &= bits - 1) {
+      void **r = &slots[8 * i + __builtin_ctz(bits)];
+      *r = traced(*r);
+    }
 }
 
 /// The address of a ref spilled in the frame at a call of f, whose callee's frame pointer is fp, or null for a constant
@@ -545,10 +600,11 @@ static void **spilled(struct Fn *f, void **fp, const Location *l) {
   return (void **)((l->reg == FP ? (char *)*fp : sp(f, fp)) + l->offset);
 }
 
-/// Traces the refs each frame of a stack holds across its call, each derived one moved with its base, a vector of them,
-/// as the SLP vectorizer makes, by each 8 bytes. From the frame of frame pointer fp, each frame's caller's is where its
-/// own points, with the return address into it after, up to the program's entry or a fiber's first frame, whose
-/// caller's is 0. The first indexes the stack maps, which a program that collects only to freeze never reads.
+/// Traces the refs each frame of a stack holds across its call, in LLVM's own maps each derived one moved with its base,
+/// a vector of them, as the SLP vectorizer makes, by each 8 bytes. From the frame of frame pointer fp, each frame's
+/// caller's is where its own points, with the return address into it after, up to the program's entry or a fiber's
+/// first frame, whose caller's is 0. The first indexes the stack maps, which a program that collects only to freeze
+/// never reads.
 static void frames(void **fp) {
   pthread_once(&indexed, records);
   for (; fp && fp != h_.bottom; fp = *fp) {
@@ -556,13 +612,8 @@ static void frames(void **fp) {
     if (!f) continue;
     uintptr_t at = (uintptr_t)fp[1] - f->start;
     uint32_t c = 0;
-    if (!f->llvm) {
-      const int32_t *w = f->calls;
-      for (; c < f->n && (uint32_t)w[0] != at; c++) w += 2 + w[1];
-      for (int i = 0; c < f->n && i < w[1]; i++) {
-        void **r = (void **)((char *)*fp + w[2 + i]);
-        *r = traced(*r);
-      }
+    if (f->kind == MAP) {
+      mapped(f, fp, at - 1);
       continue;
     }
     const Record *r = f->calls;

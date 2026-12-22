@@ -1,18 +1,32 @@
 #include "lld.h"
 
 #include "lld/Common/Driver.h"
+#include "llvm-c/Transforms/PassBuilder.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/GCMetadataPrinter.h"
+#include "llvm/CodeGen/StackMaps.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/GCStrategy.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Statepoint.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCSection.h"
+#include "llvm/MC/MCSectionELF.h"
+#include "llvm/MC/MCSectionMachO.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -56,144 +70,504 @@ LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, c
 		llvm::Reloc::PIC_, std::nullopt, static_cast<llvm::CodeGenOptLevel>(level)));
 }
 
-void bober_first(LLVMValueRef f) {
-	auto *fn = llvm::unwrap<llvm::Function>(f);
-	auto &fs = fn->getParent()->getFunctionList();
-	fs.splice(fs.begin(), fs, fn->getIterator());
+namespace {
+using namespace llvm;
+
+/// The name of the strategy of functions whose stack maps are written as src/gc.c reads them.
+constexpr char collectedName[] = "bober";
+
+/// LLVM's statepoint-example, but with a printer of its stack maps.
+struct Collected : GCStrategy {
+	Collected() {
+		UseStatepoints = true;
+		UseRS4GC = true;
+		NeededSafePoints = false;
+		UsesMetadata = true;
+	}
+	std::optional<bool> isGCManagedPointer(const Type *t) const override { return t->getPointerAddressSpace() == 1; }
+};
+
+/// Writes the stack maps of a module's functions in section bober_maps (Map, src/gc.c).
+struct Maps : GCMetadataPrinter {
+	struct Call {
+		const MCSymbol *ret; // where it returns to
+		SmallVector<int32_t, 8> refs; // where each ref is, from slot 0's register
+	};
+
+	/// How many bytes b is after a at most, as jumps are yet to get their size: labels of one section.
+	static uint64_t apart(const MCSymbol &a, const MCSymbol &b) {
+		uint64_t n = b.getOffset();
+		for (const MCFragment *f = a.getFragment(); f != b.getFragment(); f = f->getNext()) {
+			if (f == nullptr) {
+				return UINT64_MAX;
+			}
+			switch (f->getKind()) {
+			case MCFragment::FT_Data: n += f->getSize(); break;
+			case MCFragment::FT_Relaxable: n += f->getFixedSize() + 16; break; // an instruction at most
+			case MCFragment::FT_Align: n += f->getFixedSize() + f->getAlignment().value(); break;
+			default: return UINT64_MAX;
+			}
+		}
+		return n - a.getOffset();
+	}
+
+	/// Writes a map of calls, whose slots are from first on, as Map::first says it.
+	static void write(MCStreamer &os, ArrayRef<Call> calls, int64_t base, bool top) {
+		int32_t low = INT32_MAX, high = INT32_MIN;
+		for (const Call &c : calls) {
+			for (int32_t at : c.refs) {
+				low = std::min(low, at), high = std::max(high, at);
+			}
+		}
+		const size_t width = (int64_t(high) - low) / 64 + 1;
+		if (width > UINT16_MAX) {
+			report_fatal_error("a frame with refs over 4 MiB apart");
+		}
+		// The set of each call, and the distinct ones, with which each call's is.
+		std::string all, which, sets;
+		StringMap<size_t> index;
+		for (const Call &c : calls) {
+			std::string set(width, 0);
+			for (int32_t at : c.refs) {
+				if ((at - low) % 8 != 0) {
+					report_fatal_error("a ref not aligned in the frame");
+				}
+				const uint32_t bit = uint32_t(at - low) / 8;
+				set[bit / 8] |= char(1 << bit % 8);
+			}
+			all += set;
+			auto [e, fresh] = index.try_emplace(set, index.size());
+			which += char(e->second);
+			sets += fresh ? set : "";
+		}
+		const bool shared = index.size() <= UINT8_MAX && which.size() + sets.size() < all.size();
+		MCContext &ctx = os.getContext();
+		MCSymbol *here = ctx.createTempSymbol();
+		os.emitValueToAlignment(Align(4));
+		os.emitLabel(here);
+		os.emitValue(MCBinaryExpr::createSub(MCSymbolRefExpr::create(calls[0].ret, ctx),
+			MCSymbolRefExpr::create(here, ctx), ctx), 4);
+		os.emitInt32(uint32_t(int32_t(base + low)) | top);
+		os.emitInt16(calls.size());
+		os.emitInt16(width);
+		os.emitInt16(shared ? index.size() : 0);
+		for (const Call &c : calls) {
+			os.emitAbsoluteSymbolDiff(c.ret, calls[0].ret, 2);
+		}
+		os.emitBytes(shared ? which + sets : all);
+		os.emitValueToAlignment(Align(4));
+	}
+
+	bool emitStackMaps(StackMaps &maps, AsmPrinter &ap) override {
+		MCStreamer &os = *ap.OutStreamer;
+		MCContext &ctx = os.getContext();
+		const Triple &t = ap.TM.getTargetTriple();
+		const bool arm = t.isAArch64();
+		const unsigned fp = arm ? 29 : 6, sp = arm ? 31 : 7; // DWARF's numbers of them
+		os.switchSection(t.isOSBinFormatMachO()
+			? static_cast<MCSection *>(ctx.getMachOSection("__TEXT", "bober_maps", 0, SectionKind::getReadOnly()))
+			: static_cast<MCSection *>(ctx.getELFSection("bober_maps", ELF::SHT_PROGBITS, ELF::SHF_ALLOC)));
+		auto site = maps.getCSInfos().begin();
+		for (const auto &[fn, info] : maps.getFnInfos()) {
+			std::vector<Call> calls;
+			unsigned from = 0; // the register the function's slots are from
+			for (uint64_t n = info.RecordCount; n > 0; n--, ++site) {
+				// The calling convention, the flags, how many deopts and they, then of each ref its base's place and its
+				// own, the same.
+				const auto &at = site->Locations;
+				Call c;
+				for (size_t i = 3 + size_t(at[2].Offset); i + 1 < at.size(); i += 2) {
+					using Loc = StackMaps::Location;
+					if (at[i].Type == Loc::Constant || at[i].Type == Loc::ConstantIndex || at[i].Type == Loc::Direct) {
+						continue; // does not move
+					}
+					if (at[i].Type != Loc::Indirect || (at[i].Reg != fp && at[i].Reg != sp) || (from && at[i].Reg != from)) {
+						report_fatal_error("a ref in a register across a call");
+					}
+					if (at[i + 1].Type != Loc::Indirect || at[i + 1].Reg != at[i].Reg || at[i + 1].Offset != at[i].Offset) {
+						report_fatal_error("a derived ref across a call");
+					}
+					from = at[i].Reg;
+					for (int32_t k = 0; k < at[i].Size; k += 8) {
+						c.refs.push_back(at[i].Offset + k);
+					}
+				}
+				if (!c.refs.empty()) {
+					c.ret = &cast<MCSymbolRefExpr>(cast<MCBinaryExpr>(site->CSOffsetExpr)->getLHS())->getSymbol();
+					calls.push_back(std::move(c));
+				}
+			}
+			// The stack pointer is the frame's size below its top on arm64.
+			const int64_t base = arm && from == sp ? -int64_t(info.StackSize) : 0;
+			for (size_t i = 0, to; i < calls.size(); i = to) {
+				for (to = i + 1; to < calls.size() && to - i < UINT16_MAX && apart(*calls[i].ret, *calls[to].ret) <= UINT16_MAX;) {
+					to++;
+				}
+				write(os, ArrayRef(calls).slice(i, to - i), base, from == sp);
+			}
+		}
+		maps.reset();
+		return true;
+	}
+};
+
+GCRegistry::Add<Collected> collected(collectedName, "Bober's collector");
+GCMetadataPrinterRegistry::Add<Maps> mapsPrinter(collectedName, "Bober's stack maps");
+
+bool isRef(Type *t) {
+	auto *p = dyn_cast<PointerType>(t->getScalarType());
+	return p && p->getAddressSpace() == 1;
 }
 
-void bober_relocated(LLVMModuleRef m) {
-	using namespace llvm;
-	for (Function &f : *unwrap(m)) {
-		if (!f.getSubprogram() || !f.hasGC()) {
-			continue;
+/// The refs of f that may point into an object, past its start: those a getelementptr moves by anything but the bits of
+/// the top byte, which the collector keeps, and those made of one.
+DenseSet<Value *> interiors(Function &f) {
+	const DataLayout &dl = f.getDataLayout();
+	DenseSet<Value *> found;
+	SmallVector<Value *> todo;
+	auto add = [&](Value *v) {
+		if (found.insert(v).second) {
+			todo.push_back(v);
 		}
-		// The values of one object: a gc.relocate's and the value it relocates, a phi's and its incoming values if those
-		// but its own are of one.
-		EquivalenceClasses<Value *> same;
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (Instruction &i : instructions(f)) {
-				Value *of = nullptr;
-				if (auto *moved = dyn_cast<GCRelocateInst>(&i)) {
-					of = moved->getDerivedPtr();
-				} else if (auto *phi = dyn_cast<PHINode>(&i)) {
-					for (Value *x : phi->incoming_values()) {
-						if (same.isEquivalent(x, phi)) {
-							continue;
-						} else if (of != nullptr && !same.isEquivalent(of, x)) {
-							of = nullptr;
-							break;
-						}
-						of = x;
-					}
-				}
-				if (of != nullptr && !same.isEquivalent(of, &i)) {
-					same.unionSets(of, &i);
-					changed = true;
-				}
+	};
+	for (Instruction &i : instructions(f)) {
+		if (auto *g = dyn_cast<GetElementPtrInst>(&i); g && isRef(g->getType())) {
+			APInt off(64, 0);
+			if (!g->accumulateConstantOffset(dl, off) || off.getLoBits(56) != 0) {
+				add(g);
 			}
-		}
-		auto object = [&](Value *v) { return same.getOrInsertLeaderValue(v); };
-		// Of each variable, the object it holds at the end of each block, as its #dbg_values say and its predecessors
-		// agree on, in the order they were set, which the records made follow; and a record of it to copy.
-		using Vars = MapVector<DebugVariable, Value *>;
-		DenseMap<BasicBlock *, Vars> out;
-		DenseMap<DebugVariable, DbgVariableRecord *> records;
-		auto copy = [&](Value *v, const DebugVariable &k) {
-			DbgVariableRecord *r = records[k];
-			return DbgVariableRecord::createDbgVariableRecord(v, r->getVariable(), r->getExpression(),
-				r->getDebugLoc().get());
-		};
-		auto managed = [](Value *v) {
-			return v && v->getType()->isPointerTy() && v->getType()->getPointerAddressSpace() == 1
-				&& !isa<Constant>(v);
-		};
-		// The variables at the end of b; if emit, each phi of b and gc.relocate in it made to hold those of its object.
-		auto walk = [&](BasicBlock *b, bool emit) {
-			Vars vars;
-			bool first = true;
-			for (BasicBlock *p : predecessors(b)) {
-				auto at = out.find(p);
-				if (at == out.end()) {
-					continue;
-				} else if (first) {
-					vars = at->second;
-					first = false;
-				} else {
-					vars.remove_if([&](auto &e) { return at->second.lookup(e.first) != e.second; });
-				}
-			}
-			for (PHINode &phi : b->phis()) {
-				for (auto [k, v] : vars) {
-					if (emit && object(&phi) == v) {
-						b->insertDbgRecordBefore(copy(&phi, k), b->getFirstInsertionPt());
-					}
-				}
-			}
-			// Different incoming objects can occupy the same machine slot. LLVM would then carry
-			// that location through the join even though we no longer track it. End it before
-			// the block's own records, which may bind the variable to a new phi.
-			if (emit && !b->getSinglePredecessor()) {
-				DenseSet<DebugVariable> killed;
-				for (BasicBlock *p : predecessors(b)) {
-					for (auto [k, v] : out[p]) {
-						if (managed(v) && !vars.contains(k) && killed.insert(k).second) {
-							b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), b->getFirstInsertionPt());
-						}
-					}
-				}
-			}
-			for (Instruction &i : *b) {
-				for (DbgVariableRecord &r : filterDbgVars(i.getDbgRecordRange())) {
-					if (r.isDbgValue() && !r.hasArgList()) {
-						vars[DebugVariable(&r)] = object(r.getVariableLocationOp(0));
-						records[DebugVariable(&r)] = &r;
-					} else {
-						vars.erase(DebugVariable(&r));
-					}
-				}
-				// A ref the collector no longer traces may move without the debugger learning its
-				// new address. End its location before this call reuses its spill slot.
-				if (auto *point = dyn_cast<GCStatepointInst>(&i); point && !vars.empty()) {
-					SmallPtrSet<Value *, 8> live;
-					for (Value *v : point->gc_live()) {
-						live.insert(object(v));
-					}
-					vars.remove_if([&](auto &e) {
-						auto [k, v] = e;
-						if (!managed(v) || live.contains(v)) {
-							return false;
-						}
-						if (emit) {
-							b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), i.getIterator());
-						}
-						return true;
-					});
-				}
-				if (emit && isa<GCRelocateInst>(i)) {
-					for (auto [k, v] : vars) {
-						if (object(&i) == v) {
-							b->insertDbgRecordAfter(copy(&i, k), &i);
-						}
-					}
-				}
-			}
-			return vars;
-		};
-		ReversePostOrderTraversal<Function *> order(&f);
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (BasicBlock *b : order) {
-				Vars vars = walk(b, false);
-				changed |= !out.contains(b) || !equal(vars, out[b]);
-				out[b] = std::move(vars);
-			}
-		}
-		for (BasicBlock *b : order) {
-			walk(b, true);
 		}
 	}
+	while (!todo.empty()) {
+		Value *v = todo.pop_back_val();
+		for (User *u : v->users()) {
+			if (auto *point = dyn_cast<GCStatepointInst>(u)) {
+				for (const GCRelocateInst *r : point->getGCRelocates()) {
+					if (r->getDerivedPtr() == v) {
+						add(const_cast<GCRelocateInst *>(r));
+					}
+				}
+			} else if (isRef(u->getType()) && isa<PHINode, SelectInst, FreezeInst, CastInst, GetElementPtrInst,
+				InsertElementInst, ExtractElementInst, ShuffleVectorInst>(u)) {
+				add(u);
+			}
+		}
+	}
+	return found;
+}
+
+/// Drops from f what computes nothing used, as relocated refs that only phis and other calls relocating them use.
+void sweep(Function &f) {
+	SmallPtrSet<Instruction *, 32> live;
+	SmallVector<Instruction *> todo;
+	auto add = [&](Value *v) {
+		if (auto *i = dyn_cast<Instruction>(v); i && live.insert(i).second) {
+			todo.push_back(i);
+		}
+	};
+	for (Instruction &i : instructions(f)) {
+		if (i.isTerminator() || i.isEHPad() || i.mayHaveSideEffects()) {
+			add(&i);
+		}
+	}
+	while (!todo.empty()) {
+		Instruction *i = todo.pop_back_val();
+		if (auto *r = dyn_cast<GCRelocateInst>(i)) {
+			add(r->getOperand(0)), add(r->getBasePtr()), add(r->getDerivedPtr());
+			continue;
+		}
+		auto *point = dyn_cast<GCStatepointInst>(i);
+		for (Use &u : i->operands()) {
+			if (!point || !point->isBundleOperand(&u)) {
+				add(u.get());
+			}
+		}
+	}
+	SmallVector<Instruction *> dead;
+	for (Instruction &i : instructions(f)) {
+		if (!live.contains(&i)) {
+			dead.push_back(&i);
+		}
+	}
+	for (Instruction *i : dead) {
+		if (!i->use_empty()) {
+			i->replaceAllUsesWith(PoisonValue::get(i->getType()));
+		}
+	}
+	for (Instruction *i : dead) {
+		i->eraseFromParent();
+	}
+}
+
+/// Makes the refs each call of f records those its gc.relocates name.
+void relist(Function &f) {
+	SmallVector<GCStatepointInst *> points;
+	for (Instruction &i : instructions(f)) {
+		if (auto *point = dyn_cast<GCStatepointInst>(&i)) {
+			points.push_back(point);
+		}
+	}
+	for (GCStatepointInst *p : points) {
+		const auto relocates = p->getGCRelocates();
+		MapVector<Value *, unsigned> refs;
+		auto at = [&](Value *v) { return refs.try_emplace(v, refs.size()).first->second; };
+		SmallVector<std::pair<unsigned, unsigned>> to;
+		for (const GCRelocateInst *r : relocates) {
+			const unsigned base = at(r->getBasePtr());
+			to.push_back({base, at(r->getDerivedPtr())});
+		}
+		if (refs.size() == size_t(p->gc_live_end() - p->gc_live_begin())) {
+			continue;
+		}
+		SmallVector<OperandBundleDef, 2> bundles;
+		for (unsigned i = 0; i < p->getNumOperandBundles(); i++) {
+			if (OperandBundleUse b = p->getOperandBundleAt(i); b.getTagID() != LLVMContext::OB_gc_live) {
+				bundles.emplace_back(b);
+			}
+		}
+		if (!refs.empty()) {
+			bundles.emplace_back("gc-live", SmallVector<Value *>(make_first_range(refs)));
+		}
+		CallBase *q = CallBase::Create(p, bundles, p->getIterator());
+		q->copyMetadata(*p);
+		q->takeName(p);
+		Type *i32 = Type::getInt32Ty(f.getContext());
+		for (auto [r, k] : zip(relocates, to)) {
+			auto *w = const_cast<GCRelocateInst *>(r);
+			w->setArgOperand(1, ConstantInt::get(i32, k.first));
+			w->setArgOperand(2, ConstantInt::get(i32, k.second));
+		}
+		p->replaceAllUsesWith(q);
+		p->eraseFromParent();
+	}
+}
+
+/// Has each ref of f that is an object's start, or is no address in the heap, relocated as its own base, where
+/// rewrite-statepoints-for-gc made up another of the same objects: it finds not that phis of a loop, or a phi of
+/// constants, are of bases alone, nor that a tag does not move a ref.
+void rebase(Function &f) {
+	const DenseSet<Value *> inside = interiors(f);
+	bool changed = false;
+	for (Instruction &i : instructions(f)) {
+		if (auto *r = dyn_cast<GCRelocateInst>(&i);
+			r && r->getBasePtrIndex() != r->getDerivedPtrIndex() && !inside.contains(r->getDerivedPtr())) {
+			r->setArgOperand(1, r->getArgOperand(2));
+			changed = true;
+		}
+	}
+	if (changed) {
+		sweep(f);
+		relist(f);
+	}
+}
+
+/// Has each ref of f still relocated with another, its base, be that one's relocated plus how far it was from it, which
+/// no call changes, so that the calls record the starts of objects alone.
+void offsets(Function &f) {
+	SmallVector<GCRelocateInst *> derived;
+	for (BasicBlock *b : ReversePostOrderTraversal<Function *>(&f)) {
+		for (Instruction &i : *b) {
+			if (auto *r = dyn_cast<GCRelocateInst>(&i); r && r->getBasePtrIndex() != r->getDerivedPtrIndex()) {
+				derived.push_back(r);
+			}
+		}
+	}
+	const DataLayout &dl = f.getDataLayout();
+	DenseMap<std::pair<const Value *, Value *>, Value *> offs; // of a call's derived ref
+	for (GCRelocateInst *r : derived) {
+		auto *p = cast<GCStatepointInst>(const_cast<Value *>(r->getStatepoint()));
+		Value *base = r->getBasePtr(), *ref = r->getDerivedPtr();
+		Value *&off = offs[{p, ref}];
+		if (!off) {
+			auto *g = dyn_cast<GetElementPtrInst>(ref);
+			if (g && g->getPointerOperand() == base && g->getNumIndices() == 1 && g->getSourceElementType()->isIntegerTy(8)
+				&& g->getOperand(1)->getType() == dl.getIndexType(ref->getType())) {
+				off = g->getOperand(1);
+			} else {
+				IRBuilder<> b(p);
+				Type *word = dl.getIntPtrType(ref->getType());
+				off = b.CreateSub(b.CreatePtrToInt(ref, word), b.CreatePtrToInt(base, word));
+			}
+		}
+		GCRelocateInst *moved = nullptr; // the base's, where r is
+		for (User *u : r->getOperand(0)->users()) {
+			if (auto *x = dyn_cast<GCRelocateInst>(u);
+				x && x->getBasePtrIndex() == r->getBasePtrIndex() && x->getDerivedPtrIndex() == r->getBasePtrIndex()) {
+				moved = x;
+			}
+		}
+		if (moved && r->comesBefore(moved)) {
+			moved->moveBefore(r->getIterator());
+		} else if (!moved) {
+			moved = cast<GCRelocateInst>(r->clone());
+			moved->setArgOperand(2, r->getArgOperand(1));
+			moved->insertBefore(r->getIterator());
+		}
+		IRBuilder<> b(r);
+		Value *to = b.CreateGEP(b.getInt8Ty(), moved, off);
+		to->takeName(r);
+		r->replaceAllUsesWith(to);
+		r->eraseFromParent();
+	}
+	if (!derived.empty()) {
+		relist(f);
+	}
+}
+
+/// Follows each variable's refs through rewrite-statepoints-for-gc and ends their debug locations where the collector
+/// stops tracing them.
+void relocated(Function &f) {
+	if (!f.getSubprogram()) {
+		return;
+	}
+	// The values of one object: a gc.relocate's and the value it relocates, a phi's and its incoming values if those
+	// but its own are of one.
+	EquivalenceClasses<Value *> same;
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (Instruction &i : instructions(f)) {
+			Value *of = nullptr;
+			if (auto *moved = dyn_cast<GCRelocateInst>(&i)) {
+				of = moved->getDerivedPtr();
+			} else if (auto *phi = dyn_cast<PHINode>(&i)) {
+				for (Value *x : phi->incoming_values()) {
+					if (same.isEquivalent(x, phi)) {
+						continue;
+					} else if (of != nullptr && !same.isEquivalent(of, x)) {
+						of = nullptr;
+						break;
+					}
+					of = x;
+				}
+			}
+			if (of != nullptr && !same.isEquivalent(of, &i)) {
+				same.unionSets(of, &i);
+				changed = true;
+			}
+		}
+	}
+	auto object = [&](Value *v) { return same.getOrInsertLeaderValue(v); };
+	// Of each variable, the object it holds at the end of each block, as its #dbg_values say and its predecessors
+	// agree on, in the order they were set, which the records made follow; and a record of it to copy.
+	using Vars = MapVector<DebugVariable, Value *>;
+	DenseMap<BasicBlock *, Vars> out;
+	DenseMap<DebugVariable, DbgVariableRecord *> records;
+	auto copy = [&](Value *v, const DebugVariable &k) {
+		DbgVariableRecord *r = records[k];
+		return DbgVariableRecord::createDbgVariableRecord(v, r->getVariable(), r->getExpression(),
+			r->getDebugLoc().get());
+	};
+	auto managed = [](Value *v) {
+		return v && v->getType()->isPointerTy() && v->getType()->getPointerAddressSpace() == 1
+			&& !isa<Constant>(v);
+	};
+	// The variables at the end of b; if emit, each phi of b and gc.relocate in it made to hold those of its object.
+	auto walk = [&](BasicBlock *b, bool emit) {
+		Vars vars;
+		bool first = true;
+		for (BasicBlock *p : predecessors(b)) {
+			auto at = out.find(p);
+			if (at == out.end()) {
+				continue;
+			} else if (first) {
+				vars = at->second;
+				first = false;
+			} else {
+				vars.remove_if([&](auto &e) { return at->second.lookup(e.first) != e.second; });
+			}
+		}
+		for (PHINode &phi : b->phis()) {
+			for (auto [k, v] : vars) {
+				if (emit && object(&phi) == v) {
+					b->insertDbgRecordBefore(copy(&phi, k), b->getFirstInsertionPt());
+				}
+			}
+		}
+		// Different incoming objects can occupy the same machine slot. LLVM would then carry
+		// that location through the join even though we no longer track it. End it before
+		// the block's own records, which may bind the variable to a new phi.
+		if (emit && !b->getSinglePredecessor()) {
+			DenseSet<DebugVariable> killed;
+			for (BasicBlock *p : predecessors(b)) {
+				for (auto [k, v] : out[p]) {
+					if (managed(v) && !vars.contains(k) && killed.insert(k).second) {
+						b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), b->getFirstInsertionPt());
+					}
+				}
+			}
+		}
+		for (Instruction &i : *b) {
+			for (DbgVariableRecord &r : filterDbgVars(i.getDbgRecordRange())) {
+				if (r.isDbgValue() && !r.hasArgList()) {
+					vars[DebugVariable(&r)] = object(r.getVariableLocationOp(0));
+					records[DebugVariable(&r)] = &r;
+				} else {
+					vars.erase(DebugVariable(&r));
+				}
+			}
+			// A ref the collector no longer traces may move without the debugger learning its
+			// new address. End its location before this call reuses its spill slot.
+			if (auto *point = dyn_cast<GCStatepointInst>(&i); point && !vars.empty()) {
+				SmallPtrSet<Value *, 8> live;
+				for (Value *v : point->gc_live()) {
+					live.insert(object(v));
+				}
+				vars.remove_if([&](auto &e) {
+					auto [k, v] = e;
+					if (!managed(v) || live.contains(v)) {
+						return false;
+					}
+					if (emit) {
+						b->insertDbgRecordBefore(copy(PoisonValue::get(v->getType()), k), i.getIterator());
+					}
+					return true;
+				});
+			}
+			if (emit && isa<GCRelocateInst>(i)) {
+				for (auto [k, v] : vars) {
+					if (object(&i) == v) {
+						b->insertDbgRecordAfter(copy(&i, k), &i);
+					}
+				}
+			}
+		}
+		return vars;
+	};
+	ReversePostOrderTraversal<Function *> order(&f);
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (BasicBlock *b : order) {
+			Vars vars = walk(b, false);
+			changed |= !out.contains(b) || !equal(vars, out[b]);
+			out[b] = std::move(vars);
+		}
+	}
+	for (BasicBlock *b : order) {
+		walk(b, true);
+	}
+}
+} // namespace
+
+LLVMErrorRef bober_statepoints(LLVMModuleRef m, LLVMTargetMachineRef tm) {
+	LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
+	LLVMErrorRef e = LLVMRunPasses(m, "function(sroa),rewrite-statepoints-for-gc", tm, options);
+	LLVMDisposePassBuilderOptions(options);
+	if (e) {
+		return e;
+	}
+	bool any = false;
+	for (Function &f : *unwrap(m)) {
+		any |= f.getIntrinsicID() == Intrinsic::experimental_gc_statepoint;
+	}
+	for (Function &f : *unwrap(m)) {
+		if (any && f.hasGC()) {
+			rebase(f);
+			relocated(f); // while the calls still name each ref
+			offsets(f);
+			f.setGC(collectedName);
+		}
+	}
+	return nullptr;
 }
 
 namespace {

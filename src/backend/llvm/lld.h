@@ -2,6 +2,7 @@
 // server, and LLVM's C++ API that its C API lacks.
 #pragma once
 
+#include "llvm-c/Error.h"
 #include "llvm-c/TargetMachine.h"
 
 #ifdef __cplusplus
@@ -29,12 +30,12 @@ int bober_lldb_dap(int n, const char **args);
 LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
 	LLVMCodeGenOptLevel level);
 
-/// Moves function f to the front of its module's functions.
-void bober_first(LLVMValueRef f);
-
-/// Follow each variable's refs through rewrite-statepoints-for-gc and end their debug locations when the collector
-/// stops tracing them.
-void bober_relocated(LLVMModuleRef m);
+/// Has each call of the functions of m of LLVM's statepoint-example GC record where the refs live across it are, and
+/// reload them after it (rewrite-statepoints-for-gc, on m as sroa leaves it): only starts of objects, a ref into one
+/// made anew past the call of the object's and its offset. Each variable's debug location follows its ref past the
+/// calls, up to where the collector no longer traces it; and the stack maps are written in section bober_maps, as
+/// src/gc.c reads them.
+LLVMErrorRef bober_statepoints(LLVMModuleRef m, LLVMTargetMachineRef tm);
 
 /// A module, in m's context, of the n globals defs of m, each defined as there, of each other global of m they use a
 /// declaration, and of llvm.compiler.used those of defs it lists.

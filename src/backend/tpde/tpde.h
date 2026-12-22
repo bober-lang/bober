@@ -141,7 +141,7 @@ TpdeValueRef TpdeBuildInvoke(TpdeModuleRef m, TpdeTypeRef fnType, TpdeValueRef f
 TpdeValueRef TpdeBuildLandingPad(TpdeModuleRef m, TpdeValueRef typeinfo);
 
 /// Has the collector walk the frames of the module's functions: each ref live across a call is kept in the frame, which
-/// the stack maps of section .llvm_stackmaps say where, in LLVM's format, as src/gc.c reads it.
+/// the stack maps of section bober_maps say where, as src/gc.c reads them.
 void TpdeSetCollected(TpdeModuleRef m);
 int TpdeHoldsRef(TpdeModuleRef m, TpdeTypeRef t);
 /// Where the refs in a value of t are, the layout bober_alloc takes (src/rt.h): a private global, made once.

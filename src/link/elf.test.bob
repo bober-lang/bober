@@ -1,7 +1,8 @@
 //! Tests of src/link/elf: a written shared library read back.
 
-import { sort, startsWith } from "../../std/algo"
+import { endsWith, sort, startsWith } from "../../std/algo"
 import { makeTempDir, open, removeAll } from "../../std/fs"
+import { split } from "../../std/string"
 import { CompileError } from "../error"
 import { Tpde } from "../backend/tpde"
 import { arm64 } from "./arm64"
@@ -115,11 +116,65 @@ test "a stack map's fixup names its own function, though another object's defini
 	b.call(b.fn(b.void(), [r]), g, [b.param(f, 0)])
 	b.ret(b.param(f, 0))
 	const o = elf.read("m.o", b.object(), data)
-	const maps = o.sections.filter(s => s.name == ".llvm_stackmaps")
+	const maps = o.sections.filter(s => s.name == "bober_maps")
 	assert maps.length == 1
 	const own = o.symbols[maps[0].fixups[0].symbol]
 	const def = o.symbols.find(s => s.name == "f")!
 	assert own.binding == Local && own.section == def.section && own.value == def.value
+}
+
+/// The stack maps of o, each as its bytes of a set, its sets, then of each call where it returns to, from the first,
+/// and its set.
+function maps(o: Object): string[] {
+	const out: string[] = []
+	for (const s of o.sections.filter(s => s.name == "bober_maps")) {
+		const d = new Bytes()
+		d.set(0, data.read(s.data))
+		let at: u64 = 0
+		while (at < s.size) {
+			const [calls, width, sets] = [d.get(at + 8, 2), d.get(at + 10, 2), d.get(at + 12, 2)]
+			const which = at + 14 + 2 * calls
+			const from = if (sets == 0) which else which + calls
+			const seen: string[] = []
+			for (const i of 0 ... (calls as i32) - 1) {
+				const set = if (sets == 0) i as u64 else d.get(which + (i as u64), 1)
+				seen.push(`${d.get(at + 14 + 2 * (i as u64), 2)}:${d.get(from + width * set, width as i32)}`)
+			}
+			out.push(`${width} ${sets} ${seen.join(" ")}`)
+			at = (from + width * (if (sets == 0) calls else sets) + 3) / 4 * 4
+		}
+	}
+	return out
+}
+
+test "a stack map has the sets of slots many calls share once, and is split where a call returns past 64 KiB" {
+	const b = new Tpde("m")
+	b.collected()
+	const [r, i64] = [b.ref(), b.int(64)]
+	const g = b.function("g", b.fn(b.void(), []), false)
+	const params = [i64]
+	for (const _ of 1 ... 20) {
+		params.push(r)
+	}
+	const f = b.function("f", b.fn(i64, params), false)
+	b.at(b.block(f))
+	for (const _ of 0 ... 9) {
+		b.call(b.fn(b.void(), []), g, [])
+	}
+	let n = b.param(f, 0)
+	for (const _ of 0 ... 19999) {
+		n = b.binary("xor", b.binary("mul", n, b.param(f, 0)), n)
+	}
+	b.call(b.fn(b.void(), []), g, [])
+	for (const i of 1 ... 20) {
+		n = b.binary("add", n, b.cast("ptrtoint", b.param(f, i as u32), i64))
+	}
+	b.ret(n)
+	const [near, far] = maps(elf.read("m.o", b.object(), data))
+	const [width, sets, ...calls] = split(near, " ")
+	assert width == "3" && sets == "1" && calls.length == 10
+	const set = split(calls[0], ":")[1]
+	assert calls.every(c => endsWith(c, `:${set}`)) && far == `3 0 0:${set}`
 }
 
 test "a call's stack map leaves out the refs whose definition does not dominate it" {
@@ -139,7 +194,7 @@ test "a call's stack map leaves out the refs whose definition does not dominate 
 	b.ret(b.call(b.fn(r, []), make, []))
 	b.at(use)
 	b.ret(v)
-	assert elf.read("m.o", b.object(), data).sections.every(s => s.name != ".llvm_stackmaps")
+	assert elf.read("m.o", b.object(), data).sections.every(s => s.name != "bober_maps")
 }
 
 /// An object named name of size bytes of code, which defines name there, and of an FDE of it.

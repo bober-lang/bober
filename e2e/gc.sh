@@ -1,5 +1,6 @@
-# Refs held across collections that move them: of a function holding many over many calls at -O2, in an object; of
-# main at -release, though libunwind does not know main's caller.
+# Refs held across collections that move them: of a function holding many over many calls, in an object, and of one of
+# more code than a stack map covers, by TPDE and by LLVM; of main at -release, though libunwind does not know main's
+# caller.
 {
 	printf 'class P {\n\tx: i64 = 0\n}\n\nlet last: P[] = []\n\n'
 	printf 'function churn() {\n\tconst ps: P[] = []\n\tfor (const i of 0 ... 16383) {\n\t\tps.push(new P())\n\t}\n\tlast = ps\n}\n\n'
@@ -18,7 +19,22 @@
 	printf '\treturn ps\n}\n\n'
 	printf 'function main() {\n\tlet sum: i64 = 0\n\tfor (const p of made()) {\n\t\tsum += p.x\n\t}\n\tprint(`${sum}`)\n}\n'
 } > many.bob
-"$bober" run -O2 many.bob
+{
+	printf 'class P {\n\tx: i64 = 0\n}\n\nlet last: P[] = []\n\n'
+	printf 'function step(p: P, i: i64): i64 {\n\tif (i %% 1000 == 0) {\n\t\tconst ps: P[] = []\n'
+	printf '\t\tfor (const _ of 0 ... 99999) {\n\t\t\tps.push(new P())\n\t\t}\n\t\tlast = ps\n\t}\n'
+	printf '\tp.x += i\n\treturn p.x\n}\n\nfunction main() {\n\tconst p = new P()\n\tconst q = new P()\n'
+	i=0
+	while [ $i -lt 8000 ]; do
+		printf '\tq.x ^= step(p, %d)\n' $i
+		i=$((i + 1))
+	done
+	printf '\tprint(`${p.x} ${q.x}`)\n}\n'
+} > long.bob
+for level in -O1 -O2; do
+	"$bober" run $level many.bob
+	"$bober" run $level long.bob
+done
 cat > held.bob <<'X'
 class Box {
 	v = 0

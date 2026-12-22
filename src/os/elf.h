@@ -9,11 +9,13 @@
   extern type s[] __asm("__start_" #s) __attribute__((weak)); \
   extern type s##_end[] __asm("__stop_" #s) __attribute__((weak))
 
+/// As BOBER_SECTION, of a section of constants.
+#define BOBER_CONSTS BOBER_SECTION
+
 /// What a C name starts with in its symbol.
 #define SYM(s) #s
 
-/// The image's first byte, which src/link writes LLVM's stack maps' addresses as offsets from (Format.maps); 0 where
-/// lld links, as it rebases them.
+/// The image's first byte (Format.image, src/link), or 0 where lld links.
 extern const char bober_image[] __attribute__((weak));
 #define IMAGE ((uintptr_t)bober_image)
 

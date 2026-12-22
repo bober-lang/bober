@@ -668,31 +668,77 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		}
 	}
 
-	/// Writes the stack map of the function just compiled, which starts at start, into section .llvm_stackmaps, listed
-	/// by its address in section bober_stackmaps, in words (src/gc.c): 0, as LLVM's start 3; the function's address from
-	/// that of this word; the calls in sites; then of each its return address as an offset from start, its refs, and the
-	/// offset of each from the frame pointer.
+	/// Writes the stack maps of the function just compiled into section bober_maps (Map, src/gc.c), one for each 64 KiB
+	/// of its code a call in sites may be in. func_idx is its symbol, start where it starts.
 	void stackmap(u32 func_idx, u32 start) {
-		if (sites.empty()) {
-			return;
-		}
-		std::vector<u32> d{0, 0, u32(sites.size())};
-		d.reserve(3 + 2 * sites.size() + siteOffs.size());
-		for (const Site &s : sites) {
-			d.push_back(this->text_writer.label_offset(s.ret) - start), d.push_back(s.count);
-			d.insert(d.end(), siteOffs.begin() + s.start, siteOffs.begin() + s.start + s.count);
+		for (size_t from = 0, to; from < sites.size(); from = to) {
+			const u32 first = this->text_writer.label_offset(sites[from].ret);
+			i32 low = INT32_MAX, high = INT32_MIN;
+			std::vector<u16> rets;
+			for (to = from; to < sites.size() && rets.size() < UINT16_MAX; to++) {
+				const u32 ret = this->text_writer.label_offset(sites[to].ret) - first;
+				if (ret > UINT16_MAX) {
+					break;
+				}
+				rets.push_back(u16(ret));
+				for (i32 off : std::span(siteOffs).subspan(sites[to].start, sites[to].count)) {
+					low = std::min(low, off), high = std::max(high, off);
+				}
+			}
+			const u32 width = u32(high - low) / 64 + 1;
+			if (width > UINT16_MAX) {
+				m().fail("a frame with refs over 4 MiB apart");
+				break;
+			}
+			// The distinct sets, and which is each call's.
+			std::vector<std::vector<u8>> sets;
+			std::vector<u8> all, which;
+			for (size_t k = from; k < to; k++) {
+				std::vector<u8> set(width);
+				for (i32 off : std::span(siteOffs).subspan(sites[k].start, sites[k].count)) {
+					if ((off - low) % 8 != 0) {
+						m().fail("a ref not aligned in the frame");
+					}
+					const u32 bit = u32(off - low) / 8;
+					set[bit / 8] |= u8(1 << bit % 8);
+				}
+				all.insert(all.end(), set.begin(), set.end());
+				if (sets.size() <= UINT8_MAX) {
+					const size_t s = size_t(std::ranges::find(sets, set) - sets.begin());
+					which.push_back(u8(s));
+					if (s == sets.size()) {
+						sets.push_back(std::move(set));
+					}
+				}
+			}
+			const bool shared = sets.size() <= UINT8_MAX && rets.size() + sets.size() * width < all.size();
+			std::vector<u8> d;
+			auto put = [&](u32 v, u32 bytes) {
+				for (u32 i = 0; i < bytes; i++) {
+					d.push_back(u8(v >> 8 * i));
+				}
+			};
+			put(0, 4), put(u32(low), 4), put(u32(rets.size()), 2), put(width, 2);
+			put(shared ? u32(sets.size()) : 0, 2);
+			for (u16 ret : rets) {
+				put(ret, 2);
+			}
+			if (shared) {
+				d.insert(d.end(), which.begin(), which.end());
+				for (const auto &set : sets) {
+					d.insert(d.end(), set.begin(), set.end());
+				}
+			} else {
+				d.insert(d.end(), all.begin(), all.end());
+			}
+			d.resize(tpde::util::align_up(d.size(), 4));
+			u32 off;
+			auto sec = section("bober_maps", tpde::SectionKind::LSDA); // TPDE's kind of constants with relocations
+			(void)this->assembler.sym_def_data(sec, {}, d, 4, tpde::Assembler::SymBinding::LOCAL, &off);
+			this->assembler.reloc_pc32(sec, this->func_syms[func_idx], off, i32(first - start));
 		}
 		sites.clear();
 		siteOffs.clear();
-		u32 off, at;
-		u8 word[8] = {};
-		auto sec = section(".llvm_stackmaps", tpde::SectionKind::LSDA); // TPDE's kind of constants with relocations
-		auto map = this->assembler.sym_def_data(sec, {}, {(const u8 *)d.data(), 4 * d.size()}, 4,
-			tpde::Assembler::SymBinding::LOCAL, &off);
-		this->assembler.reloc_pc32(sec, this->func_syms[func_idx], off + 4, 0);
-		auto list = section("bober_stackmaps", tpde::SectionKind::DataRelRO);
-		(void)this->assembler.sym_def_data(list, {}, word, 8, tpde::Assembler::SymBinding::LOCAL, &at);
-		this->assembler.reloc_abs(list, map, at, 0);
 	}
 
 	/// Writes the bytes of the constant v at off, and notes where addresses go.
