@@ -35,12 +35,12 @@ echo 'export function f(xs: i32[]): i32 { return xs.map(x => x + 2)[0] }' > f.bo
 "$bober" run -release copies.bob
 # It holds nothing the program does not reach, of Bober or C, though another program of the same modules does; and runs
 # the initializers that do something, also those of a module imported by one that holds nothing.
-cat > two.c <<'X'
+cat > both.c <<'X'
 int c_one(void) { return 1; }
 int c_two(void) { return 2; }
 X
-cat > two.bob <<'X'
-import { c_one, c_two } from "./two.c"
+cat > both.bob <<'X'
+import { c_one, c_two } from "./both.c"
 
 export function bobOne(): i32 { return c_one() + 40 }
 
@@ -62,10 +62,10 @@ const unread = [1.5, 2.5]
 export function neverCalled(): f64 { return unread[said] }
 X
 for n in One Two; do
-	printf 'import { neverCalled } from "./between"\nimport { bob%s } from "./two"\n\n' $n > $n.bob
+	printf 'import { neverCalled } from "./between"\nimport { bob%s } from "./both"\n\n' $n > $n.bob
 	printf 'function main() {\n\tif (bob%s() == 0) {\n\t\tprint(`${neverCalled()}`)\n\t}\n\tprint(`${bob%s()}`)\n}\n' $n $n >> $n.bob
 done
-printf 'import { neverCalled } from "./between"\nimport { bobOne } from "./two"\n\n' > unread.bob
+printf 'import { neverCalled } from "./between"\nimport { bobOne } from "./both"\n\n' > unread.bob
 printf 'function unused() { print(`${neverCalled()}`) }\n\nfunction main() { print(`${bobOne()}`) }\n' >> unread.bob
 without() { # program, then what of Bober and of C it is not to hold
 	"$bober" run -release $1.bob
