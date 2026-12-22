@@ -29,7 +29,7 @@ import { isDigit, isLower } from "../std/ascii"
 import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
-import { apple, arch, cross, host, os, targetName } from "./target"
+import { arch, cross, host, platformOf, sysroot, target, targetName, targets, triple } from "./target"
 import { chr, codePoint, lower as lowercase, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -37,7 +37,7 @@ import { Bodies, Reached, abi, header, namesC, readFacts, readUnit, sigMarks, si
 	writeUnit } from "./bc/file"
 import { Module, Program } from "./bc/program"
 import { show } from "./bc/show"
-import { glue, includesOf, sysroot } from "./c/bind"
+import { glue, includesOf } from "./c/bind"
 import { link, object } from "./c/bobcc"
 import { cache } from "./cache"
 import { decompile, doc, ls } from "./doc"
@@ -48,7 +48,7 @@ import { formatFile } from "./format"
 import { located } from "./graph"
 import { Grep, grep } from "./grep"
 import { bober_lldb, bober_lldb_dap, bober_lldb_server } from "./backend/llvm/lld.h"
-import { LLVM, options, shutdown, triple } from "./backend/llvm"
+import { LLVM, options, shutdown } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched,
 	regularSource } from "./lift"
@@ -56,7 +56,6 @@ import { archive as appleArchive, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
 import { elf } from "./link/elf"
 import { defines, macho, named } from "./link/macho"
-import { pe } from "./link/pe"
 import { x64 } from "./link/x64"
 import { Bytes, le, store, u } from "./link/bytes"
 import { stamp, stamped, storer } from "./link/keep"
@@ -329,21 +328,12 @@ function limits(options: string): string {
 
 /// The machine and the format of the images src/link writes for the target; TPDE's objects are ELF everywhere.
 export const machine = if (arch == "arm64") arm64 else x64
-const mac = os == "macos"
-export const format = if (apple) macho else if (os == "windows") pe else elf
+export const format = if (target.format == "macho") macho else elf
 
-/// Links the objects and linker options args into the executable out by bobcc's link, with libc++ for C++ libraries:
-/// folding identical code, on ELF without the sections nothing names, but those the run time finds by their bounds
-/// (BOBER_SECTION, src/rt.h), with a build ID (compilerId) and each segment at the same distance from its offset in
-/// the file, as perf's DWARF unwinder takes it; throws a CompileError if it fails.
+/// Links the objects and linker options args into the executable out by bobcc's link, with libc++ for C++ libraries,
+/// folding identical code; throws a CompileError if it fails.
 export function ld(args: string[], out: string) {
-	// On macOS keep the debug map's object names relative, and link lldb's system libraries.
-	const flags = if (os == "macos") ["-oso_prefix", if (isAbs(out)) parent(out) + "/" else ".", "-lc++",
-		"-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "CoreServices", "-framework",
-		"Security", "-lcompression", "-lobjc", "-dead_strip_dylibs"]
-		else ["--build-id", "-z", "separate-loadable-segments", "--gc-sections", "-z", "nostart-stop-gc", "-lc++",
-			"-lc++abi"]
-	if (link(sysroot, ["--icf=all", ...args, ...flags], out) != 0) {
+	if (link(sysroot, ["--icf=all", ...args, ...target.program(out)], out) != 0) {
 		throw new CompileError(`cannot link ${out}`)
 	}
 }
@@ -360,8 +350,7 @@ const rooted = (p: string) => under(fromCString(getcwd(0, 0)), p)
 export const toolchain = (c: CLib, cwd: string) => `set(CMAKE_C_COMPILER_TARGET ${triple})
 set(CMAKE_CXX_COMPILER_TARGET ${triple})
 set(CMAKE_ASM_COMPILER_TARGET ${triple})
-${if (apple) `set(CMAKE_OSX_SYSROOT "${sysroot}")` else `set(CMAKE_SYSROOT "${under(cwd, sysroot)}")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`}
+${target.cmake(under(cwd, sysroot))}
 find_program(CCACHE ccache)
 if(CCACHE)
 	set(CMAKE_C_COMPILER_LAUNCHER \${CCACHE} "base_dir=${cwd}")
@@ -425,25 +414,25 @@ function main(): u8 {
 	const asked = if ((c instanceof Run || c instanceof CompileUnit) && c.target != "") c.target
 		else if (c instanceof CompileUnit && c.args.length == 1) loweredFor(given(c.args[0]))
 		else cross
-	const target = if (c instanceof CompileUnit && asked == host) "" else asked
-	const crosses = c instanceof CompileUnit
-		&& ["x86_64-linux", "arm64-linux", "x86_64-macos", "arm64-macos", "arm64-ios", "arm64-ios-simulator"]
-			.includes(target)
-		|| c instanceof Run && c.compile.release && (exists(join(root, "build", target, "musl"))
-			|| ["arm64-ios", "arm64-ios-simulator"].includes(target) && !packaged())
-	if (target != "" && !crosses) {
-		print(`bober: -target is of compile-unit, as x86_64-linux, or of run -release in bober's checkout: of iOS, or`
-			+ ` of a target whose build/${target}/musl holds its C library`)
-		return 2
+	const wanted = if (c instanceof CompileUnit && asked == host) "" else asked
+	if (wanted != "") {
+		const p = platformOf(wanted)
+		const may = c instanceof CompileUnit || c instanceof Run && c.compile.release && !packaged()
+		if (p == null || !may) {
+			print(if (p == null) `bober: -target is one of ${targets()}, not ${wanted}`
+				else "bober: -target is of compile-unit, or of run -release in bober's checkout")
+			return 2
+		}
+		const at = p.sysroot(root, wanted)
+		if (c instanceof Run && !exists(at)) {
+			print(`bober: no C library of ${wanted} at ${at}${p.hint}`)
+			return 2
+		}
 	}
-	if (target != cross) {
-		setenv("BOBER_TARGET", target, 1) // which the target's consts take as bober starts (src/target.bob)
+	if (wanted != cross) {
+		setenv("BOBER_TARGET", wanted, 1) // which the target's consts take as bober starts (src/target.bob)
 		chdir(here ?? ".")
 		exec([process.executable(), ...argv])
-	}
-	if (c instanceof Run && os == "ios" && !exists(sysroot)) {
-		print(`bober: no iOS SDK at ${sysroot}: install Xcode, or set DEVELOPER_DIR to its Contents/Developer`)
-		return 2
 	}
 	if (c instanceof Builds) {
 		bober_reserve(512 << 20) // a build of little, as of one module edited, ends before it would collect
@@ -649,7 +638,7 @@ function command(c: Command): i32 {
 			return 0
 		case Update: return update()
 		case Report: if (c.args.length > 0) {
-			let r = `${c.args[0]}\n\n${version()}, ${os} ${arch}\n`
+			let r = `${c.args[0]}\n\n${version()}, ${targetName}\n`
 			for (const f of c.args.slice(1, c.args.length)) {
 				r += `\n${f}:\n\`\`\`bober\n${trim(readFile(given(f)))}\n\`\`\`\n`
 			}
@@ -1383,7 +1372,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 			throw e
 		}
 		const [at, version] = made
-		const command = if (f.release && os == "ios") [rooted(library(p, ms, linking(), at, main))]
+		const command = if (f.release && target.library) [rooted(library(p, ms, linking(), at, main))]
 			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests))]
 			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
@@ -2219,11 +2208,11 @@ function image(p: Program, mains: i32[], linking: () => [string[], bool], pin: b
 		}
 	}
 	// The image continued, which is mapped and written of one descriptor, lest another build replace it in between:
-	// in place if this build has it alone, which no run maps or is about to, by a pin, nor another build reads, but on
-	// macOS, whose kernel kills who maps a signed file changed in place; else a copy, the image shared meanwhile.
+	// in place if this build has it alone, which no run maps or is about to, by a pin, nor another build reads, but where
+	// the kernel kills who maps a signed file changed in place; else a copy, the image shared meanwhile.
 	const old = if (fresh || !exists(out)) null else open(out, "r+")
 	try {
-		const alone = !mac && old != null && old.lock(false, false) && glob(`${out}.*.run`).length == 0
+		const alone = !target.signed && old != null && old.lock(false, false) && glob(`${out}.*.run`).length == 0
 		if (old != null && !alone) {
 			old.lock(true, true)
 		}
@@ -2441,7 +2430,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	decoded = null
 	// The files linked, of the program now known, as an archive the continued image did not look in has it linked anew.
 	const [files, cxx] = linking()
-	const cxxs: string[] = if (cxx) [`${lib}/libc++.a`, `${lib}/libc++abi.a`] else []
+	const statics = [...(if (cxx) target.cxx else []), ...target.statics].map(f => `${sysroot}/${f}`)
 	const archives: string[] = []
 	// All the glue files (glued) share a key. Unlink the ones no longer in use before linking their
 	// replacements, or an earlier weak definition wins, even across a change of the names imported.
@@ -2452,7 +2441,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 		}
 	}
 	for (const f of if (c.release) []
-		else [...files, ...(if (apple) [] else [...cxxs, `${lib}/libunwind.a`, `${lib}/libclang_rt.builtins.a`])]) {
+		else [...files, ...statics]) {
 		if (startsWith(f, `${glueKey()}@`)) {
 			parts.push(f)
 			if (!heldGlue.includes(f)) {
@@ -2739,22 +2728,13 @@ function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool
 	}
 }
 
-/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: on
-/// Apple's a text stub of the SDK's, named by its install name; of C, C++ and, on macOS, what lldb needs, loaded if the
-/// image binds in it.
+/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: its own
+/// name, or as Apple's text stub of it says; loaded, where the format may leave it out, if the image binds in it.
 function libraries(l: Linker) {
-	// On iOS of C and C++ only, as lldb runs on macOS.
-	const dylibs = ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A"]
-	const frameworks: string[] = []
-	if (mac) {
-		dylibs.push("libcompression")
-		frameworks.push(...["CoreFoundation", "Foundation", "CoreServices", "Security"])
-	}
-	for (const f of if (apple) [...dylibs.map(n => `usr/lib/${n}.tbd`),
-		...frameworks.map(f => `System/Library/Frameworks/${f}.framework/${f}.tbd`)] else ["usr/lib/libc.so"]) {
+	for (const f of target.shared) {
 		const bytes = mapFile(`${sysroot}/${f}`)
 		const at = indexOf(bytes, "install-name:") + 13
-		const name = if (apple) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else "libc.so"
+		const name = if (endsWith(f, ".tbd")) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else base(f)
 		l.library(name, format.exports(`${sysroot}/${f}`, bytes))
 	}
 }
@@ -2766,7 +2746,7 @@ function lazy(l: Linker, archives: string[]) {
 		const all: [string[], () => Object throws CompileError][] = []
 		for (const f of archives) {
 			for (const [member, b, names] of members(f, mapFile(f))) {
-				all.push([if (apple) names.map(named) else names, () => format.read(member, b, l.sink)])
+				all.push([if (target.format == "macho") names.map(named) else names, () => format.read(member, b, l.sink)])
 			}
 		}
 		return all
@@ -3169,14 +3149,14 @@ function executable(p: Program, mains: i32[], files: string[], at: string, main:
 	return exe
 }
 
-/// The static library of main, a release build's for iOS, build/<target>/<name>.a, of the program of mains of p, whose
-/// app owns main: of the object file that the image at, removed once read, holds of each of its modules, as executable
-/// links, of the objects of what links links and the members of its archives, and of an object of bober_init
+/// The static library of main, a release build's for a platform whose apps own main, build/<target>/<name>.a, of the
+/// program of mains of p: of the object file that the image at, removed once read, holds of each of its modules, as
+/// executable links, of the objects of what links links and the members of its archives, and of an object of bober_init
 /// (src/rt.h), which calls main's entry, which returns once main did, and ends the call into Bober it began.
 function library(p: Program, mains: i32[], links: [string[], bool], at: string, main: string): string {
 	const [files, cxx] = links
 	if (cxx) {
-		throw new CompileError(`${main}: an iOS library of C++ libraries is not yet built`)
+		throw new CompileError(`${main}: a library for ${target.name} of C++ libraries is not yet built`)
 	}
 	const out = `${dir}/${name(main)}.a`
 	const b = new LLVM(shown(out))
@@ -3311,7 +3291,8 @@ export function runtime(out: string): string[] {
 	for (const c of ["rt", "gc", "fiber", "io"]) {
 		const o = `${out}/${c}.c.o` // not a program's, out/<name>.o
 		const src = join(root, `src/${c}.c`)
-		const headers = [join(root, "src/rt.h")]
+		const headers = ["rt.h", "net.h", "ring.h", "os/os.h", "os/linux.c", "os/darwin.c", "os/elf.h", "os/macho.h"]
+			.map(h => join(root, "src", h))
 		if (c == "rt") {
 			headers.push(join(root, "src/trace.h"))
 		}
@@ -3341,11 +3322,12 @@ function network(out: string): string[] {
 /// LLDB needs the launcher as its target to see the image load. On Linux let the kernel start musl via PT_INTERP
 /// for dbg only, keeping the distributed launcher relocatable. On macOS the packaged launcher is hardened.
 function launchCommand(debug: bool): string[] {
-	const loader = if (mac) "" else rooted(`${sysroot}/usr/lib/libc.so`)
+	const loader = if (target.loader == "") "" else rooted(`${sysroot}/${target.loader}`)
 	if (debug) {
 		return [rooted(launcher(dir, loader))]
 	}
-	return [...(if (mac) [] else [loader]), rooted(if (packaged()) join(root, "lib/launch.c.exe") else launcher(shared))]
+	return [...(if (loader == "") [] else [loader]),
+		rooted(if (packaged()) join(root, "lib/launch.c.exe") else launcher(shared))]
 }
 
 /// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch/launch.c.o, not out/ as
@@ -3597,9 +3579,9 @@ function save(path: string, s: string) {
 	}
 }
 
-/// Has lldb run bober as its server, as bober gdbserver, but on macOS, where it runs Apple's.
+/// Has lldb run bober as its server, as bober gdbserver, but where only the system's may debug.
 function debugs() {
-	if (!mac) {
+	if (!target.signed) {
 		setenv("LLDB_DEBUGSERVER_PATH", process.executable(), 0)
 	}
 }

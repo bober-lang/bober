@@ -1,27 +1,230 @@
-//! The OS and CPU bober compiles for: its own, or BOBER_TARGET's, which -target sets; those it runs on are std/os's.
+//! What bober compiles for: its own OS and CPU, or BOBER_TARGET's, which -target sets; those it runs on are std/os's.
+//! All the compiler knows of an OS is its Platform here: no other file asks which one the target is.
 
-import { Arch, Os, arch as hostArch, os as hostOs } from "../std/os"
+import { Arch, arch as hostArch, os as hostOs } from "../std/os"
+import { dir as parent, isAbs, join } from "../std/fs/path"
 import * as process from "../std/process"
+import { min } from "../std/math"
 import { split } from "../std/string"
+import { root } from "./root"
 
-/// The target BOBER_TARGET names, <arch>-<os> as x86_64-linux, <arch>-<os>-simulator as arm64-ios-simulator, or ""
-/// for bober's own.
+/// An OS and its C library, as a target:
+/// its name, and the least version of it programs run on, "" where they bring its C library along;
+/// its triple less the CPU, and the CPUs bober compiles for there;
+/// the format of its object files (src/link), what C's names start with in their symbols, the section named s of data as
+/// LLVM names it, and what the assembler takes after its name; whether functions need sections of their own for a linker
+/// to drop those nothing names;
+/// clang's macros for it, as defines; the names availability attributes know it by, none if its headers have none;
+/// whether long double is a double, and whether its arm64 convention is the standard AAPCS64;
+/// the sysroot of its C library, given bober's root and the target if not its own, and what else to say where it is not
+/// there;
+/// the lines of a CMake toolchain file that name sysroot;
+/// lld's arguments that link args into out, and those a program of bober's needs besides;
+/// of sysroot: the static libraries an image links, those it does if of C++, the shared ones it has the loader load, and
+/// the loader to run it by, "" if that is the system's;
+/// whether its kernel checks signatures: it kills who maps a signed file changed in place, and lets only its own
+/// debugserver debug;
+/// and whether an app owns main, a release build then making a static library for it.
+export type Platform = {
+	name: string,
+	minimum: string,
+	triple: string,
+	arches: string[],
+	format: "elf" | "macho",
+	label: string,
+	section: (s: string) => string,
+	flags: string,
+	sections: bool,
+	macros: string,
+	available: string[],
+	shortDouble: bool,
+	aapcs: bool,
+	sysroot: (root: string, target: string) => string,
+	hint: string,
+	cmake: (sysroot: string) => string,
+	link: (sysroot: string, args: string[], out: string, kind: LinkKind) => string[],
+	program: (out: string) => string[],
+	statics: string[],
+	cxx: string[],
+	shared: string[],
+	loader: string,
+	signed: bool,
+	library: bool
+}
+/// A static executable, a position-independent one, which loads the C library, or a shared library.
+export type LinkKind = "static" | "pie" | "shared"
+
+/// Linux, with musl, which src/backend/llvm/Makefile builds into bober's build/, or for another target into its
+/// build/<target>.
+const linux: Platform = {
+	name: "Linux",
+	minimum: "",
+	triple: "linux-musl",
+	arches: ["x86_64", "arm64"],
+	format: "elf",
+	label: "",
+	section: s => s,
+	flags: `,"aw"`,
+	sections: true,
+	macros: `#define __linux__ 1
+#define __linux 1
+#define __gnu_linux__ 1
+#define __unix__ 1
+#define __unix 1
+#define __ELF__ 1
+#define __INT64_TYPE__ long int
+#define __UINT64_TYPE__ long unsigned int
+#define __WINT_TYPE__ unsigned int
+#define __WINT_MAX__ 4294967295U
+`,
+	available: [],
+	shortDouble: false,
+	aapcs: true,
+	sysroot: (root, target) => join(root, "build", target, "musl"),
+	hint: "",
+	cmake: sysroot => `set(CMAKE_SYSROOT "${sysroot}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
+	link: (sysroot, args, out, kind) => {
+		// With mimalloc for musl's malloc, which a position-independent executable exports, by the names of musl's
+		// dynamic.list, that the C library and what it loads take it for theirs; and threads' stacks of 8 MiB, as glibc's,
+		// not musl's 128 KiB, which C++ code such as Binaryen's overflows.
+		const lib = `${sysroot}/usr/lib`
+		const start = if (kind == "shared") ["-shared"]
+			else if (kind == "pie") ["-pie", `${lib}/Scrt1.o`, `${lib}/mimalloc.o`,
+				...["malloc", "free", "calloc", "realloc", "aligned_alloc", "posix_memalign", "memalign",
+					"malloc_usable_size"].map(s => `--export-dynamic-symbol=${s}`)]
+			else ["-static", `${lib}/crt1.o`, `${lib}/mimalloc.o`]
+		return ["ld.lld", ...start, "--eh-frame-hdr", "-z", "stack-size=8388608", "-o", out, `${lib}/crti.o`, ...args,
+			`-L${lib}`, "--start-group", "-lc", "-lunwind", `${lib}/libclang_rt.builtins.a`, "--end-group",
+			`${lib}/crtn.o`]
+	},
+	// Without the sections nothing names, but those the run time finds by their bounds (BOBER_SECTION, src/os/elf.h),
+	// with a build ID (compilerId) and each segment at the same distance from its offset in the file, as perf's DWARF
+	// unwinder takes it.
+	program: _ => ["--build-id", "-z", "separate-loadable-segments", "--gc-sections", "-z", "nostart-stop-gc", "-lc++",
+		"-lc++abi"],
+	statics: ["usr/lib/libunwind.a", "usr/lib/libclang_rt.builtins.a"],
+	cxx: ["usr/lib/libc++.a", "usr/lib/libc++abi.a"],
+	shared: ["usr/lib/libc.so"],
+	loader: "usr/lib/libc.so",
+	signed: false,
+	library: false
+}
+
+/// What an Apple OS is besides: its version macro's name, its platform's for ld64 and in the triple, and more macros.
+type Apple = { env: string, ld: string, os: string, suffix: string, macros: string, frameworks: string[],
+	libraries: string[] }
+
+/// Apple's OS name, of the least version minimum: Mach-O, Darwin's C library and Apple's arm64 calling convention.
+/// Its math.h declares functions of _Float16, which bobcc has not: as a float they parse, and no one calls them. Its
+/// int64_t is a long long. The SDK's TargetConditionals.h and Availability.h read the macros of the version, as 140000
+/// for 14.0.
+function apple(name: string, minimum: string, arches: string[], available: string[], library: bool, hint: string,
+	sysroot: string, a: Apple): Platform {
+	const v = split(minimum, ".")
+	const version = `${v[0]}${if (v[1].length == 1) "0" else ""}${v[1]}00`
+	const frameworks: string[] = []
+	for (const f of a.frameworks) {
+		frameworks.push(...["-framework", f])
+	}
+	const tbds = [...a.libraries.map(n => `usr/lib/${n}.tbd`),
+		...a.frameworks.map(f => `System/Library/Frameworks/${f}.framework/${f}.tbd`)]
+	return {
+		name: name,
+		minimum: minimum,
+		triple: `apple-${a.os}${minimum}${a.suffix}`,
+		arches: arches,
+		format: "macho",
+		label: "_",
+		section: s => `__DATA,${s}`,
+		flags: "",
+		sections: false,
+		macros: `#define __APPLE__ 1
+#define __APPLE_CC__ 6000
+#define __MACH__ 1
+#define __INT64_TYPE__ long long int
+#define __UINT64_TYPE__ long long unsigned int
+#define __WINT_TYPE__ int
+#define __WINT_MAX__ 2147483647
+#define _Float16 float
+#define __ENVIRONMENT_${a.env}_VERSION_MIN_REQUIRED__ ${version}
+#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ ${version}
+${a.macros}`,
+		available: available,
+		shortDouble: true,
+		aapcs: false,
+		sysroot: (_root, _target) => sysroot,
+		hint: hint,
+		cmake: sysroot => `set(CMAKE_OSX_SYSROOT "${sysroot}")`,
+		link: (sysroot, args, out, kind) => ["ld64.lld", if (kind == "shared") "-dylib" else "-execute", "-arch", arch,
+			"-platform_version", a.ld, minimum, minimum, "-syslibroot", sysroot, "-o", out, ...args, "-lSystem"],
+		// The debug map's names of objects relative, and the libraries lldb needs.
+		program: out => ["-oso_prefix", if (isAbs(out)) parent(out) + "/" else ".", "-lc++",
+			...frameworks, "-lcompression", "-lobjc", "-dead_strip_dylibs"],
+		statics: [],
+		cxx: [],
+		shared: tbds,
+		loader: "",
+		signed: true,
+		library: library
+	}
+}
+
+/// 14.0 is the first whose every release has the C++ library tpde needs, which came with 13.3. Its SDK is the command
+/// line tools'. An image may bind in what lldb needs.
+const macos = apple("macOS", "14.0", ["x86_64", "arm64"], ["macos", "macosx"], false, "",
+	"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", { env: "MAC_OS_X", ld: "macos", os: "macos", suffix: "",
+		macros: "", frameworks: ["CoreFoundation", "Foundation", "CoreServices", "Security"],
+		libraries: ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A", "libcompression"] })
+
+/// iOS on a device or its simulator, a platform of its own of the same arm64 code; 17.0 is chosen, no feature needs it
+/// yet. Its SDK is in Xcode's developer directory, DEVELOPER_DIR's as xcrun takes it, the latest of it by the name
+/// without a version Xcode links to it.
+function ios(sdk: string, ld: string, suffix: string, macros: string): Platform {
+	const developer = process.env("DEVELOPER_DIR") ?? "/Applications/Xcode.app/Contents/Developer"
+	return apple("iOS", "17.0", ["arm64"], ["ios"], true,
+		": install Xcode, or set DEVELOPER_DIR to its Contents/Developer",
+		`${developer}/Platforms/${sdk}.platform/Developer/SDKs/${sdk}.sdk`, { env: "IPHONE_OS", ld: ld, os: "ios",
+			suffix: suffix, macros: macros, frameworks: [],
+			libraries: ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A"] })
+}
+
+/// Each platform by its name in a target; wasm's C is only the front end's, which types it as Linux's.
+const platforms: [string, Platform][] = [["linux", linux], ["macos", macos], ["ios", ios("iPhoneOS", "ios", "", "")],
+	["ios-simulator", ios("iPhoneSimulator", "ios-simulator", "-simulator", "#define __APPLE_EMBEDDED_SIMULATOR__ 1\n")],
+	["wasm", linux]]
+
+/// The platform a target names after its CPU, or null.
+export function platform(name: string): Platform | null {
+	for (const [n, p] of platforms) {
+		if (n == name) {
+			return p
+		}
+	}
+	return null
+}
+
+/// The platform of target, <arch>-<platform> as x86_64-linux or arm64-ios-simulator; null if bober has none such.
+export function platformOf(target: string): Platform | null {
+	const cpu = split(target, "-")[0]
+	const p = platform(target.slice(min(cpu.length + 1, target.length), target.length))
+	return if (p != null && p.arches.includes(cpu)) p else null
+}
+
+/// The targets, for a message.
+export function targets(): string {
+	return platforms.filter(p => p[0] != "wasm").map(p => p[1].arches.map(a => `${a}-${p[0]}`).join(", ")).join(", ")
+}
+
+/// The target BOBER_TARGET names, or "" for bober's own.
 export const cross = process.env("BOBER_TARGET") ?? ""
-const named = split(cross, "-")
-export const arch = if (cross == "") hostArch else named[0] as Arch
-export const os = if (cross == "") hostOs else named[1] as Os
-/// Whether the target is iOS's simulator rather than a device: Apple's own platform, of the same arm64 code.
-export const simulator = named.length == 3 && named[2] == "simulator"
-/// Whether os is Apple's: Mach-O, Darwin's C library and Apple's arm64 calling convention.
-export const isApple = (os: Os) => os == "macos" || os == "ios"
-/// Whether the target is Apple's.
-export const apple = isApple(os)
-/// The OS version the target needs at least, as LLVM's triple and the linker take it. macOS is 14.0, the first whose
-/// every release has the C++ library tpde needs, which came with 13.3; iOS's 17.0 is chosen, no feature needs it yet.
-export const minimum = minimumOf(os)
-/// The OS version a target of Apple's os needs at least, as minimum says.
-export function minimumOf(os: Os): string { return if (os == "ios") "17.0" else "14.0" }
+export const arch = if (cross == "") hostArch else split(cross, "-")[0] as Arch
 /// The target bober runs on, as BOBER_TARGET names it.
 export const host = `${hostArch}-${hostOs}`
-/// The target, as BOBER_TARGET names it: arm64-ios-simulator, not only its arch and os.
+/// The target, as BOBER_TARGET names it.
 export const targetName = if (cross == "") host else cross
+export const target: Platform = if (cross == "") platform(hostOs)! else platformOf(cross)!
+/// Its triple, as LLVM takes it.
+export const triple = `${if (arch == "arm64") "aarch64" else arch}-${target.triple}`
+/// The sysroot of the target's C library.
+export let sysroot = target.sysroot(root, cross)
