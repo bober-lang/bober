@@ -64,3 +64,9 @@ X
 "$bober" dbg -o 'b variants.bob:11' -o run -o 'p t.num' -o 'p t.values[0]' -o 'p t.values[1]' \
 	-o 'p t.name' -o 'p t.empty' -o 'p t.missing' -o continue variants.bob > variants 2>&1 || { cat variants; exit 1; }
 grep -E '^\(.* \| .*\) ' variants
+
+# Without a .bob file, the arguments are lldb's: open an executable, with an option of its own after --.
+cp /bin/sh built
+"$bober" dbg -o 'target list' -o 'settings show target.run-args' ./built -- -x > own 2>&1 || { cat own; exit 1; }
+grep -o 'target #0: .*/built' own | sed 's|: .*/|: |'
+grep -F '[0]: "-x"' own
