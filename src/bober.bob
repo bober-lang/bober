@@ -43,7 +43,7 @@ import { cache } from "./cache"
 import { decompile, doc, ls } from "./doc"
 import { Facts, Options, Tune, emit, emitUnits, entry, learn, symbolPath } from "./emit"
 import { Ignore, TypeError, check, checking, deflation, loads, lowered as always, normal } from "./check"
-import { CompileError, Unkept } from "./error"
+import { CompileError, Unkept, bug } from "./error"
 import { formatFile } from "./format"
 import { located } from "./graph"
 import { Grep, grep } from "./grep"
@@ -83,9 +83,9 @@ import { args } from "../std/process"
 /// What a command line gives bober, spelled as a C compiler's: these options anywhere on it, a command's after the
 /// command; their docs are bober's help.
 class Flags @optarg.Cc {
-	/// print help
-	h: bool = false
-	/// with -h, show all options and commands
+	/// print help, of a command if one is given
+	h: bool @optarg.Short["h"] @optarg.Name["-help"] = false
+	/// with --help, show all options and commands
 	v: bool = false
 	/// The command and its arguments.
 	command: Command | null @optarg.Rest = null
@@ -202,8 +202,8 @@ class Check @optarg.Cc {
 class Format @optarg.Cc { args: string[] @optarg.Rest @optarg.Value["[file | dir ...]"] = [] }
 /// create a bober.pkg
 class Init @optarg.Cc { args: string[] @optarg.Rest @optarg.Value["[name]"] = [] }
-/// print help
-class Help {}
+/// print help, of all or of a command
+class Help @optarg.Cc { args: string[] @optarg.Rest @optarg.Value["[command]"] = [] }
 /// print the version
 class Version {}
 /// update bober to the latest edge build
@@ -360,14 +360,35 @@ if(CCACHE)
 endif()
 ${if (c.toolchain == "") "" else `include("${under(cwd, c.toolchain)}")\n`}`
 
+/// argv, but with -- before the first -h or --help after the file of a program, whose it is then.
+function parted(argv: string[]): string[] {
+	const asks = argv.find(a => a == "-h" || a == "--help" || a == "--")
+	const i = argv.indexOf(asks ?? "--")
+	if (asks == null || asks == "--") {
+		return argv
+	}
+	try {
+		const c = optarg.decode[Flags](argv.slice(0, i)).command
+		return if (c instanceof Run && c.args.length > 0
+			|| (c instanceof Test || c instanceof Dbg) && c.args.length > 0 && endsWith(c.args[0], ".bob"))
+			[...argv.slice(0, i), "--", ...argv.slice(i, argv.length)]
+			else argv
+	} catch (e: ParseError) {
+		return argv
+	}
+}
+
 /// After grep, -v and -h belong to grep. Leave the global options before it to Flags.
 function flags(argv: string[]): Flags throws ParseError {
+	if (argv.length == 1 && argv[0] == "--version") {
+		return optarg.decode[Flags](["version"])
+	}
 	let i = 0
-	while (argv.at(i) == "-v" || argv.at(i) == "-h") {
+	while (argv.at(i) == "-v" || argv.at(i) == "-h" || argv.at(i) == "--help") {
 		i++
 	}
 	if (argv.at(i) != "grep") {
-		return optarg.decode[Flags](argv)
+		return optarg.decode[Flags](parted(argv))
 	}
 	const f = optarg.decode[Flags](argv.slice(0, i + 1))
 	const rest = argv.slice(i + 1, argv.length)
@@ -382,10 +403,41 @@ function flags(argv: string[]): Flags throws ParseError {
 			return f
 		} catch (e: ParseError) {
 			if (rest[e.at] != "-source") {
-				throw new ParseError(e.kind, i + 1 + e.at)
+				throw new ParseError(e.kind, i + 1 + e.at, e.msg)
 			}
 			rest[e.at] = "--source"
 		}
+	}
+}
+
+/// The commands whose arguments, all or for Run and Test the first, are files or names, so none starts with a dash.
+type Named = Run | Install | Test | Check | Format | Init | Help | Report | Build | Bundle | Lower | CompileUnit | Doc
+	| Ls | Decompile
+
+/// The argument of c, one of argv, that is an option c has not, else null.
+function unknown(c: Named, argv: string[]): string | null {
+	const own = if ((c instanceof Run || c instanceof Test) && c.args.length > 0) [c.args[0]] else c.args
+	return if (argv.includes("--")) null else own.find(a => a.length > 1 && startsWith(a, "-"))
+}
+
+/// Prints that msg is wrong with the arguments of c, or of bober if null, and how to get the help of it.
+function misused(c: Command | null, msg: string) {
+	let of = ""
+	for (const M of Command.members) {
+		if (c instanceof M) {
+			of = `${split(optarg.usage[M](), " ")[0]} `
+		}
+	}
+	print(`bober: ${msg}\nsee \`bober ${of}--help\``)
+}
+
+/// The command argv names, whose arguments do not decode, or null.
+function begun(argv: string[]): Command | null {
+	const name = argv.find(a => a != "-h" && a != "-v" && a != "--help")
+	try {
+		return if (name == null) null else optarg.decode[Command]([name])
+	} catch (e: ParseError) {
+		return null
 	}
 }
 
@@ -395,12 +447,24 @@ function main(): u8 {
 	try {
 		f = flags(argv)
 	} catch (e: ParseError) {
-		print(`bad argument ${argv[e.at]}`)
+		misused(begun(argv), e.msg ?? `bad argument \`${argv[e.at]}\``)
 		return 2
 	}
 	const c = f.command
+	const bad = if (c instanceof Named) unknown(c, argv) else null
+	if (bad != null) {
+		const single = bad.slice(1, bad.length)
+		const meant = startsWith(bad, "--") && indexOf(`${usage(c, true)} `, `\n  ${single} `) >= 0
+		misused(c, `unknown option \`${bad}\`${if (meant) `; did you mean \`${single}\`?` else ""}`)
+		return 2
+	}
 	if (f.h || c instanceof Help) {
-		print(usage(if (c instanceof Help) null else c, f.v))
+		const of = if (c instanceof Help) begun(c.args) else c
+		if (c instanceof Help && c.args.length > 0 && of == null) {
+			misused(null, `unknown command \`${c.args[0]}\``)
+			return 2
+		}
+		print(usage(of, f.v))
 		return 0
 	}
 	if (c == null) {
@@ -409,7 +473,7 @@ function main(): u8 {
 	}
 	const ignores = if (c instanceof Builds) ignored(c) else null
 	if (ignores != null) {
-		print(ignores)
+		misused(c, ignores)
 		return 2
 	}
 	const asked = if ((c instanceof Run || c instanceof CompileUnit) && c.target != "") c.target
@@ -420,21 +484,21 @@ function main(): u8 {
 	if (wanted != "") {
 		const p = platformOf(wanted)
 		if (p == null) {
-			print(`bober: -target is one of ${targets()}, not ${wanted}`)
+			print(`bober: unknown target \`${wanted}\`; the targets are ${targets()}`)
 			return 2
 		}
 		if (!(c instanceof CompileUnit)) {
 			if (!(c instanceof Run && c.compile.release)) {
-				print("bober: -target is of run -release or compile-unit")
+				print("bober: building for another platform needs `-release`: bober run -release -target <target> <file>")
 				return 2
 			}
 			if (wanted != host) {
 				const others = join(parent(parent(process.executable())), "targets")
 				const at = if (packaged()) join(others, wanted) else p.sysroot(root, wanted)
 				if (!exists(at)) {
-					print(if (packaged()) `bober: this package does not compile for ${wanted}, only ${
+					print(if (packaged()) `bober: cannot build for ${wanted}; this bober builds for ${
 							[host, ...glob(`${others}/*`).map(t => base(t))].join(", ")}`
-						else `bober: no C library of ${wanted} at ${at}${p.hint}`)
+						else `bober: cannot build for ${wanted}: its C library is not at ${at}${p.hint}`)
 					return 2
 				}
 				files = if (packaged()) at else ""
@@ -453,7 +517,11 @@ function main(): u8 {
 		try {
 			c.compile.tuned = optarg.decode[Tune](c.compile.tune.map(t => `--${t}`))
 		} catch (e: ParseError) {
-			print(`bad -tune ${c.compile.tune[e.at]}`)
+			const limits: string[] = []
+			for (const l of Tune.fields) {
+				limits.push(`${l.name}=<n>`)
+			}
+			misused(c, `\`-tune\` takes ${limits.join(", ")}, not \`${c.compile.tune[e.at]}\``)
 			return 2
 		}
 		deflation = if (c.compile.release) 9 else 1
@@ -480,7 +548,7 @@ function main(): u8 {
 	} catch (e: CompileError | IoError | ParseError) {
 		if (e instanceof ParseError) {
 			// of a code the image holds, read once asked (Decl.code)
-			print(`bober: ${dir}/image.so is malformed, so removed: build again`)
+			print(`bober: the build cache ${dir}/image.so was damaged and is now removed; run the command again`)
 			try {
 				remove(`${dir}/image.so`)
 			} catch (e: IoError) {}
@@ -496,7 +564,7 @@ function command(c: Command): i32 {
 	switch (c) {
 		case Test:
 			const jobs = bober_jobs(c.j)
-			const main = given(if (c.args.length == 0) "." else c.args[0])
+			const main = source(if (c.args.length == 0) "." else c.args[0])
 			const directory = exists(main) && stat(main).isDirectory
 			const names = new TestNames(c.name)
 			const files = if (directory) testFiles(main, names) else [main]
@@ -513,18 +581,18 @@ function command(c: Command): i32 {
 			return status
 		case Build:
 			if (process.env("CI") == null && !c.compile.wasm && !c.compile.js) {
-				stderr.write("warning: build is for CI; run and test build what they need\n")
+				stderr.write("warning: `bober build` is for CI; `run` and `test` build what they need\n")
 			}
 			if (c.args.length == 0) {
 				buildPackage(c.compile)
 			} else if (c.o == "") {
-				throw new CompileError("build <file.bob> takes -o <out>")
+				throw new CompileError("bober build: name the output file with `-o <file>`")
 			} else if (c.emitLLVM && c.compile.release) {
-				inspectProgram(given(c.args[0]), given(c.o), c.compile)
+				inspectProgram(source(c.args[0]), given(c.o), c.compile)
 			} else if (c.compile.wasm || c.compile.js) {
-				toTarget(given(c.args[0]), false, c.compile, given(c.o))
+				toTarget(source(c.args[0]), false, c.compile, given(c.o))
 			} else {
-				inspect(given(c.args[0]), given(c.o), c.compile, c.emitLLVM)
+				inspect(source(c.args[0]), given(c.o), c.compile, c.emitLLVM)
 			}
 			return 0
 		case Run: if (c.args.length > 0) {
@@ -532,7 +600,7 @@ function command(c: Command): i32 {
 			if (named) {
 				elsewhere(c.args[0], args())
 			}
-			const argv = build(if (named) "main.bob" else given(c.args[0]), false, c.compile, true)
+			const argv = build(if (named) "main.bob" else source(c.args[0]), false, c.compile, true)
 			if (cross != "") {
 				print(argv[0])
 				return 0
@@ -622,7 +690,7 @@ function command(c: Command): i32 {
 			if (c.args.length > 0) {
 				c.compile.Og = true // the level a program is debugged at
 				// The image itself, not a pin, which the launcher removes, as lldb reads it by its path.
-				const argv = [...build(given(c.args[0]), false, c.compile, false), ...c.args.slice(1, c.args.length)]
+				const argv = [...build(source(c.args[0]), false, c.compile, false), ...c.args.slice(1, c.args.length)]
 				const home = fromCString(getcwd(0, 0)) // as run's
 				unsetenv("BOBER_BUILD")
 				chdir(here ?? ".")
@@ -653,7 +721,7 @@ function command(c: Command): i32 {
 		case Report: if (c.args.length > 0) {
 			let r = `${c.args[0]}\n\n${version()}, ${targetName}\n`
 			for (const f of c.args.slice(1, c.args.length)) {
-				r += `\n${f}:\n\`\`\`bober\n${trim(readFile(given(f)))}\n\`\`\`\n`
+				r += `\n${f}:\n\`\`\`bober\n${trim(readFile(source(f)))}\n\`\`\`\n`
 			}
 			stdout.write(r)
 			stderr.write(`bober: file it by piping it into gh issue create -R bober-lang/bober -t "<bug|slow|wish>: <title>" -F -
@@ -661,7 +729,7 @@ bober: or paste it at https://github.com/bober-lang/bober/issues/new/choose\n`)
 			return 0
 		}
 		case Bundle: if (c.args.length > 0) {
-			pack(given(c.args[0]))
+			pack(source(c.args[0]))
 			return 0
 		}
 		case Lower: if (c.args.length > 0) {
@@ -673,7 +741,7 @@ bober: or paste it at https://github.com/bober-lang/bober/issues/new/choose\n`)
 			return 0
 		}
 		case CompileUnit: if (c.args.length == 1 && c.o != "") {
-			save(given(c.o), compileUnit(readFile(given(c.args[0]))))
+			save(given(c.o), compileUnit(readFile(source(c.args[0]))))
 			return 0
 		}
 		case Reconcile:
@@ -694,14 +762,15 @@ function elsewhere(n: Identity, argv: string[]) {
 	}
 	const dep = [...p.deps, ...p.devDeps].find(e => e[0] == n)
 	if (dep == null) {
-		throw new CompileError(if (here == null) `no bober.pkg here or above lists ${n} in its deps or devDeps`
-			else `${p.name} does not list ${n} in its deps or devDeps`)
+		throw new CompileError(`cannot find ${n}: ${
+			if (here == null) "there is no bober.pkg in this directory or above to list it"
+			else `it is not in "deps" or "devDeps" of ${p.name}'s bober.pkg`}`)
 	}
 	const src = dep[1]
 	const d = located(src, cache)
 	const named = load(d).name
 	if (named != n) {
-		throw new CompileError(`${d} is ${named}, not ${n}`) // lest bober run again there for n
+		throw new CompileError(`${d} should be ${n}, but its bober.pkg is of ${named}`) // lest bober run again there for n
 	}
 	if (!(src instanceof string)) {
 		setenv("BOBER_BUILD", rooted(join(cache, "b", rel(join(cache, "p"), d)!)), 1)
@@ -715,7 +784,7 @@ function elsewhere(n: Identity, argv: string[]) {
 /// else @local/<the directory's name>, lowercased, with a dash for each character not a letter, digit or dash.
 function init(name: string) {
 	if (exists(given("bober.pkg"))) {
-		throw new CompileError("bober.pkg exists")
+		throw new CompileError("there is already a bober.pkg here")
 	}
 	let n = name
 	if (n == "") {
@@ -737,7 +806,7 @@ function init(name: string) {
 		}
 	}
 	if (!isName(n)) {
-		throw new CompileError(`${n} is not @namespace/name, of lowercase letters, digits and dashes`)
+		throw new CompileError(`${n} is not a package name; write @namespace/name, of lowercase letters, digits and dashes`)
 	}
 	save(given("bober.pkg"), `{\n\t"name": ${quoted(n)}\n}\n`)
 }
@@ -1212,7 +1281,7 @@ class TestNames {
 			try {
 				this.expressions.push(regex.compile(pattern))
 			} catch (e: ParseError) {
-				throw new CompileError(`test: invalid -name regular expression ${quoted(pattern)}: ${e}`)
+				throw new CompileError(`bober test: \`-name\` got an invalid regular expression ${quoted(pattern)}: ${e}`)
 			}
 		}
 	}
@@ -1232,7 +1301,7 @@ class TestNames {
 	check() {
 		for (const pattern of this.patterns) {
 			if (!this.malformed && !this.found.has(pattern)) {
-				throw new CompileError(`test: no top-level test matches -name ${quoted(pattern)}`)
+				throw new CompileError(`bober test: no top-level test has a name matching ${quoted(pattern)}`)
 			}
 		}
 	}
@@ -1852,7 +1921,7 @@ function targetSource(toJs: bool): (path: string) => string | null {
 	}
 }
 
-/// An option given to c that its build would ignore, which is an error rather than ignored, as "-wasm ignores -O2";
+/// What is wrong with an option given to c that its build would ignore, as "`-O2` cannot be used with `-wasm`";
 /// else null. -O1 is given where it is not its default, as CI sets it.
 export function ignored(c: Builds): string | null {
 	const f = c.compile
@@ -1862,31 +1931,32 @@ export function ignored(c: Builds): string | null {
 	const levels: [string, bool][] = [["-O1", f.O1 != defaultO1], ["-O2", f.O2], ["-Og", f.Og]]
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
 	if (c instanceof Dbg) {
-		return first("dbg",
+		return first("cannot be used with `bober dbg`",
 			[...levels, ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release], ["-Os", f.Os],
 				["-baseline", f.baseline]])
 	}
 	if (c instanceof Build && c.args.length == 0) {
-		return first("build of the package",
+		return first("needs a file to build",
 			[["-o", c.o != ""], ["-emit-llvm", ir], ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release],
 				["-Os", f.Os], ["-baseline", f.baseline]])
 	}
 	if (f.wasm || f.js) {
-		return first(if (f.js) "-js" else "-wasm",
+		return first(`cannot be used with \`${if (f.js) "-js" else "-wasm"}\``,
 			[["-wasm", f.js && f.wasm], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
 				["-emit-llvm", ir], ...levels, mllvm])
 	}
 	const llvm = f.release || ir || !build
-	return first(if (build) "build" else "-release", if (build || f.release) levels else [])
-		?? first("a build but -release", [["-Os", f.Os && !f.release]])
-		?? first("a build but -release or -emit-llvm", [["-baseline", f.baseline && !f.release && !ir]])
-		?? first("a build by TPDE alone", [["-mllvm", mllvm[1] && !llvm]])
+	const emits = if (build) "needs `-release` or `-emit-llvm`" else "needs `-release`"
+	return first(`cannot be used with \`${if (build) "bober build" else "-release"}\``,
+			if (build || f.release) levels else [])
+		?? first("needs `-release`", [["-Os", f.Os && !f.release]])
+		?? first(emits, [["-baseline", f.baseline && !f.release && !ir], ["-mllvm", mllvm[1] && !llvm]])
 }
 
-/// That by ignores the first of options given, else null.
-function first(by: string, options: [string, bool][]): string | null {
+/// The first of options given, then what is wrong with it, else null.
+function first(wrong: string, options: [string, bool][]): string | null {
 	const o = options.find(o => o[1])
-	return if (o == null) null else `${by} ignores ${o[0]}`
+	return if (o == null) null else `\`${o[0]}\` ${wrong}`
 }
 
 /// The build command on no file: links the modules of home and below, but those of build/, hidden directories, builtin/
@@ -1894,7 +1964,7 @@ function first(by: string, options: [string, bool][]): string | null {
 /// there link little.
 function buildPackage(f: Compile) {
 	if (here == null) {
-		throw new CompileError("no bober.pkg here or above")
+		throw new CompileError("bober build: there is no bober.pkg in this directory or above; to build one file, name it")
 	}
 	const mains = sources(".")
 	if (mains.length > 0) {
@@ -2071,11 +2141,19 @@ function reportCheck(errors: TypeError[]): i32 {
 	return status
 }
 
+/// The rooted path of file, one given to a command, which must exist.
+function source(file: string): string {
+	if (!exists(given(file))) {
+		throw new CompileError(`bober: cannot find ${file}`)
+	}
+	return given(file)
+}
+
 /// The .bob files that check and format take of args, files and directories, a directory's its sources; of none, those
 /// where bober was started.
 function sourcesOf(args: string[]): string[] {
 	const files: string[] = []
-	for (const a of (if (args.length == 0) ["."] else args).map(given)) {
+	for (const a of (if (args.length == 0) ["."] else args).map(source)) {
 		files.push(...if (exists(a) && stat(a).isDirectory) sources(a) else [a])
 	}
 	return files
@@ -2142,7 +2220,8 @@ function inspectProgram(path: string, out: string, f: Compile) {
 	mkdirAll(out)
 	const other = readDir(out).find(e => endsWith(e.name, ".ll") && !files.includes(e.name))
 	if (other != null) {
-		throw new CompileError(`${join(out, other.name)} is not of ${path}: remove it, or give -o another directory`)
+		throw new CompileError(`${join(out, other.name)} is left from another program; remove it, or give \`-o\` another `
+			+ "directory")
 	}
 	const write = (file: string, b: LLVM) => {
 		save(join(out, file), b.optimized())
@@ -2170,12 +2249,12 @@ export function compileUnit(unit: string, tuned = new Tune(), verify = false): s
 	try {
 		const read = readUnit(unit, compilerId())
 		if (read == null) {
-			throw new CompileError("a unit of another bober")
+			throw new CompileError("the bytecode was made by another version of bober")
 		}
 		const [p, m, lowered] = read
 		if (lowered != targetName && namesC(p)) {
-			throw new CompileError(`a unit that names C compiles only for ${lowered}, which it was lowered for,`
-				+ ` not ${targetName}`)
+			throw new CompileError(`a module that uses C compiles only for the platform its bytecode was made for, ${
+				lowered}, not for ${targetName}`)
 		}
 		const b = new LLVM(p.modules[m].sourcePath)
 		emit(p, m, b, { main: -1, tests: false, tune: tuned })
@@ -2186,7 +2265,7 @@ export function compileUnit(unit: string, tuned = new Tune(), verify = false): s
 		b.dispose()
 		return object
 	} catch (e: ParseError) {
-		throw new CompileError("a malformed unit")
+		throw new CompileError("the file is damaged, or not the bytecode of a module")
 	}
 }
 
@@ -2836,7 +2915,7 @@ function written(l: Linker, kept: Bytes, old: File | null, alone: bool, out: str
 	format.write(linked)
 	const continued = linked.bytes == kept
 	if (linked.bytes.length >= 1 << 31) { // with what the format added after the regions
-		const msg = `${out} would be ${linked.bytes.length} bytes, 2 GiB or more`
+		const msg = `the program is too big: ${out} would be ${linked.bytes.length} bytes, 2 GiB or more`
 		if (continued) {
 			throw new Stale(msg)
 		}
@@ -2869,7 +2948,7 @@ function pinned(at: string, tmp: string): string {
 		remove(own) // which a process of this ID left, whose launcher never ran
 	}
 	if (hardLink(at, own) != 0) {
-		throw new CompileError(`cannot link ${own}`)
+		throw new CompileError(`cannot create ${own}`)
 	}
 	return own
 }
@@ -2926,7 +3005,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 		if (home(k) == "") {
 			const copy = copies.get(k)
 			if (copy != null && copy != ds[0]) {
-				throw new CompileError(`${k} is of two decls`) // which no key is
+				throw bug(`two declarations share the symbol ${k}`) // which no key is
 			} else if (copy != null) {
 				return false
 			}
@@ -3231,7 +3310,7 @@ function executable(p: Program, mains: i32[], files: string[], at: string, main:
 function library(p: Program, mains: i32[], links: [string[], bool], at: string, main: string): string {
 	const [files, cxx] = links
 	if (cxx) {
-		throw new CompileError(`${main}: a library for ${target.name} of C++ libraries is not yet built`)
+		throw new CompileError(`${main}: a library for ${target.name} cannot use C++ libraries yet`)
 	}
 	const out = `${dir}/${name(main)}.a`
 	const b = new LLVM(shown(out))
@@ -3653,7 +3732,7 @@ function save(path: string, s: string) {
 	try {
 		writeFile(path, s)
 	} catch (e: IoError) {
-		throw new CompileError(`cannot write ${path}`)
+		throw new CompileError(`cannot write ${path}: ${e.kind}`)
 	}
 }
 
@@ -3674,6 +3753,6 @@ function exec(argv: string[]): never {
 /// Runs argv; throws if it fails.
 function run(argv: string[]) {
 	if (process.run(argv) != 0) {
-		throw new CompileError(`failed: ${argv.join(" ")}`)
+		throw new CompileError(`this command failed: ${argv.join(" ")}`)
 	}
 }

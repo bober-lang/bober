@@ -83,7 +83,7 @@ Use a blank line to group statements, declarations, fields, or comments. The for
 - `-Og` compiles with LLVM without optimizing, and keeps lines and local variables for a debugger. It wins over both.
 - `-release` compiles with LLVM, optimizes the most and leaves out the functions the program does not use. On x86-64 it needs a CPU with x86-64-v2, from about 2009 on; add `-baseline` to support older ones. Add `-Os` for a smaller program that runs slower: LLVM optimizes for size, and a function that many modules use is compiled once rather than for each.
 
-`bober run -h -v` lists all options.
+`bober run --help -v` lists all options.
 
 ## Deterministic and Fast Testing
 
