@@ -26,8 +26,8 @@ import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
-	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects,
-	setOf, small, spells } from "./type"
+	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, paramSet, perInstance, readonlyOf,
+	reflects, setOf, small, spells } from "./type"
 import { idOf } from "../std/hash"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
@@ -1030,6 +1030,7 @@ class Linked {
 		t.params = nonEmpty(this.params(d, t.params ?? noTypes))
 		fills.set(t.id, () => this.fill(t, d))
 		special(path, name, t)
+		t.encodes = this.p.lists[x.tags].some(u => this.type(u) == tagTypes.get("Encoding"))
 		return t
 	}
 
@@ -2457,7 +2458,7 @@ class Checker {
 	/// ```grammar
 	/// Function = "function" Ident [TypeParams] Params [":" Type] [Throws] {Tag} Block
 	/// Params   = "(" [Param {"," Param} [","]] ")"
-	/// Param    = ["..."] Pattern [":" Type] ["=" Expr]
+	/// Param    = ["..."] Pattern [":" Type] {Tag} ["=" Expr]
 	/// Throws   = "throws" ["|"] Ident {"|" Ident}
 	/// ```
 	///
@@ -2786,13 +2787,19 @@ class Checker {
 	/// A *tag* attaches a type to a declaration or member; a class's, interface's, distinct type's or member's tags are
 	/// data for reflection ([Reflection]). A tag is checked as a type and never evaluated; a library declares an empty
 	/// generic class and its type arguments carry the payload. A declaration or member may have any number of tags.
-	/// A use of one tagged `@Deprecated` or `@Experimental` (builtin/tag.bob) from another module is a warning.
+	/// A use of one tagged `@Deprecated` or `@Experimental` (builtin/tag.bob) from another module is a warning. Of a
+	/// function's or method's params only a constructor's are tagged, after their types; an encoding reads a class of
+	/// such params by them, so that a tag class itself tagged `@Encoding` is a warning on a field of the class.
 	///
 	/// ```
 	/// class Build {
 	///   /// parallel jobs
 	///   jobs: i32 | null @argv.Short["j"]
 	///   verbose: bool @argv.Short["v" | "V"] @json.Skip
+	/// }
+	/// class User {
+	///   name: string
+	///   constructor(name: string @json.Name["full_name"]) { this.name = name }
 	/// }
 	/// function parseOld(s: string): i32 @Deprecated[{ use: typeof parseInt, why: "it ignores signs" }] { … }
 	/// ```
@@ -2845,6 +2852,7 @@ class Checker {
 		this.locals.enter()
 		this.typeParams(n, t.params ?? noTypes, true)
 		this.apart(() => this.tagged(n))
+		t.encodes = n.tags?.some(u => u == tagTypes.get("Encoding")) ?? false
 		const set: Type[] = []
 		for (const s of if (t.kind == "interface") supers(n) else []) {
 			this.inSet = true
@@ -3070,6 +3078,11 @@ class Checker {
 			}
 			this.self = if (has(m, "static")) null else selfOf(t) // of which a param's default may be typed
 			f.type = this.function(m, null, false)
+			if (t.kind == "class" && f.name == "constructor" && !f.static) {
+				for (const p of child(m, "params")!.parts!) {
+					this.apart(() => this.tagged(p))
+				}
+			}
 		} else if (ann != null) {
 			f.embedded = ann.t.kind == "..."
 			f.type = if (f.embedded) this.typeExpr(ann) else this.annotation(ann, after(m, "="))
@@ -3186,9 +3199,16 @@ class Checker {
 			}
 		}
 		const ms = child(n, "members")!.parts!
+		const read = (t.member("constructor")?.types?.length ?? 0) > 0
 		for (const i of 0 ... ms.length - 1) {
 			const m = ms[i]
 			const static = has(m, "static")
+			const encoding = if (!read || static || m.kind == "method") -1
+				else (m.tags ?? []).map(u => (u.generic ?? u).encodes).indexOf(true)
+			if (encoding >= 0) {
+				this.report(start(tags(m)[encoding]),
+					"an encoding reads the constructor's params here: tag the param instead", true)
+			}
 			const a = about(t, this.key(m.t), static)
 			const builds = if (!static && this.key(m.t) == "constructor") t else null
 			this.method = null
@@ -3803,8 +3823,11 @@ class Checker {
 		if (pattern.kind == "token") {
 			this.locals.get(this.text(pattern.t))!.static = static
 		}
-		const of = if (p.kind == "member") standsFor(p.parts![0].type!) else null
-		const member = if (of == null) "" else this.text(p.parts![1].t)
+		const read = if (p.kind == "member") this.text(p.parts![1].t) else ""
+		// `T.constructor.params` are the fields of the tuple `T.constructor.args`.
+		const made = if (read == "params") argsOf(p.parts![0].type!) else null
+		const of = made ?? (if (p.kind == "member") standsFor(p.parts![0].type!) else null)
+		const member = if (of == null) "" else if (made != null) "fields" else read
 		const one = of != null && of.kind != "param" && member == "members"
 		const each = of != null && ["fields", "declaredFields", "methods", "statics"].includes(member)
 		if (pattern.kind == "token" && (one || each || this.dependent(p))) {
@@ -5327,6 +5350,10 @@ class Checker {
 				else if (e?.kind == "fixed") meta(e!.base!)
 				else null
 			case "result": return if (e?.kind == "function" && e!.base != null) meta(e!.base!) else null
+			case "constructor":
+				const args = Type.derived(t, constructorArgs, argsIn(t))
+				return Type.object((Meta.member(k)!.fields ?? noFields).map(f => new Field(f.name,
+					if (f.name == "args") meta(args) else f.type)))
 			case "value":
 				if (t.kind != "literal" && t.kind != "param" && t != Null) {
 					throw this.error(name.loc, `${show(t)} has no value`)
@@ -5496,9 +5523,11 @@ class Checker {
 	/// is its own.
 	private byName(o: Type, n: Node, want: Type | null, assigned: bool): Type | null {
 		const i = n.parts![1]
-		const named = i.kind == "member" && this.text(i.parts![1].t) == "name"
-		const f = if (named) standsFor((i.parts![0].type ?? this.expr(i.parts![0], null)).member("type") ?? Null)
-			else null
+		const by = if (i.kind == "member") this.text(i.parts![1].t) else ""
+		const record = if (by == "name" || by == "index") i.parts![0].type ?? this.expr(i.parts![0], null) else null
+		// A constructor's param is named by its index in the args, not by its name.
+		const named = record != null && (by == "index") == (record.member("index") != null)
+		const f = if (named) standsFor(record!.member("type") ?? Null) else null
 		const k = f?.text ?? ""
 		const of = if (k == "statics") standsFor(o) else o
 		if (f == null || !reflects(f) || unnarrowed(f.params![0]) != unnarrowed(of)) {
@@ -5716,6 +5745,12 @@ class Checker {
 		const args = n.parts!.slice(1, n.parts!.length)
 		const known: (Type | null)[] = []
 		const t = this.inferred(n, args, known, want) ?? this.typeExpr(n.parts![0])
+		if (args.length == 1 && args[0].kind == "unary" && args[0].t.kind == "..." && this.made(t, args[0])) {
+			this.newed(n.t.loc, t)
+			this.runs(t, "constructor", false)
+			this.calls()
+			return t
+		}
 		switch (t.kind) {
 			case "class":
 				if (t.staticOnly()) {
@@ -5752,6 +5787,19 @@ class Checker {
 			default: throw this.error(start(n.parts![0]), `${show(t)} has no new`)
 		}
 		return t
+	}
+
+	/// Whether spread a is of a `T.constructor.args`, T the type t, a class or a param, whose constructor's args it is.
+	private made(t: Type, a: Node): bool {
+		if (t.kind != "param" && t.kind != "class") {
+			return false
+		}
+		const x = this.expr(a.parts![0], null)
+		if (x.kind != "param" || x.text != constructorArgs || unnarrowed(x.params![0]) != unnarrowed(t)) {
+			return false
+		}
+		a.type = x
+		return true
 	}
 
 	/// Notes the constructor new of t runs, and what it throws: of a class, or of each class its zero value makes, as of
@@ -7016,6 +7064,24 @@ export function selfOf(t: Type): Type {
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
 function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t, ...ps]) }
 
+/// The member of a type param standing for the tuple of its constructor's args, `T.constructor.args` ([Reflection]).
+export const constructorArgs = "constructor.args"
+
+/// The type `T.constructor.args` that record o, a `T.constructor`, has; null if it is none.
+function argsOf(o: Type): Type | null {
+	const a = if (o.kind == "object") o.member("args") else null
+	const s = if (a == null) null else standsFor(a)
+	return if (s?.kind == "param" && s!.text == constructorArgs) s else null
+}
+
+/// What constrains `T.constructor.args` for T of type t: a rest tuple of the type set its type set's constructors have
+/// their params in; null if none tells it, or not one.
+function argsIn(t: Type): Type | null {
+	const c = if (t.kind == "param") t.base else null
+	const es = if (c == null) [] else (if (isSet(c)) c.base!.alternatives() else [c]).map(m => paramSet(m)).filter(e => e != null)
+	return if (es.length == 0 || es.some(e => e != es[0])) null else typeSet([Type.tuple([Type.array(es[0]!)], true)])
+}
+
 function reflectedField(record: Type, signature: Type, owner: Type, kind: string): Type {
 	return Type.object((record.fields ?? noFields).map(field => new Field(field.name, switch (field.name) {
 		case "type": meta(signature)
@@ -7513,7 +7579,8 @@ function partOf(p: Type, member: string): Type | null {
 }
 
 /// What the fields of a type in type set m are in: a rest tuple's elems, or the type sets an object type or interface
-/// embeds; none for a type of no fields, null for one whose fields no type set holds.
+/// embeds; none for a type of no fields or one told by its constructor's params, null for one whose fields no type set
+/// holds.
 function fieldsIn(m: Type): Type[] | null {
 	if (m.kind == "tuple") {
 		return if (m.rest && m.types?.length == 1) [m.types![0].params![0]] else null
@@ -7521,7 +7588,7 @@ function fieldsIn(m: Type): Type[] | null {
 		return if (m.kind == "class") null else []
 	}
 	const ss = members(m).filter(f => f.embedded && isSet(f.type)).map(f => f.type)
-	return if (ss.length == 0) null else ss
+	return if (ss.length > 0) ss else if (paramSet(m) != null) [] else null
 }
 
 /// The types of p's type set of kind k, as a type set, else p's constraint.
