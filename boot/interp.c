@@ -1727,6 +1727,9 @@ static Val bi_addr(Val self, Val *a, int n, Node *site) {
 /// builtin/mem's trap, which builtin/math, src's way to the bits of floats, imports.
 static Val bi_trap(Val self, Val *a, int n, Node *site) { trap(site, "%s", n ? cstr(a[0], site) : ""); }
 
+/// A builtin module's function without a body that boot does not provide.
+static Val bi_intrinsic(Val self, Val *a, int n, Node *site) { trap(site, "an intrinsic boot lacks"); }
+
 /// builtin/mem's load[T]: the T at address a[0], as C holds it.
 static Val bi_load(Val self, Val *a, int n, Node *site) {
   if (self.k != K_TYPE || !n || !a[0].i) trap(site, "load from null");
@@ -1913,6 +1916,7 @@ static void init(void) {
   builtin(mem, "addr", bi_addr);
   builtin(mem, "memcpy", bi_memcpy);
   builtin(mem, "memcmp", bi_memcmp);
+  builtin(mem, "zero", bi_intrinsic);
   builtin(mem, "load", bi_load);
   builtin(mem, "trap", bi_trap);
   hash = alloc(sizeof(Mod));
@@ -2061,9 +2065,6 @@ static Val cimport(Node *imp) {
   else if (!s->cmod->prog) trap(imp, "binding %.*s needs %s itself", s->val.s->len, s->val.s->p, imp->sym->s);
   return gval(lookup(s->cmod, imp->sym));
 }
-
-/// A builtin module's function without a body that boot does not provide.
-static Val bi_intrinsic(Val self, Val *a, int n, Node *site) { trap(site, "an intrinsic boot lacks"); }
 
 static Mod *module(Mod *m, Str *src, int header) {
   Node *prog = m->prog = parse(m->path, src->p, src->len, m, header);
