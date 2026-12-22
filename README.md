@@ -136,3 +136,7 @@ bober test
 ```
 
 See [boot/README.md](boot/README.md) for building from source. Bober is young and unstable; MIT licensed ([LICENSE](LICENSE)).
+
+## Contributing
+
+Do not add `Co-Authored-By` lines to commit messages.
