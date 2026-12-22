@@ -58,3 +58,25 @@ function main() {
 }
 X
 "$bober" run -release held.bob
+# Buffers just over what shares a page: each is counted as the page it takes, and freeing one touches no more of its
+# page than it used, so that a program that lets go of them stays small.
+cat > big.bob <<'X'
+import { RUSAGE_SELF, getrusage, rusage } from "sys/resource.h"
+import { args } from "std/process"
+
+let last: u8[] = []
+
+function main() {
+	for (const i of 0 ... 20000) {
+		last = new u8[](9000)
+		last[i % 9000] = 1
+	}
+	const u = new rusage()
+	getrusage(RUSAGE_SELF, u)
+	const mib = (u.ru_maxrss as i64) / (if (args()[0] == "Darwin") 1 << 20 else 1 << 10)
+	print(if (mib < 24) "small" else `${mib} MiB`)
+}
+X
+# Not by run, as whose process the program would count bober's own peak.
+"$bober" build -release -o big big.bob
+./big "$(uname)"

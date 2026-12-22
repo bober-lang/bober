@@ -14,15 +14,16 @@
 //! bober_roots; bober_freeze collects it, makes each of its pages FROZEN, read-only and shared by all, and starts
 //! isolate 1, the program's. Each isolate has a copy of its own of the lets, of section bober_lets.
 //!
-//! A minor collection, once 32 MiB are allocated, neither marks nor frees what is old: its roots are the isolate's
-//! lets, the refs the stack maps say the frames of its fibers that ran since the last collection hold (src/fiber.c),
-//! and the refs of its old objects on dirty cards and in the REACH bytes after each. A card is 512 bytes of the heap, a
-//! byte of the 128 MiB before it, which the write barrier sets for each place a ref is stored to, of a value of up to
-//! REACH bytes only that of its first (src/backend/backend.bob); so an old object holds a ref to a young or new one only
-//! on a dirty card or in the REACH bytes after one, and a fiber that has not run since a collection none. A major
-//! collection, once the old objects take over 64 MiB and two to four times the bytes live after the last, the more the
-//! less of what became old before the last had died by it, traces from every fiber and marks each old object it reaches
-//! in place, freeing those left unmarked onto the free lists promotion takes from. Each cleans every card.
+//! A minor collection, once 32 MiB are allocated, a big object counted as its pages, neither marks nor frees what is
+//! old: its roots are the isolate's lets, the refs the stack maps say the frames of its fibers that ran since the last
+//! collection hold (src/fiber.c), and the refs of its old objects on dirty cards and in the REACH bytes after each. A
+//! card is 512 bytes of the heap, a byte of the 128 MiB before it, which the write barrier sets for each place a ref is
+//! stored to, of a value of up to REACH bytes only that of its first (src/backend/backend.bob); so an old object holds
+//! a ref to a young or new one only on a dirty card or in the REACH bytes after one, and a fiber that has not run since
+//! a collection none. A major collection, once the old objects take over 64 MiB and two to four times the bytes live
+//! after the last, the more the less of what became old before the last had died by it, traces from every fiber and
+//! marks each old object it reaches in place, freeing those left unmarked onto the free lists promotion takes from.
+//! Each cleans every card.
 //! BOBER_GC_VERIFY=1 checks after each minor's trace that no old object or fiber left still holds a ref to a young
 //! object, as one that a missed barrier hides would.
 
@@ -46,9 +47,10 @@
                          // c + 2 * CLASSES of strings' buffers
 
 enum { FREE, YOUNG, OLD, BIG, REST, FROZEN };
-/// A page: its kind, its size class if young or old, or if big that of class 0 of its family, the offset bumped to if
-/// young or whether new if big, the pages of a big object if its first, or else how far back that is, and the isolate.
-typedef struct { uint8_t kind, class; uint32_t used, pages, owner; } Page;
+/// A page: its kind, its size class if young or old, or if big that of class 0 of its family, whether it is of a new
+/// big object, the bytes of it used, past which it is zero, the pages of a big object if its first, or else how far
+/// back that is, and the isolate.
+typedef struct { uint8_t kind, class; bool new; uint32_t used, pages, owner; } Page;
 
 char *bober_heap;  // as the write barrier finds it, and the cards before it
 #define heap bober_heap
@@ -138,7 +140,8 @@ static void or64(uint64_t *map, uint64_t i, uint64_t b) {
   if (i % 64 && b >> (64 - i % 64)) map[i / 64 + 1] |= b >> (64 - i % 64);
 }
 
-/// What BOBER_GC_STATS=1 prints at exit: the objects and bytes allocated, the collections, and the heap at its peak.
+/// What BOBER_GC_STATS=1 prints at exit: the objects allocated, their bytes, or if big their pages', the collections,
+/// and the heap at its peak.
 static void stats(void) {
   fprintf(stderr, "gc: %lld allocs, %lld MiB, %lld collections, %lld major, %lld MiB peak\n",
           (long long)(allocs + h_.allocs), (long long)(allocated + h_.young) >> 20, (long long)collections,
@@ -226,7 +229,7 @@ static uint32_t take(int n, int kind) {
   if (n == 1) hint = p + 1;
   if ((int64_t)(p + n) * PAGE > bober_heap_size) fputs("out of memory\n", stderr), exit(1);
   if (p + n > top) __atomic_store_n(&top, p + n, __ATOMIC_RELEASE);
-  for (int i = 0; i < n; i++) pages[p + i] = (Page){i ? REST : kind, 0, 0, i ? i : n, h_.id};
+  for (int i = 0; i < n; i++) pages[p + i] = (Page){i ? REST : kind, .pages = i ? i : n, .owner = h_.id};
   next[p] = h_.owned;
   pthread_mutex_unlock(&page_mu);
   if (p + n > h_.end) h_.end = p + n;
@@ -252,7 +255,7 @@ static void release(uint32_t p, int n) {
   if (n > 1) {
     mmap(at(p), (int64_t)n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
     if (advice) madvise(at(p), (int64_t)n * PAGE, advice);
-  } else memset(at(p), 0, pages[p].kind == YOUNG ? pages[p].used : PAGE);  // a young page is zero past where it was bumped to
+  } else memset(at(p), 0, pages[p].used);  // no more, lest it take memory for what was never written
   memset(&refs[word(at(p)) / 64], 0, (int64_t)n * PAGE / 64);
   memset(&marks[cell(at(p)) / 64], 0, (int64_t)n * PAGE / 128);
   pthread_mutex_lock(&page_mu);
@@ -266,7 +269,7 @@ static char *promoted(int c) {
   uint32_t sz = classes[c].size;
   if (!h_.spare[c]) {
     uint32_t p = take(1, OLD);
-    pages[p].class = c;
+    pages[p].class = c, pages[p].used = PAGE;
     for (char *h = at(p); h + sz <= at(p + 1); h += sz) *(char **)h = h_.spare[c], h_.spare[c] = h;
   }
   char *h = h_.spare[c];
@@ -339,7 +342,7 @@ uint64_t bober_id(void *p) {
 __attribute__((noinline)) static void *trace(uintptr_t a, Page *g, uint32_t i) {
   if (g->kind == REST) i -= g->pages, g = &pages[i];
   char *p = heap + a, *h = slotAt(a, g, i);
-  if (g->kind != YOUNG && (h_.minor && !g->used || bit(marks, cell(h)))) return p;
+  if (g->kind != YOUNG && (h_.minor && !g->new || bit(marks, cell(h)))) return p;
   if (h_.verifying) fputs("internal error: gc: a young ref where a minor collection does not look\n", stderr), abort();
   intptr_t into = p - h;
   if (g->kind == YOUNG) {
@@ -369,7 +372,7 @@ static inline void *traced(void *p) {
   if (a >= (uintptr_t)h_.end * PAGE) return p;
   uint32_t i = a / PAGE;
   Page *g = &pages[i];
-  if (g->owner != h_.id || h_.minor && (g->kind == OLD || g->kind == BIG && !g->used)) return p;
+  if (g->owner != h_.id || h_.minor && (g->kind == OLD || g->kind == BIG && !g->new)) return p;
   return (void *)((uintptr_t)trace(a, g, i) + top);
 }
 
@@ -407,7 +410,7 @@ static void dirty(bool all) {
   for (uint32_t p = h_.owned; p; p = next[p]) {
     Page *g = &pages[p];
     // A new big one is traced whole if reached, and one of objects without refs has none.
-    if (g->kind == YOUNG || g->used || g->class >= CLASSES) continue;
+    if (g->kind == YOUNG || g->new || g->class >= CLASSES) continue;
     char *lo = at(p), *hi = at(p + (g->kind == BIG ? g->pages : 1)), *done = lo;
     const uint64_t *w = (const uint64_t *)(cards + ((lo - heap) >> CARD));
     if (all) scan(lo, hi);
@@ -579,14 +582,14 @@ static void collect(bool freezing) {
     if (g->kind == YOUNG) {
       *pp = next[p], release(p, 1);
       continue;
-    } else if (h_.minor && !(g->kind == BIG && g->used)) {
+    } else if (h_.minor && !(g->kind == BIG && g->new)) {
     } else if (g->kind == BIG) {
       int64_t size = (int64_t)g->pages * PAGE;
       if (!bit(marks, cell(at(p)))) {
         *pp = next[p], release(p, g->pages);
         continue;
       }
-      put(marks, cell(at(p)), 0), live += size, h_.olds += g->used ? size : 0, g->used = 0;
+      put(marks, cell(at(p)), 0), live += size, h_.olds += g->new ? size : 0, g->new = false;
     } else if (g->kind == OLD) {
       int64_t n = 0, size = classes[g->class].size;
       for (char *h = at(p); h + size <= at(p + 1); h += size) n += bit(marks, cell(h));
@@ -683,7 +686,9 @@ __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c
   char *h;
   if (size > SMALL) {
     uint32_t p = take((size + PAGE - 1) / PAGE, BIG);
-    pages[p].used = 1, pages[p].class = c, h = at(p);
+    int64_t rest = (int64_t)pages[p].pages * PAGE - size;
+    pages[p].new = true, pages[p].class = c, pages[p].used = size < PAGE ? size : PAGE, h = at(p);
+    h_.young += rest, h_.reserved += rest;  // it takes whole pages, which bober_reserve's callers do not count
   } else {
     Page *g = &pages[h_.bumped[c]];
     if (!h_.bumped[c] || g->used + classes[c].size > PAGE) {
