@@ -1,9 +1,10 @@
 //! Recursive descent with Pratt expressions, into a tree of constructs.
 
-import { comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash } from "../std/ascii"
-import { indexOf, partitionPoint, startsWith } from "../std/algo"
+import { comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash, star } from "../std/ascii"
+import { endsWith, indexOf, partitionPoint, startsWith } from "../std/algo"
 import * as hint from "../std/compiler/hint"
-import { Keyword, Kind, Lexer, Loc, SyntaxError, Tok, assigns, bom } from "./lex"
+import { max } from "../std/math"
+import { Keyword, Kind, Lexer, Loc, SyntaxError, Tok, assigns, bom, isIdentChar } from "./lex"
 import { Type } from "./type"
 
 /// A construct, entered at its keyword, operator or opening bracket, at the name of a typeParam, prop
@@ -72,6 +73,8 @@ export class Parser {
 	private imports = true
 	/// Where the last token taken ends.
 	private end = 0
+	/// Where a type was last to start, for errors.
+	private typeAt = -1
 	/// The syntax errors recovered from, if it is to recover, as for a language server: a statement, a class's or
 	/// interface's member or a top-level construct that starts its line and has one is left out, or kept if the error
 	/// only follows it, the parse going on at the next line indented less, or as much and not closing a bracket; a block
@@ -126,9 +129,9 @@ export class Parser {
 			}
 			at = if (at == c.loc.pos) c.loc.end() else -1
 			if (this.isDoc(i) && this.docs[i] < 0) {
-				report(c.loc, "a doc comment documents what follows it or the line it ends", true)
+				report(c.loc, "this `///` comment documents nothing; put it above a declaration, or write `//`", true)
 			} else if (at < 0 && startsWith(this.l.text(c), "//!")) {
-				report(c.loc, "a module doc comes before the first token", false)
+				report(c.loc, "a `//!` comment must be at the start of the file", false)
 			}
 		}
 	}
@@ -216,8 +219,10 @@ export class Parser {
 				n.parts!.push(this.listOf("object", "{", "}", this.alias))
 			} else if (this.peek().kind == "ident") {
 				n.parts!.push(this.expect("ident"))
-			} else {
+			} else if (this.peek().kind == "*") {
 				n.parts!.push(this.alias("*"))
+			} else {
+				throw this.fail(this.peek(), "a name, `{` or `*`")
 			}
 			this.skip("from")
 		}
@@ -259,6 +264,7 @@ export class Parser {
 				this.typeParams(n)
 				this.tags(n)
 				this.skip("=")
+				this.typeAt = this.peek().loc.pos
 				n.parts!.push(this.expr())
 				return n
 			case "class", "interface":
@@ -269,17 +275,50 @@ export class Parser {
 					n.parts!.push(this.expr())
 				}
 				this.tags(n)
+				if (this.peek().kind != "{") {
+					throw this.unopened(n.t.kind)
+				}
 				n.parts!.push(this.object("members"))
 				return n
 		}
-		throw fail(n.t, "a declaration")
+		throw this.undeclared(n.t, mods.length > 0)
+	}
+
+	/// The error where the { of a class, or interface, is not ahead.
+	private unopened(kind: Kind): SyntaxError @hint.Cold {
+		const t = this.peek("extends")
+		return if (t.kind == "extends" && kind == "class")
+				new SyntaxError(t.loc, "a class cannot extend another; embed it in the body: `{ ...Base }`")
+			else if (this.l.is(t, "implements"))
+				new SyntaxError(t.loc, "an interface `extends` others, not `implements`")
+			else if (t.kind == ",") new SyntaxError(t.loc, "write `A & B` for several interfaces, not `A, B`")
+			else this.fail(t, "`{`")
+	}
+
+	/// The error where t, a file's next token but for an export, starts no declaration.
+	private undeclared(t: Tok, exported: bool): SyntaxError @hint.Cold {
+		const k = t.kind
+		const next = this.word(t.loc.end())
+		const why = if (exported && k == "default") "there is no `export default`; export it by its name"
+			else if (k == "async" && next == "function")
+				"functions are not declared `async`; any call can be: `async f()`"
+			else if (k == "ident" && ["class", "const", "function", "interface", "let", "type"].includes(next))
+				`${this.text(t)} is not allowed before a declaration`
+			else if (exported) this.foreign(t)
+			else if (k == "import") "imports must come before all other declarations"
+			else if (k == "ident" || k == "string" || k == "(" || k == "[" || k == "{" || k instanceof Keyword)
+				this.foreign(t)
+					?? "only declarations are allowed at the top level; put statements in `function main() { ... }`"
+			else null
+		return if (why == null) this.fail(t, `a declaration${if (exported) " after `export`" else ""}`)
+			else new SyntaxError(t.loc, why)
 	}
 
 	private testBlock(outer: bool): Node {
 		const n = this.next("test")
 		const k = this.peek().kind
 		if (k != "string" && (outer || k != "template" && k != "templateHead")) {
-			throw fail(this.peek(), "a test name")
+			throw this.fail(this.peek(), "a test name in quotes")
 		}
 		n.parts!.push(this.primary())
 		n.parts!.push(this.block())
@@ -305,11 +344,14 @@ export class Parser {
 
 	private typeParams(n: Node) {
 		if (this.peek().kind != "[") {
+			if (this.peek().kind == "<") {
+				throw new SyntaxError(this.peek().loc, angled)
+			}
 			return
 		}
 		const ps = this.next("typeParams")
 		if (this.peek().kind == "]") {
-			throw fail(this.peek(), "a type parameter")
+			throw this.fail(this.peek(), "a type parameter")
 		}
 		this.list(ps, "]", this.typeParam)
 		n.parts!.push(ps)
@@ -325,6 +367,9 @@ export class Parser {
 	private param(arrow: bool): Node {
 		const n = new Node("param", this.peek())
 		const rest = this.eat("...")
+		if (arrow && (this.peek().kind == "{" || this.peek().kind == "[")) {
+			throw new SyntaxError(this.peek().loc, "an arrow function's parameter must be a name; take it apart inside")
+		}
 		const name = if (arrow) this.expect("ident") else this.pattern()
 		n.parts!.push(if (rest) new Node("unary", n.t, [name]) else name)
 		if (this.header && this.opt(n, ":")) {
@@ -365,7 +410,7 @@ export class Parser {
 			}
 			n.parts!.push(this.prop(kind == "members"))
 			if (this.peek().kind != "}" && !this.eat(",") && !this.eat(";") && !this.peek().nl) {
-				throw fail(this.peek(), ",")
+				throw this.unseparated(kind, n)
 			}
 			return true
 		}
@@ -373,6 +418,21 @@ export class Parser {
 		this.close(n)
 		this.shape = ""
 		return n
+	}
+
+	/// The error where nothing separates the last of n's parts from what follows it.
+	private unseparated(kind: Syntax, n: Node): SyntaxError @hint.Cold {
+		if (kind != "members") {
+			return this.fail(this.peek(), "`,` or `}`")
+		}
+		const before = n.parts![n.parts!.length - 1].t.loc
+		const text = this.src.slice(before.pos, before.end())
+		const t = this.peek()
+		const foreign = ["abstract", "async", "declare", "get", "override", "protected", "public", "set"].includes(text)
+		return if (foreign && before.end() == this.end && isKey(t.kind))
+				new SyntaxError(t.loc, `\`${text}\` is not allowed before a field or method`)
+			else if (t.kind == "<") new SyntaxError(t.loc, angled)
+			else this.fail(t, if (t.kind == "eof") "`}`" else "a new line or `;`")
 	}
 
 	/// Tags ([Classes and interfaces]), each a type after an @.
@@ -389,7 +449,7 @@ export class Parser {
 			n = this.next()
 		}
 		if (!isKey(n.t.kind)) {
-			throw fail(n.t, "a property")
+			throw this.fail(n.t, if (member) "a field or method" else "a property")
 		}
 		n.parts = mods
 		const k = this.peek().kind
@@ -399,6 +459,7 @@ export class Parser {
 		n.kind = "prop"
 		const value = this.opt(n, ":")
 		if (value) {
+			this.typeAt = if (member) this.peek().loc.pos else this.typeAt
 			n.parts!.push(this.arg())
 		}
 		if (member) {
@@ -406,7 +467,11 @@ export class Parser {
 		}
 		const init = this.optExpr(n, "=")
 		if (n.t.kind != "ident" && !value && !init) {
-			throw fail(n.t, "an identifier")
+			const name = `\`${this.l.text(n.t)}\``
+			const more = member && this.word(n.t.loc.end()) != ""
+			throw new SyntaxError(n.t.loc, if (more) `${name} is not allowed before a field or method`
+				else if (member) `the field ${name} needs a type or an initial value`
+				else `${name} cannot be a variable's name; write \`${this.l.text(n.t)}: ...\``)
 		}
 		return n
 	}
@@ -419,12 +484,14 @@ export class Parser {
 	private pattern(): Node {
 		const t = this.peek()
 		if (t.kind != "ident" && t.kind != "[" && t.kind != "{") {
-			throw fail(t, "a pattern")
+			throw this.fail(t, "a name")
 		}
 		const p = this.primary()
 		const bad = unpatterned(p)
 		if (bad != null) {
-			throw fail(bad, "a pattern")
+			throw if (bad.kind == "{" || bad.kind == "[") new SyntaxError(bad.loc, "this pattern names no variable")
+				else if (bad.kind == "ident") new SyntaxError(bad.loc, "a pattern holds only names: `{ a, b = 1 }`")
+				else this.fail(bad, "a name")
 		}
 		return p
 	}
@@ -439,7 +506,7 @@ export class Parser {
 	/// Takes the } that ends n, or if recovering, at the end of the file, ends n with it.
 	private close(n: Node) {
 		if (this.recovered != null && this.peek().kind == "eof") {
-			this.recovered!.push(fail(this.peek(), "}"))
+			this.recovered!.push(this.fail(this.peek(), "`}`"))
 			n.end = this.src.length - 1
 		} else {
 			n.end = this.want("}").loc.pos
@@ -517,13 +584,15 @@ export class Parser {
 	/// a = b = 1    a == 1    let b = a++    --a    { a, b } = c    // errors
 	/// ```
 	private simple(): Node {
+		const from = this.peek().loc.pos
 		const x = this.expr()
 		const shape = this.shape
 		const t = this.peek()
 		const assign = assigns(t.kind)
 		if (assign || !t.nl && (t.kind == "++" || t.kind == "--")) {
 			if (shape != "ident" && shape != "member" && shape != "index" && shape != "array") {
-				throw fail(t, "an assignable expression before it")
+				throw new SyntaxError(t.loc,
+					`cannot assign to ${this.since(from)}, only to a name, \`a.b\`, \`a[i]\` or \`[a, b]\``)
 			}
 			const n = this.next("assign", [x])
 			if (assign) {
@@ -532,9 +601,24 @@ export class Parser {
 			return n
 		}
 		if (shape != "call" && shape != "new" && shape != "await") {
-			throw fail(t, "a call, await or new before it")
+			throw this.inert(x, from)
 		}
 		return x
+	}
+
+	/// The error at the token ahead, after the expression x from from, which is no statement.
+	private inert(x: Node, from: i32): SyntaxError @hint.Cold {
+		const t = this.peek()
+		const ended = t.nl || t.kind == ";" || ends(t.kind)
+		const why = if (x.kind == "token" && !ended) this.foreign(x.t) else null
+		return new SyntaxError(t.loc, why
+			?? (if (ended && (x.t.kind == "async" || x.t.kind == "spawn"))
+					`a call with \`${x.t.kind}\` cannot be a statement; \`await\` it or keep its result`
+				else if (ended)
+					`${this.since(from)} cannot be a statement; only a call, an assignment, \`await\` or \`new\` can`
+				else if (x.t.kind == "ident" && this.l.is(t, "of"))
+					"a loop's variable needs `const` or `let`: `for (const x of xs)`"
+				else `unexpected ${this.text(t)} after ${this.since(from)}`))
 	}
 
 	private ifStmt(): Node {
@@ -558,6 +642,9 @@ export class Parser {
 		} else {
 			n.kind = "while"
 			n.parts!.push(init)
+			if (init.kind == "var" && init.parts!.length == 1 && this.peek().kind != ";") {
+				throw this.fail(this.peek(), "`of`")
+			}
 			this.skip(";")
 			n.parts!.push(this.expr())
 			this.skip(";")
@@ -586,7 +673,7 @@ export class Parser {
 		if (this.opt(n, "finally")) {
 			n.parts!.push(this.block())
 		} else if (!caught) {
-			throw fail(this.peek(), "catch or finally")
+			throw this.fail(this.peek(), "`catch` or `finally`")
 		}
 		return n
 	}
@@ -618,7 +705,7 @@ export class Parser {
 	private arm(isExpr: bool): Node {
 		const c = this.peek().kind
 		if (c != "case" && c != "default") {
-			throw fail(this.peek(), "case or default")
+			throw this.fail(this.peek(), "`case` or `default`")
 		}
 		const n = this.next("case")
 		if (c == "case") {
@@ -634,7 +721,10 @@ export class Parser {
 		}
 		const body = this.next("block")
 		if (ends(this.peek().kind)) {
-			throw fail(this.peek(), "a statement")
+			const k = this.peek().kind
+			throw if (k == "eof") this.fail(this.peek(), "a statement")
+				else new SyntaxError(this.peek().loc, `a case cannot be empty; ${if (k == "case")
+					"list several values as `case a, b:`" else "write `{}` to do nothing"}`)
 		}
 		this.stmts(body)
 		n.parts!.push(body)
@@ -664,7 +754,10 @@ export class Parser {
 			const n = this.next("ifExpr")
 			this.paren(n)
 			n.parts!.push(this.branch())
-			this.skip("else")
+			if (this.peek().kind != "else") {
+				throw new SyntaxError(this.peek().loc, "an `if` used as a value needs an `else`")
+			}
+			this.step()
 			n.parts!.push(this.branch())
 			this.shape = ""
 			return n
@@ -697,7 +790,7 @@ export class Parser {
 
 	private branch(): Node {
 		if (this.peek().kind == "{") {
-			throw fail(this.peek(), "an expression")
+			throw new SyntaxError(this.peek().loc, "an `if` used as a value takes no braces: `if (a) b else c`")
 		}
 		return this.expr()
 	}
@@ -744,9 +837,10 @@ export class Parser {
 				n.kind = "postfix"
 				return n
 		}
+		this.typeAt = this.peek().loc.pos
 		n.parts!.push(this.expr(Suffix))
 		if (this.shape == "unary" || this.shape == "await") {
-			throw fail(n.t, "a type without a unary operator")
+			throw new SyntaxError(n.t.loc, "an operator in the type after `as` needs parentheses")
 		}
 		this.shape = "as"
 		return n
@@ -778,13 +872,13 @@ export class Parser {
 				n.parts!.push(this.expr(Member))
 				if (!this.eat("(")) {
 					const at = Loc.at(n.t.loc.pos, this.end - n.t.loc.pos)
-					throw new SyntaxError(at, `new needs arguments: ${this.src.slice(at.pos, at.end())}()`)
+					throw new SyntaxError(at, `\`new\` needs parentheses: \`${this.src.slice(at.pos, at.end())}()\``)
 				}
 				this.list(n, ")", this.arg)
 				this.shape = "new"
 				return n
 		}
-		throw fail(t, "an expression")
+		throw this.fail(t, if (t.loc.pos == this.typeAt) "a type" else "an expression")
 	}
 
 	private template(): Node {
@@ -797,7 +891,7 @@ export class Parser {
 			const part = this.next()
 			k = part.t.kind
 			if (k != "templateMid" && k != "templateTail") {
-				throw fail(part.t, "}")
+				throw this.fail(part.t, "`}`")
 			}
 			n.parts!.push(part)
 		}
@@ -826,8 +920,8 @@ export class Parser {
 		}
 		if (bare && this.peek().kind != ")") {
 			n.parts!.push(this.paramAt(x))
-			if (this.peek().kind != ")") {
-				this.skip(",")
+			if (this.peek().kind != ")" && !this.eat(",")) {
+				throw this.fail(this.peek(), "`,` or `)`")
 			}
 			this.list(n, ")", () => this.param(true))
 			return this.arrow(n)
@@ -901,7 +995,7 @@ export class Parser {
 		while (this.peek().kind != close) {
 			n.parts!.push(item())
 			if (this.peek().kind != close && !this.eat(",")) {
-				throw fail(this.peek(), ",")
+				throw this.fail(this.peek(), `\`,\` or \`${close}\``)
 			}
 		}
 		n.end = this.peek().loc.pos
@@ -942,7 +1036,10 @@ export class Parser {
 	private term() {
 		const t = this.peek()
 		if (!t.nl && t.kind != "}" && t.kind != "eof") {
-			this.skip(";")
+			if (t.kind != ";") {
+				throw this.fail(t, "a new line or `;`")
+			}
+			this.step()
 		}
 	}
 
@@ -950,6 +1047,7 @@ export class Parser {
 	private optExpr(n: Node, kind: Kind): bool {
 		const ok = this.opt(n, kind)
 		if (ok) {
+			this.typeAt = if (kind == "=") -1 else this.peek().loc.pos
 			n.parts!.push(this.expr())
 		}
 		return ok
@@ -976,7 +1074,8 @@ export class Parser {
 	private want(kind: Kind): Tok {
 		const t = this.peek(kind)
 		if (t.kind != kind) {
-			throw fail(t, kind)
+			throw this.fail(t, if (kind == "ident") "a name" else if (kind == "string") "a module's path in quotes"
+				else `\`${kind}\``)
 		}
 		return t
 	}
@@ -992,7 +1091,76 @@ export class Parser {
 		this.want(kind)
 		return this.next(syntax)
 	}
+
+	/// The error at t, where want was expected.
+	private fail(t: Tok, want: string): SyntaxError @hint.Cold {
+		const k = t.kind
+		const at = t.loc.pos
+		const before = this.src.slice(max(0, at - 2), at)
+		const value = want == "an expression" || want == "a type"
+		const why = if (k == "/" && this.src.at(at + 1) == star
+				|| at > 0 && this.src[at - 1] == slash && this.src.at(at) == star)
+				"there is no `/* */`; start each line of a comment with `//`"
+			else if (k == "=" && (before == "==" || before == "!=")) `there is no \`${before}=\`; write \`${before}\``
+			else if ((k == "++" || k == "--") && isIdentChar(this.src.at(t.loc.end()) ?? 0))
+				`there is no \`${k}x\`; write \`x${k}\`, as a statement of its own`
+			else if (k == "=" && endsWith(want, "`)`")) "`=` cannot be used in an expression; write `==` to compare"
+			else if ((k == "++" || k == "--" || assigns(k)) && startsWith(want, "a new line"))
+				`\`${k}\` cannot be used in an expression`
+			else if (value && k == "function") "there are no `function` expressions; write `(x) => ...`"
+			else if (value && k == "if") "an `if` here needs parentheses: `(if (a) b else c)`"
+			else if (want == "a type" && k == "|") "a type cannot start with `|`; leave it out"
+			else if (!value && k == "=>" && want != "`{`") "expected parameters before `=>`, e.g. `(a, b: i32) => a`"
+			else null
+		const got = `${if (want == "a name" && k instanceof Keyword) "the keyword " else ""}${this.text(t)}`
+		return new SyntaxError(t.loc, why ?? `expected ${want}, got ${got}`)
+	}
+
+	/// What to write for t, a word of TypeScript bober has not, if another word follows it, else null.
+	private foreign(t: Tok): string | null @hint.Cold {
+		if (this.word(t.loc.end()) == "") {
+			return null
+		}
+		return switch (this.l.text(t)) {
+			case "var": "there is no `var`; write `let` or `const`"
+			case "enum": "there is no `enum`; write a union of literals, e.g. `type Color = \"red\" | \"green\"`"
+			default: null
+		}
+	}
+
+	/// The word after pos on its line, "" if none.
+	private word(pos: i32): string {
+		let i = pos
+		while (i < this.src.length && isBlank(this.src[i])) {
+			i++
+		}
+		const from = i
+		while (i < this.src.length && isIdentChar(this.src[i])) {
+			i++
+		}
+		return this.src.slice(from, i)
+	}
+
+	/// What is written at t, for an error.
+	private text(t: Tok): string {
+		const s = this.l.text(t)
+		return switch (t.kind) {
+			case "eof": "end of file"
+			case "int", "float": s
+			case "string": if (s.length > 30) "a string" else s
+			case "template", "templateHead": "a template string"
+			default: `\`${s}\``
+		}
+	}
+
+	/// The expression from pos to the last token taken, for an error.
+	private since(pos: i32): string {
+		const s = this.src.slice(pos, this.end)
+		return if (s.length > 40 || indexOf(s, "\n") >= 0 || indexOf(s, "`") >= 0) "this expression" else `\`${s}\``
+	}
 }
+
+const angled = "type parameters go in `[]`, not `<>`: `f[T]`"
 
 function isKey(k: Kind): bool { return k == "ident" || k == "string" || k == "int" || k instanceof Keyword }
 function ends(k: Kind): bool { return k == "}" || k == "case" || k == "default" || k == "eof" }
@@ -1062,8 +1230,6 @@ function element(e: Node, array: bool): Node {
 	}
 	return if (!array && e.kind == "prop" && e.parts!.length > 1 && e.parts![0].t.kind == ":") e.parts![1] else e
 }
-
-function fail(t: Tok, want: string): SyntaxError @hint.Cold { return new SyntaxError(t.loc, `expected ${want}, got ${t.kind}`) }
 
 /// Where the token after pos starts, after blanks, line ends and comments.
 function ahead(src: string, pos: i32): i32 {
