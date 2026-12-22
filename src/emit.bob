@@ -3839,14 +3839,12 @@ class Emitter {
 		const m = mnemonic(o)
 		const eqs = o == op.Eq || o == op.Ne
 		let r: Value = 0
-		if (k == kind.FixedArray) {
-			// The checker lets none through but a field equal compares in an assert ([Tests and assertions]).
-			throw new CompileError(`emit: ${showType(this.p, t)} is not comparable`)
-		}
 		if (k == kind.Null) {
 			r = this.bool(o != op.Ne)
-		} else if (k == kind.String && eqs || k == kind.Union && !this.thin(t)) {
-			r = if (k == kind.String) this.strEq(x, y) else if (!this.strOrNull(t)) this.unionEq(x, y, t)
+		} else if (k == kind.String && eqs || k == kind.FixedArray || k == kind.Union && !this.thin(t)) {
+			r = if (k == kind.String) this.strEq(x, y)
+				else if (k == kind.FixedArray) this.fixedEq(x, y, t)
+				else if (!this.strOrNull(t)) this.unionEq(x, y, t)
 				else if (a.t == kind.Null || b.t == kind.Null) this.none({ v: if (a.t == kind.Null) y else x, t: t })
 				else this.strOrNullEq({ v: x, t: t }, { v: y, t: t })
 			if (o == op.Ne) {
@@ -3880,13 +3878,40 @@ class Emitter {
 		return this.ir().load(this.i1, r, false)
 	}
 
+	/// Whether T[n]s x and y of type t hold equal elements, each compared as Eq compares it.
+	private fixedEq(x: Value, y: Value, t: i32): Value {
+		const e = this.elem(t)
+		const r = this.slot(this.i1)
+		const i = this.slot(this.i64)
+		this.ir().store(this.bool(true), r, false)
+		this.ir().store(this.i64Const(0), i, false)
+		const loop = this.label()
+		const body = this.label()
+		const done = this.label()
+		this.jump(loop)
+		this.start(loop)
+		const k = this.ir().load(this.i64, i, false)
+		const more = this.ir().icmp("slt", k, this.length(t))
+		this.condBr(this.ir().binary("and", more, this.ir().load(this.i1, r, false)), body, done)
+		this.start(body)
+		for (const a of [x, y]) {
+			this.push(this.read(this.at(a, e, k), e), this.own(e))
+		}
+		this.compare(op.Eq)
+		this.ir().store(this.pop().v, r, false)
+		this.ir().store(this.ir().binary("add", k, this.i64Const(1)), i, false)
+		this.jump(loop)
+		this.start(done)
+		return this.ir().load(this.i1, r, false)
+	}
+
 	/// Whether strOrNull x and y are both null or equal strings, compared with their tags taken off, null's "".
 	private strOrNullEq(x: V, y: V): Value {
 		const bare = (s: V) => this.moved(s.v, this.ir().select(this.none(s), this.i64Const(0), this.i64Const(-strTag)))
 		return this.ir().binary("and", this.ir().icmp("eq", this.none(x), this.none(y)), this.strEq(bare(x), bare(y)))
 	}
 
-	/// Whether unions x and y hold one value: one tag, and one string or float by value, else the same bits and ref.
+	/// Whether unions x and y hold one value: one tag, and one string, float or T[n] by value, else the same bits and ref.
 	private unionEq(x: Value, y: Value, t: i32): Value {
 		const ta = this.tagOf(x)
 		const same = this.ir().icmp("eq", ta, this.tagOf(y))
@@ -3901,18 +3926,28 @@ class Emitter {
 				plain = this.ir().select(this.ir().binary("and", same, this.tagIn(ta, alike(f))), v, plain)
 			}
 		}
-		if (alike(kind.String).length == 0) {
+		const strings = alike(kind.String)
+		const fixed = if (t == this.any) [] else this.p.members(t).filter(m => this.kindOf(m) == kind.FixedArray)
+		if (strings.length == 0 && fixed.length == 0) {
 			return plain
 		}
 		const r = this.slot(this.i1)
 		this.ir().store(plain, r, false)
-		const yes = this.label()
-		const join = this.label()
-		this.condBr(this.ir().binary("and", same, this.tagIn(ta, alike(kind.String))), yes, join)
-		this.start(yes)
-		this.ir().store(this.strEq(this.unbits(x, kind.String), this.unbits(y, kind.String)), r, false)
-		this.jump(join)
-		this.start(join)
+		const when = (ms: i32[], eq: () => Value) => {
+			const yes = this.label()
+			const join = this.label()
+			this.condBr(this.ir().binary("and", same, this.tagIn(ta, ms)), yes, join)
+			this.start(yes)
+			this.ir().store(eq(), r, false)
+			this.jump(join)
+			this.start(join)
+		}
+		if (strings.length > 0) {
+			when(strings, () => this.strEq(this.unbits(x, kind.String), this.unbits(y, kind.String)))
+		}
+		for (const m of fixed) {
+			when([m], () => this.fixedEq(this.unbits(x, m), this.unbits(y, m), m))
+		}
 		return this.ir().load(this.i1, r, false)
 	}
 
