@@ -129,12 +129,13 @@ static Fiber *take(void) {
 static void next(void) {
   bober_signals_deliver();
   if (fb.hosted) {
-    if (fb.running == &fb.first) bober_trap("the host fiber cannot park", 0, -1);
+    if (fb.running == &fb.first)
+      bober_trap("code the host's event loop calls cannot wait; start it with `async`", 0, -1);
     to(&fb.first);
     return;
   }
   while (!fb.n)
-    if (!bober_io_wait()) bober_trap("every fiber is parked", 0, -1);
+    if (!bober_io_wait()) bober_trap("deadlock: every fiber is waiting and nothing can wake one", 0, -1);
   Fiber *f = take();
   if (f != fb.running) to(f);
 }
@@ -202,14 +203,17 @@ void bober_yield(int8_t nice) {
 
 /// Traps unless the running fiber is the first, hosting.
 static void hosting(void) {
-  if (!fb.hosted || fb.running != &fb.first) bober_trap("expected the active host fiber", 0, -1);
+  if (!fb.hosted || fb.running != &fb.first)
+    bober_trap("bober_host_* functions work only on the fiber that called bober_host_open", 0, -1);
 }
 
 int bober_host_open(void) {
-  if (fb.hosted || fb.running != &fb.first) bober_trap("only the first fiber can open a single host loop", 0, -1);
-  if (__atomic_load_n(&bober_logical, __ATOMIC_RELAXED) >= 0) bober_trap("a host loop requires real time", 0, -1);
+  if (fb.hosted || fb.running != &fb.first)
+    bober_trap("bober_host_open was called twice, or inside an `async` call", 0, -1);
+  if (__atomic_load_n(&bober_logical, __ATOMIC_RELAXED) >= 0)
+    bober_trap("bober_host_open does not work in tests, whose time is simulated", 0, -1);
   int queue = bober_io_queue();
-  if (queue < 0) bober_trap("cannot create the host event queue", 0, -1);
+  if (queue < 0) bober_trap("bober_host_open cannot create an event queue", 0, -1);
   fb.hosted = 1;
   return queue;
 }

@@ -155,7 +155,7 @@ static void begin(uint32_t id, void **at) {
 /// walk of frames stops at, where the app's own frames start; what the bottom was, which bober_call_out takes. Traps
 /// on a thread that runs no Bober, whose heap is none.
 void **bober_call_in(void) {
-  if (!h_.lets) bober_trap("a call into Bober on a thread that runs no Bober, not the one of bober_init", 0, -1);
+  if (!h_.lets) bober_trap("Bober was called on a thread other than the one that called bober_init", 0, -1);
   void **was = h_.bottom;
   if (!was) h_.bottom = *(void ***)__builtin_frame_address(0);
   return was;
@@ -182,12 +182,13 @@ void bober_gc_start(void **at) {
     classOf[n] = c;
   }
   int64_t n = bober_heap_size;
-  if (n % PAGE || n > (int64_t)PAGES * PAGE) fputs("gc: bober_heap_size not pages, or over 64 GiB\n", stderr), abort();
+  if (n % PAGE || n > (int64_t)PAGES * PAGE)
+    fputs("gc: bober_heap_size is not a multiple of the page size, or over 64 GiB\n", stderr), abort();
   cards = mmap(0, CARDS + n + n / 64 + n / 128, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (cards == MAP_FAILED) fputs("out of memory\n", stderr), exit(1);
   heap = (char *)cards + CARDS;
   // Above 4 GiB, so that a number below 2^32 a packed union holds in its refs' word is no ref ([Unions]).
-  if ((uintptr_t)heap >> 32 == 0) fputs("gc: the heap below 4 GiB\n", stderr), abort();
+  if ((uintptr_t)heap >> 32 == 0) fputs("gc: the system placed the heap below 4 GiB\n", stderr), abort();
   refs = (uint64_t *)(heap + n), marks = refs + n / 512;
   for (const Let *l = bober_lets; l < bober_lets_end; l++)
     if (l->offset) *l->offset = lets_size, lets_size += (l->size + 15) & ~15;
@@ -338,7 +339,7 @@ __attribute__((noinline)) static void *trace(uintptr_t a, Page *g, uint32_t i) {
   if (g->kind == REST) i -= g->pages, g = &pages[i];
   char *p = heap + a, *h = slotAt(a, g, i);
   if (g->kind != YOUNG && (h_.minor && !g->used || bit(marks, cell(h)))) return p;
-  if (h_.verifying) fputs("gc: a young ref where a minor collection does not look\n", stderr), abort();
+  if (h_.verifying) fputs("internal error: gc: a young ref where a minor collection does not look\n", stderr), abort();
   intptr_t into = p - h;
   if (g->kind == YOUNG) {
     if (bit(marks, cell(h))) return *(char **)h + into;
@@ -525,7 +526,7 @@ static char *sp(struct Fn *f, void **fp) {
     // The step to a caller libunwind does not know, as main's in the C library, ends the stack (0) but is taken; this
     // frame it must know.
     if (unw_get_proc_info(&u, &info) || unw_step(&u) < 0)
-      fputs("collect: a frame libunwind does not know\n", stderr), abort();
+      fputs("internal error: gc: a stack frame libunwind does not know\n", stderr), abort();
     unw_get_reg(&u, UNW_REG_SP, &top);
     f->below = (char *)*fp - ((char *)top - f->size);
   }
@@ -539,7 +540,7 @@ static char *sp(struct Fn *f, void **fp) {
 /// or a frame's address, which do not move.
 static void **spilled(struct Fn *f, void **fp, const Location *l) {
   if (l->type == 1 || (l->type == 3 && l->reg != FP && l->reg != SP))
-    fputs("collect: a ref in a register\n", stderr), abort();
+    fputs("internal error: gc: a ref in a register\n", stderr), abort();
   if (l->type != 3) return 0;
   return (void **)((l->reg == FP ? (char *)*fp : sp(f, fp)) + l->offset);
 }

@@ -145,6 +145,13 @@ _Noreturn void bober_trap(const char *what, const char *file, int32_t at) {
   exit(1);
 }
 
+/// Traps as a call of the system, which what says could not be done, failed.
+_Noreturn static void failed(const char *what) {
+  char s[256];
+  snprintf(s, sizeof s, "%s: %s", what, strerror(errno));
+  bober_trap(s, 0, -1);
+}
+
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
 /// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
 /// would have without.
@@ -163,7 +170,7 @@ static void fault(int sig, siginfo_t *info, void *c) {
   bool constant = sig == SIGSEGV && info->si_code == SEGV_ACCERR;
 #endif
   if (bober_frozen((void *)at) || constant && !overflow) {  // a T[n] const's elements are read-only data
-    const char *what = "trap: cannot write frozen value";
+    const char *what = "trap: cannot change the data of a top-level `const`; it is read-only";
     size_t n = strlen(what);
     memcpy(msg, what, n + 1);
     if (trap_jmp) siglongjmp(*trap_jmp, 1);
@@ -285,7 +292,7 @@ static const int64_t *filter(const uint8_t *types, uint8_t encoding, int64_t ind
     memcpy(&offset, slot, width);
     if (width == 4) offset = (int32_t)offset;
     if (offset) address = (uintptr_t)slot + offset;
-  } else bober_trap("unknown exception type encoding", "rt.c", -1);
+  } else bober_trap("internal error: unknown encoding of an exception's type", "rt.c", -1);
   if (address && (encoding & 0x80)) memcpy(&address, (const void *)address, sizeof address);
   return (const int64_t *)address;
 }
@@ -295,7 +302,8 @@ _Unwind_Reason_Code bober_personality(int version, _Unwind_Action actions, uint6
   const uint8_t *p = (const uint8_t *)_Unwind_GetLanguageSpecificData(ctx);
   if (!p || memcmp(&e->exception_class, "bober\0\0\0", 8)) return _URC_CONTINUE_UNWIND;
   uintptr_t start = _Unwind_GetRegionStart(ctx), ip = _Unwind_GetIP(ctx) - 1;
-  if (*p++ != 0xff) bober_trap("landing pads not relative to the function", "rt.c", -1);  // LLVM split the function
+  if (*p++ != 0xff)  // LLVM split the function
+    bober_trap("internal error: landing pads not relative to the function", "rt.c", -1);
   uint8_t encoding = *p++;
   const uint8_t *types = 0;
   if (encoding != 0xff) {
@@ -354,7 +362,7 @@ static int jobs, limit, slot = -1;
 static int pool(int *fd, int n) {
   if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN) - !getenv("CI");
   FILE *f = tmpfile();
-  if (!f || (*fd = dup(fileno(f))) < 0) bober_trap("cannot make the pool of test processes", 0, -1);
+  if (!f || (*fd = dup(fileno(f))) < 0) failed("cannot create a temporary file for the tests");
   fclose(f);
   return n > 0 ? n : 1;
 }
@@ -375,7 +383,7 @@ static bool available(bool take) {
     while ((r = fcntl(jobs, take ? F_SETLK : F_GETLK, &l)) < 0 && errno == EINTR) {}
     if (r < 0) {
       if (take && (errno == EAGAIN || errno == EACCES)) continue;
-      bober_trap("cannot lock a test job", 0, -1);
+      failed("cannot lock the tests' temporary file");
     }
     if (take) slot = i;
     if (take || l.l_type == F_UNLCK) return true;
@@ -397,7 +405,7 @@ void *bober_caught(void) { return &caught->tag; }
 
 void bober_start(int argc, char **argv, int32_t tested) {
   static bool started;
-  if (started) bober_trap("bober_init called twice", 0, -1);
+  if (started) bober_trap("bober_init was called twice", 0, -1);
   started = in_init = true;
   bober_gc_start(*(void ***)__builtin_frame_address(0));  // the frame pointer of the entry, which calls this
   bober_fibers_init();
@@ -530,9 +538,9 @@ int32_t bober_claim(void) {
     int64_t now = t.tv_sec * 1000000000 + t.tv_nsec;
     if (now - last < 1000000 && n < 1 << 16) n *= 2;
     last = now;
-    if (recv(claimed[0], &from, sizeof from, 0) < 0) bober_trap("cannot claim a subtest", 0, -1);
+    if (recv(claimed[0], &from, sizeof from, 0) < 0) failed("cannot share subtests between processes");
     to = from + n;
-    if (send(claimed[1], &to, sizeof to, 0) < 0) bober_trap("cannot claim a subtest", 0, -1);
+    if (send(claimed[1], &to, sizeof to, 0) < 0) failed("cannot share subtests between processes");
   }
   return i >= from;
 }
@@ -618,11 +626,11 @@ static void spawn(Child *c) {
   static int n;  // directories so far
   if (tmp) snprintf(bober_tmp, PATH_MAX, "%s/%d", tmp, ++n), mkdir(bober_tmp, 0777);
   c->out = tmpfile(), c->res = tmpfile();
-  if (!c->out || !c->res) bober_trap("cannot make a test's files", 0, -1);
+  if (!c->out || !c->res) failed("cannot create temporary files for a test");
   fflush(0);
   // Wait for this child's lock (or exit) before considering another fork for the same free slot.
   int ready[2];
-  if (pipe(ready) || (c->pid = fork()) < 0) bober_trap("cannot fork a test", 0, -1);
+  if (pipe(ready) || (c->pid = fork()) < 0) failed("cannot start a process for a test");
   if (c->pid) {
     close(ready[1]);
     char ch;
@@ -637,7 +645,7 @@ static void spawn(Child *c) {
   seed = STONEWALL, testFile = c->file, testAt = -1, bober_nreads = 0, alone = c->alone;
   all.n = sent = 0, all.failed = false;  // reap's, of tests before or of a test run again
   if (socketpair(AF_UNIX, SOCK_DGRAM, 0, claimed) || send(claimed[1], &(long){0}, sizeof(long), 0) < 0)
-    bober_trap("cannot share a test's subtests", 0, -1);
+    failed("cannot share subtests between processes");
   altStack();
   cap = saved[1] = fileno(c->out), saved[0] = fileno(c->res);
   dup2(cap, 1), dup2(cap, 2);
@@ -673,7 +681,7 @@ static bool reap(bool wait) {
   pid_t pid;
   while ((pid = waitpid(-1, &status, wait ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
   if (!pid) return false;
-  if (pid < 0) bober_trap("cannot wait for a test", 0, -1);
+  if (pid < 0) failed("cannot wait for the process of a test");
   Child *c = children;
   while (c < children + nchildren && c->pid != pid) c++;
   if (c == children + nchildren) return true;  // a process started in initialization, with no test job
@@ -688,7 +696,7 @@ static bool reap(bool wait) {
     all.failed |= WEXITSTATUS(status) != 0;
   } else {
     char how[32];
-    snprintf(how, sizeof how, WIFEXITED(status) ? "exit %d" : "signal %d",
+    snprintf(how, sizeof how, WIFEXITED(status) ? "exit %d" : "killed by signal %d",
              WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
     key(&c->entry, c->name), raw(&c->entry, "\""), tail(&c->entry, fileno(c->out), 0);
     raw(&c->entry, how), raw(&c->entry, "\""), raw(&c->reads, "null"), all.failed = true;
@@ -709,7 +717,7 @@ void bober_test(const char *name, const char *file, void (*f)(void)) {
     if (slot >= 0) {  // initialization is over; each test takes its own job
       struct flock l = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = slot, .l_len = 1};
       while (fcntl(jobs, F_SETLK, &l)) {
-        if (errno != EINTR) bober_trap("cannot release a test job", 0, -1);
+        if (errno != EINTR) failed("cannot unlock the tests' temporary file");
       }
       slot = -1;
     }
@@ -981,7 +989,7 @@ static void *isolate_main(void *arg) {
     bober_gc_set_roots(0, 0);
     if (r) out = (SpawnVal){err.u, 0, -1};
     if (!bober_export(out.u, out.layout, out.size, &s->result.copy))
-      bober_trap("value cannot cross isolates", err.file, err.at);
+      bober_trap("value cannot be passed to another isolate", err.file, err.at);
     s->result.u = out.u, s->err_file = err.file, s->err_at = err.at, s->err_show = err.show;
     status = r ? 2 : 1;
   }
@@ -1048,7 +1056,7 @@ static int launch(Spawn *s) {
 
 uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs, const char *file,
                            int32_t at) {
-  if (in_init) bober_trap("spawn before main", file, at);
+  if (in_init) bober_trap("cannot `spawn` before `main` starts", file, at);
   Spawn *s = calloc(1, sizeof *s);
   if (!s) bober_trap("out of memory", file, at);
   s->fn = (SpawnEntry)fn, s->nargs = nargs;
@@ -1060,12 +1068,12 @@ uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int
       if (!s->given[i]) continue;
       if (!bober_export(v[i].u, v[i].layout, v[i].size, &s->args[i].copy)) {
         free_spawn(s);
-        bober_trap("value cannot cross isolates", file, at);
+        bober_trap("value cannot be passed to another isolate", file, at);
       }
       s->args[i].u = v[i].u;
     }
   }
-  if (launch(s)) free_spawn(s), bober_trap("cannot start isolate", file, at);
+  if (launch(s)) free_spawn(s), bober_trap("cannot start an isolate: too many threads or open files", file, at);
   return (uint64_t)(uintptr_t)s;
 }
 

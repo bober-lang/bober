@@ -75,17 +75,17 @@ void bober_taint(void) { taint(FOREIGN); }
 
 const char *bober_taint_reason(int why) {
   switch (why) {
-  case FOREIGN: return "called C without @Deterministic";
-  case PATH_UNKNOWN: return "could not track a file path";
-  case WRITE_OUTSIDE: return "write outside temporary directory";
-  case SPECIAL_FILE: return "opened a non-regular or untracked file";
-  case READ_STDIN: return "read stdin";
-  case METADATA: return "read file metadata outside temporary directory";
-  case LIST: return "listed a directory outside temporary directory";
-  case EXE: return "queried executable path";
-  case SOCKET_IO: return "used a host socket";
+  case FOREIGN: return "called C imported without `@Deterministic`, or awaited an isolate that trapped";
+  case PATH_UNKNOWN: return "used a file whose path could not be determined";
+  case WRITE_OUTSIDE: return "wrote outside its temporary directory";
+  case SPECIAL_FILE: return "opened something that is not a regular file";
+  case READ_STDIN: return "read standard input";
+  case METADATA: return "read a file's metadata outside its temporary directory";
+  case LIST: return "listed a directory outside its temporary directory";
+  case EXE: return "asked for the path of its own executable";
+  case SOCKET_IO: return "used a socket of the operating system";
   case PROCESS: return "started an external process";
-  default: return "untracked external operation";
+  default: return "did something bober does not track";
   }
 }
 
@@ -248,7 +248,7 @@ static bool drain_wake(void) {
 static void kernel_events(long ms) {
   bober_event e[256];
   int n = bober_os_wait(io.q, e, 256, ms);
-  if (n < 0) perror("waiting for events"), exit(1);
+  if (n < 0) perror("cannot wait for I/O"), exit(1);
   for (int i = 0; i < n; i++) {
     int id = e[i].id;
     if (e[i].what == ENDED) check_children(id);
@@ -382,7 +382,7 @@ void bober_io_forked(void) {
   io.wake[0] = io.wake[1] = -1, io.q = bober_os_queue();
   for (long i = 0; i < io.nfds; i++)
     if (io.fds[i].watched) watch(i, ADD);
-  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("pipe"), exit(1);
+  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("cannot create a pipe"), exit(1);
   if (io.jobs) {
     for (Job *j = io.jobs; j; j = j->next)
       if (!j->done) j->result = -ECANCELED, j->done = true;
@@ -743,7 +743,7 @@ static void expire(void) {
 /// fiber, which leaves fewer than before waiting, unless a spawn ended since it looked: 0 if it was stalled with no
 /// fiber ready.
 static int idle(long until, long before) {
-  if (bober_io_wake_fd() < 0) perror("pipe"), exit(1);
+  if (bober_io_wake_fd() < 0) perror("cannot create a pipe"), exit(1);
   pthread_mutex_lock(&test_mu);
   if ((io.idle = !drain_wake())) {
     io.until = until, io.next = idlers, idlers = &io;
@@ -891,7 +891,7 @@ int32_t bober_signals_next(uint64_t h) {
   Sub *s = sub(h);
   uint32_t p = s ? __atomic_load_n(&s->pending, __ATOMIC_SEQ_CST) : 0;
   if (s && !p) {
-    if (s->fiber) bober_trap("two fibers wait on one subscription to signals", 0, -1);
+    if (s->fiber) bober_trap("two fibers wait for signals of one subscription", 0, -1);
     s->fiber = bober_self(), io.waiting++;
     bober_park();
     if ((s = sub(h)) && s->fiber) s->fiber = 0, io.waiting--;  // woken otherwise

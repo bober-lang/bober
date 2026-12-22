@@ -213,7 +213,7 @@ const next = () => {
 		expire()
 	}
 	const f = ready.shift()
-	if (!f) trap("every fiber is parked", null, -1)
+	if (!f) trap("deadlock: every fiber is waiting and nothing can wake one", null, -1)
 	f.queued = false
 	running = f
 	f.resume()
@@ -314,7 +314,9 @@ const host = {
 }
 
 const target = js ? "JavaScript" : "WebAssembly"
-const imports = new Proxy(host, { get: (h, name) => h[name] ?? (() => trap(`${String(name)}: not on ${target}`, null, -1)) })
+const imports = new Proxy(host, {
+	get: (h, name) => h[name] ?? (() => trap(`\`${String(name)}\` is not available on ${target}`, null, -1)),
+})
 if (js) {
 	call = async f => f()
 	const mod = await import(pathToFileURL(resolve(file)).href)
