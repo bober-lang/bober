@@ -26,7 +26,7 @@
 //! BOBER_GC_VERIFY=1 checks after each minor's trace that no old object or fiber left still holds a ref to a young
 //! object, as one that a missed barrier hides would.
 
-#include "rt.h"
+#include "os/os.h"
 #include <libunwind.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -111,25 +111,7 @@ typedef struct {
 } Heap;
 static _Thread_local Heap h_;
 
-/// A USDT probe bober:name of an int64_t, which perf and bpftrace can attach to: a nop until they do. Its ELF note says
-/// where the nop is and in which register the value. perf finds the nop's file offset by that of .stapsdt.base, so
-/// this is kept in the code's segment.
-#ifdef __ELF__
-__asm__(".pushsection .stapsdt.base, \"axR\", \"progbits\"\n_.stapsdt.base: .space 1\n.popsection");
-#define PROBE(name, v)                                            \
-  __asm__ volatile("990: nop\n"                                   \
-                   ".pushsection .note.stapsdt, \"\", \"note\"\n" \
-                   ".balign 4\n"                                  \
-                   ".4byte 992f - 991f, 994f - 993f, 3\n"         \
-                   "991: .asciz \"stapsdt\"\n"                    \
-                   "992: .balign 4\n"                             \
-                   "993: .8byte 990b, _.stapsdt.base, 0\n"        \
-                   ".asciz \"bober\", \"" #name "\", \"-8@%0\"\n"  \
-                   "994: .balign 4\n"                             \
-                   ".popsection" ::"r"((int64_t)(v)))
-#else
-#define PROBE(name, v)
-#endif
+PROBES
 
 static char *at(uint32_t page) { return heap + (int64_t)page * PAGE; }
 /// The index of the word at p in refs, and of the 16 bytes at p in marks.
@@ -458,15 +440,6 @@ typedef struct { uint8_t type, reserved; uint16_t size, reg, reserved2; int32_t 
 typedef struct { uint64_t id; uint32_t offset; uint16_t reserved, locations; Location at[]; } Record;
 
 BOBER_SECTION(const uint8_t *const, bober_stackmaps);
-#if defined(__APPLE__) || defined(_WIN32)
-#define IMAGE 0
-#else
-/// The image's first byte, which src/link writes LLVM's stack maps' addresses as offsets from (Format.maps); 0 where
-/// lld links, as it rebases them.
-extern const char bober_image[] __attribute__((weak));
-#define IMAGE ((uintptr_t)bober_image)
-#endif
-
 /// Calls visit with the frame pointer of where each fiber but the running one parked: those that ran since the last
 /// collection, or, if all, every one (src/fiber.c).
 void bober_parked(void (*visit)(void **), int all);

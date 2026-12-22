@@ -11,9 +11,7 @@
 //! In hosted mode the first fiber runs the host loop, never parks and stays out of the ready heap. Each suspension or
 //! completion returns to it, even when a nested async call started the running fiber. Its parent stays ready.
 
-#ifndef BOBER_ARCH
-#include "rt.h"
-#endif
+#include "os/os.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -58,12 +56,6 @@ static void off(Fiber *f) { f->link.prev->next = f->link.next, f->link.next->pre
 
 /// Puts f first on list l.
 static void onto(Fiber *f, Link *l) { f->link = (Link){l, l->next}, l->next->prev = &f->link, l->next = &f->link; }
-
-#if defined(__APPLE__)
-#define SYM(s) "_" #s
-#else
-#define SYM(s) #s
-#endif
 
 /// Saves the callee-saved registers and the stack pointer in *from, and resumes the fiber whose stack pointer is to.
 void bober_switch(void **from, void *to);

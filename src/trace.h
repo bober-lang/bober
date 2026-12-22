@@ -1,13 +1,5 @@
 #include <sys/mman.h>
-#if defined(__APPLE__)
-#include <dlfcn.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <mach-o/nlist.h>
-#elif defined(__ELF__)
-#include <elf.h>
-extern const char bober_image[] __attribute__((weak));
-#endif
+#include "os/os.h"
 
 static int trace_image = -1;
 
@@ -47,100 +39,18 @@ static Trace *capture_trace(uintptr_t boundary) {
   return trace;
 }
 
-typedef struct { const uint8_t *bytes; size_t size; } TraceData;
-typedef struct { TraceData lines, strings; uintptr_t slide; } TraceDebug;
-
-static TraceData trace_slice(TraceData data, size_t offset, size_t size) {
-  if (offset > data.size || size > data.size - offset) return (TraceData){0};
-  return (TraceData){data.bytes + offset, size};
-}
-
-static const char *trace_string(TraceData data, size_t offset) {
-  if (offset >= data.size || !memchr(data.bytes + offset, 0, data.size - offset)) return 0;
-  return (const char *)data.bytes + offset;
-}
-
-static void trace_name(Trace *trace, uintptr_t start, TraceData strings, size_t offset) {
+static void trace_name(void *to, uintptr_t start, const char *name) {
+  Trace *trace = to;
   for (unsigned index = 0; index < trace->count; index++) {
     TraceFrame *frame = &trace->frames[index];
     if (frame->start != start) continue;
-    const char *name = trace_string(strings, offset);
     const char *world = name ? strstr(name, ".bob^") : 0;
     const char *colon = world ? strchr(world, ':') : 0;
     if (colon) frame->name = colon + 1;
   }
 }
 
-#if defined(__ELF__)
-static TraceDebug trace_debug(Trace *trace, TraceData image) {
-  TraceDebug debug = {0};
-  const Elf64_Ehdr *header = (const Elf64_Ehdr *)image.bytes;
-  if (image.size < sizeof *header || memcmp(header->e_ident, ELFMAG, SELFMAG) ||
-      header->e_shentsize != sizeof(Elf64_Shdr) || header->e_shstrndx >= header->e_shnum) return debug;
-  const Elf64_Shdr *sections = (const Elf64_Shdr *)trace_slice(image, header->e_shoff,
-      header->e_shnum * sizeof *sections).bytes;
-  if (!sections) return debug;
-  debug.slide = (uintptr_t)bober_image;
-  const Elf64_Shdr *names = &sections[header->e_shstrndx];
-  TraceData titles = trace_slice(image, names->sh_offset, names->sh_size);
-  for (unsigned index = 0; index < header->e_shnum; index++) {
-    const Elf64_Shdr *section = &sections[index];
-    TraceData data = trace_slice(image, section->sh_offset, section->sh_size);
-    const char *name = trace_string(titles, section->sh_name);
-    if (!name) continue;
-    if (!strcmp(name, ".debug_line")) debug.lines = data;
-    else if (!strcmp(name, ".debug_line_str")) debug.strings = data;
-    else if (section->sh_type == SHT_SYMTAB && section->sh_link < header->e_shnum) {
-      const Elf64_Shdr *table = &sections[section->sh_link];
-      TraceData strings = trace_slice(image, table->sh_offset, table->sh_size);
-      const Elf64_Sym *symbols = (const Elf64_Sym *)data.bytes;
-      for (size_t sym = 0; sym < data.size / sizeof *symbols; sym++)
-        if (ELF64_ST_TYPE(symbols[sym].st_info) == STT_FUNC && symbols[sym].st_shndx != SHN_UNDEF)
-          trace_name(trace, symbols[sym].st_value + debug.slide, strings, symbols[sym].st_name);
-    }
-  }
-  return debug;
-}
-#elif defined(__APPLE__)
-static TraceDebug trace_debug(Trace *trace, TraceData image) {
-  TraceDebug debug = {0};
-  const struct mach_header_64 *header = (const struct mach_header_64 *)image.bytes;
-  Dl_info info;
-  if (image.size < sizeof *header || header->magic != MH_MAGIC_64 || !dladdr((void *)trace_frame, &info)) return debug;
-  debug.slide = (uintptr_t)info.dli_fbase;
-  size_t offset = sizeof *header;
-  for (unsigned index = 0; index < header->ncmds; index++) {
-    const struct load_command *command = (const struct load_command *)trace_slice(image, offset, sizeof *command).bytes;
-    if (!command || command->cmdsize < sizeof *command) break;
-    TraceData data = trace_slice(image, offset, command->cmdsize);
-    offset += command->cmdsize;
-    if (command->cmd == LC_SEGMENT_64 && data.size >= sizeof(struct segment_command_64)) {
-      const struct segment_command_64 *segment = (const struct segment_command_64 *)data.bytes;
-      if (!strncmp(segment->segname, "__TEXT", 16)) debug.slide -= segment->vmaddr;
-      const struct section_64 *sections = (const struct section_64 *)(segment + 1);
-      if (segment->nsects > (data.size - sizeof *segment) / sizeof *sections) break;
-      for (unsigned part = 0; part < segment->nsects; part++) {
-        const struct section_64 *section = &sections[part];
-        TraceData bytes = trace_slice(image, section->offset, section->size);
-        if (!strncmp(section->sectname, "__debug_line", 16)) debug.lines = bytes;
-        if (!strncmp(section->sectname, "__debug_line_str", 16)) debug.strings = bytes;
-      }
-    } else if (command->cmd == LC_SYMTAB && data.size >= sizeof(struct symtab_command)) {
-      const struct symtab_command *table = (const struct symtab_command *)data.bytes;
-      TraceData strings = trace_slice(image, table->stroff, table->strsize);
-      const struct nlist_64 *symbols = (const struct nlist_64 *)trace_slice(image, table->symoff,
-          table->nsyms * sizeof *symbols).bytes;
-      if (symbols) for (unsigned sym = 0; sym < table->nsyms; sym++)
-        trace_name(trace, symbols[sym].n_value + debug.slide, strings, symbols[sym].n_un.n_strx);
-    }
-  }
-  return debug;
-}
-#else
-static TraceDebug trace_debug(Trace *trace, TraceData image) { return (TraceDebug){0}; }
-#endif
-
-static uint64_t trace_read(TraceData *data, size_t width) {
+static uint64_t trace_read(bober_data *data, size_t width) {
   uint64_t value = 0;
   if (width > data->size) {
     data->size = 0;
@@ -152,7 +62,7 @@ static uint64_t trace_read(TraceData *data, size_t width) {
   return value;
 }
 
-static uint64_t trace_leb(TraceData *data, bool sign) {
+static uint64_t trace_leb(bober_data *data, bool sign) {
   uint64_t value = 0;
   for (unsigned shift = 0; shift < 64 && data->size; shift += 7) {
     uint64_t part = trace_read(data, 1);
@@ -173,26 +83,26 @@ enum { DW_LNS_copy = 1, DW_LNS_advance_pc, DW_LNS_advance_line, DW_LNS_set_file,
        DW_LNS_const_add_pc = 8, DW_LNS_fixed_advance_pc };
 enum { DW_LNE_end_sequence = 1, DW_LNE_set_address };
 
-static bool trace_path_format(TraceData *paths, unsigned fields) {
+static bool trace_path_format(bober_data *paths, unsigned fields) {
   return trace_read(paths, 1) == fields && trace_leb(paths, false) == DW_LNCT_path &&
          trace_leb(paths, false) == DW_FORM_line_strp;
 }
 
-static void trace_location(TraceFrame *frame, TraceRow row, TraceData paths, TraceData strings) {
+static void trace_location(TraceFrame *frame, TraceRow row, bober_data paths, bober_data strings) {
   if (!trace_path_format(&paths, 1)) return;
   size_t count = trace_leb(&paths, false);
   if (count > paths.size / 4) return;
-  TraceData dirs = trace_slice(paths, 0, 4 * count);
-  paths = trace_slice(paths, dirs.size, paths.size - dirs.size);
+  bober_data dirs = bober_slice(paths, 0, 4 * count);
+  paths = bober_slice(paths, dirs.size, paths.size - dirs.size);
   if (!trace_path_format(&paths, 2) || trace_leb(&paths, false) != DW_LNCT_directory_index ||
       trace_leb(&paths, false) != DW_FORM_udata || row.file >= trace_leb(&paths, false)) return;
   for (unsigned index = 0; index <= row.file && paths.size >= 5; index++) {
     unsigned file = trace_read(&paths, 4);
     size_t dir = trace_leb(&paths, false);
     if (index != row.file || dir >= count) continue;
-    TraceData entry = trace_slice(dirs, 4 * dir, 4);
-    const char *name = trace_string(strings, file);
-    const char *path = trace_string(strings, trace_read(&entry, 4));
+    bober_data entry = bober_slice(dirs, 4 * dir, 4);
+    const char *name = bober_text(strings, file);
+    const char *path = bober_text(strings, trace_read(&entry, 4));
     if (!path || !name || strlen(name) < 4 || strcmp(name + strlen(name) - 4, ".bob")) return;
     frame->file = name;
     frame->dir = path;
@@ -201,15 +111,15 @@ static void trace_location(TraceFrame *frame, TraceRow row, TraceData paths, Tra
   }
 }
 
-static void trace_unit(Trace *trace, TraceDebug debug, TraceData unit) {
+static void trace_unit(Trace *trace, bober_debug debug, bober_data unit) {
   if (trace_read(&unit, 2) != 5 || trace_read(&unit, 1) != 8 || trace_read(&unit, 1)) return;
   size_t length = trace_read(&unit, 4);
   if (length < 6 || length > unit.size) return;
-  TraceData program = trace_slice(unit, length, unit.size - length);
+  bober_data program = bober_slice(unit, length, unit.size - length);
   unsigned step = unit.bytes[0], range = unit.bytes[4], base = unit.bytes[5];
   int bias = (int8_t)unit.bytes[3];
   if (unit.bytes[1] != 1 || !range || base < 13 || length < 5 + base) return;
-  TraceData paths = trace_slice(unit, 5 + base, length - 5 - base);
+  bober_data paths = bober_slice(unit, 5 + base, length - 5 - base);
   TraceRow current = {.line = 1, .file = 1}, previous = {0};
   bool live = false;
   while (program.size) {
@@ -221,8 +131,8 @@ static void trace_unit(Trace *trace, TraceDebug debug, TraceData unit) {
     } else if (!op) {
       size_t size = trace_leb(&program, false);
       if (!size || size > program.size) return;
-      TraceData extra = trace_slice(program, 0, size);
-      program = trace_slice(program, size, program.size - size);
+      bober_data extra = bober_slice(program, 0, size);
+      program = bober_slice(program, size, program.size - size);
       unsigned extension = trace_read(&extra, 1);
       if (extension == DW_LNE_set_address && size == 9) {
         uintptr_t address = trace_read(&extra, 8);
@@ -260,12 +170,8 @@ static void append_trace(Trace *trace, char *message, size_t capacity) {
   if (!trace) return;
   int fd = trace_image;
   if (fd < 0) {
-#ifdef __APPLE__
-    const char *path = _dyld_get_image_name(0);  // the program's, rooted by dyld as it started
+    const char *path = bober_os_exe();
     if (path) fd = open(path, O_RDONLY | O_CLOEXEC);
-#else
-    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-#endif
   }
   if (fd < 0) return;
   struct stat status;
@@ -273,13 +179,13 @@ static void append_trace(Trace *trace, char *message, size_t capacity) {
   if (!fstat(fd, &status) && status.st_size > 0) mapped = mmap(0, status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (fd != trace_image) close(fd);
   if (mapped == MAP_FAILED) return;
-  TraceDebug debug = trace_debug(trace, (TraceData){mapped, status.st_size});
-  TraceData lines = debug.lines;
+  bober_debug debug = bober_os_debug((bober_data){mapped, status.st_size}, trace_name, trace);
+  bober_data lines = debug.lines;
   while (lines.size >= 4) {
     size_t length = trace_read(&lines, 4);
     if (length > lines.size) break;
-    if (length) trace_unit(trace, debug, trace_slice(lines, 0, length));
-    lines = trace_slice(lines, length, lines.size - length);
+    if (length) trace_unit(trace, debug, bober_slice(lines, 0, length));
+    lines = bober_slice(lines, length, lines.size - length);
   }
   size_t used = strlen(message), initial = used;
   for (unsigned index = 0; index < trace->count && used < capacity; index++) {

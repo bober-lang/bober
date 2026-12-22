@@ -22,14 +22,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
-#include <sys/ucontext.h>  // <ucontext.h> is an #error on macOS without _XOPEN_SOURCE
 #include <unistd.h>
 #include <unwind.h>
-#ifdef __APPLE__
-#include <mach/mach.h>
-#else
-#include <sys/random.h>
-#endif
+#include "os/os.h"
 #include "trace.h"
 
 typedef struct Thrown {
@@ -54,17 +49,6 @@ static int argc_;
 static char **argv_;
 static bool tests;
 static _Thread_local uint64_t seed;  // random's state
-
-/// Fills p's n bytes from the system's random source; 0, or -errno. Apple's arc4random_buf, on macOS and iOS alike, has
-/// no limit and cannot fail; getentropy takes 256 bytes at a time.
-static long entropy(void *p, long n) {
-#ifdef __APPLE__
-  arc4random_buf(p, n);
-#else
-  for (long i = 0; i < n; i += 256) if (getentropy((char *)p + i, n - i < 256 ? n - i : 256)) return -errno;
-#endif
-  return 0;
-}
 
 // In tests, now starts when Obergefell v. Hodges made same-sex marriage a right in all of the US, and random is seeded
 // with the day Stonewall began.
@@ -161,16 +145,6 @@ _Noreturn void bober_trap(const char *what, const char *file, int32_t at) {
   exit(1);
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-#define SP(c) (c)->uc_mcontext->__ss.__sp
-#elif defined(__APPLE__)
-#define SP(c) (c)->uc_mcontext->__ss.__rsp
-#elif defined(__aarch64__)
-#define SP(c) (c)->uc_mcontext.sp
-#else
-#define SP(c) (c)->uc_mcontext.gregs[REG_RSP]
-#endif
-
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
 /// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
 /// would have without.
@@ -181,7 +155,7 @@ static void altStack(void) {
 }
 
 static void fault(int sig, siginfo_t *info, void *c) {
-  uintptr_t sp = SP((ucontext_t *)c), at = (uintptr_t)info->si_addr;
+  uintptr_t sp = bober_os_sp(c), at = (uintptr_t)info->si_addr;
   if (bober_frozen((void *)at)) {
     const char *what = "trap: cannot write frozen value";
     size_t n = strlen(what);
@@ -435,7 +409,7 @@ void bober_start(int argc, char **argv, int32_t tested) {
     if (!j || sscanf(j, "locks %d %d", &jobs, &limit) != 2 || limit < 1) limit = pool(&jobs, j ? 1 : 0);
     take();
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN");  // not for the programs tests run
-  } else entropy(&seed, sizeof seed);
+  } else bober_os_entropy(&seed, sizeof seed);
   home = getenv("BOBER_HOME") ? strdup(getenv("BOBER_HOME")) : 0;
   unsetenv("BOBER_HOME");  // not for the programs it runs
   signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
@@ -520,25 +494,6 @@ static bool helper, alone;  // whether this process is a helper, and whether it 
 static int claimed[2];      // of the test's subtests, the first not claimed, a datagram its processes pass on
 static long next, from, to;  // the next subtest of the test, and those this process claimed last
 
-/// How many threads this process has, 0 if unknown. It forks a helper only while it has one, as another's lock taken
-/// would stay so in the fork, as LLVM's threads' may.
-static int threads(void) {
-#ifdef __APPLE__
-  thread_act_array_t list;
-  mach_msg_type_number_t n;
-  if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return 0;
-  for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), list[i]);
-  vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
-  return n;
-#else
-  char b[4096], *p;
-  int fd = open("/proc/self/status", O_RDONLY);
-  long k = fd < 0 ? -1 : read(fd, b, sizeof b - 1);
-  close(fd);
-  return k > 0 && (b[k] = 0, p = strstr(b, "Threads:")) ? atoi(p + 8) : 0;
-#endif
-}
-
 static void forked(void);
 int bober_io_can_fork(void);
 
@@ -552,7 +507,9 @@ int32_t bober_claim(void) {
   long i = next++;
   if (i >= to) {
     if (!helper && !alone && nhelpers < 64 && available(false)) {
-      FILE *res = threads() == 1 && bober_io_can_fork() ? tmpfile() : 0;
+      // It forks a helper only while it has one thread, as another's lock taken would stay so in the fork, as LLVM's
+      // threads' may.
+      FILE *res = bober_os_threads() == 1 && bober_io_can_fork() ? tmpfile() : 0;
       pid_t pid = res ? (fflush(0), fork()) : -1;
       if (pid < 0) res && fclose(res);
       else if (!pid) {
@@ -797,7 +754,7 @@ uint64_t bober_random(void) {
 
 long bober_entropy(unsigned char *p, long n) {
   if (tests) for (long i = 0; i < n; i++) p[i] = bober_random();
-  else return entropy(p, n);
+  else return bober_os_entropy(p, n);
   return 0;
 }
 
@@ -990,7 +947,7 @@ static void *isolate_main(void *arg) {
   bober_fibers_init();
   bober_io_spawned(s->level);
   if (tests) seed = STONEWALL;
-  else entropy(&seed, sizeof seed);
+  else bober_os_entropy(&seed, sizeof seed);
 
   int status = 1;
   sigjmp_buf here;

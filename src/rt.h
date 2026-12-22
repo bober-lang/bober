@@ -1,6 +1,7 @@
 //! The run time that compiled code and std link against: memory, the stack, the program and I/O. What has a body
 //! expressible in bober is in builtin/, which imports this as a C header.
 
+#pragma once
 #include <stdint.h>
 
 /// The operating system and CPU this is built for, as std/os names them: iOS's simulator is iOS.
@@ -8,10 +9,6 @@
 #define BOBER_OS "ios"
 #elif defined(__APPLE__)
 #define BOBER_OS "macos"
-#elif defined(__FreeBSD__)
-#define BOBER_OS "freebsd"
-#elif defined(_WIN32)
-#define BOBER_OS "windows"
 #else
 #define BOBER_OS "linux"
 #endif
@@ -19,19 +16,6 @@
 #define BOBER_ARCH "arm64"
 #else
 #define BOBER_ARCH "x86_64"
-#endif
-
-/// Declares s and s_end, of type type[], the bounds of section s, which the linker defines: on Mach-O of section s of
-/// segment __DATA, on ELF __start_s and __stop_s; weak, 0 for a program without s. Between them may be entries of zeros,
-/// where a kept image has a hole, which who reads them skips.
-#if defined(__APPLE__)
-#define BOBER_SECTION(type, s)                                              \
-  extern type s[] __asm("section$start$__DATA$" #s) __attribute__((weak)); \
-  extern type s##_end[] __asm("section$end$__DATA$" #s) __attribute__((weak))
-#else
-#define BOBER_SECTION(type, s)                                 \
-  extern type s[] __asm("__start_" #s) __attribute__((weak)); \
-  extern type s##_end[] __asm("__stop_" #s) __attribute__((weak))
 #endif
 
 // Memory, which the collector (src/gc.c) frees and moves.
