@@ -1290,14 +1290,15 @@ export class Binding implements Ref {
 /// Inside a branch controlled by a condition, a local or parameter `x` has a narrower type: `x == v` or `x != v`, v
 /// `null` or a literal ([Literal types]) that is, or whose base is, a member of x's type, keeps or removes v;
 /// `x instanceof T` narrows as in [Binary operators]; comparing a discriminating field ([Unions]) with a literal,
-/// `x.kind == "a"`, narrows to the members with that literal; `&&`, `||`, `!` and `if`/`else` combine as expected, and
-/// `x ?? d` and `x?.` remove `null`. A `switch` on `x` with type or literal labels, or on `x.kind` with literal labels,
-/// narrows in each case. An assignment to `x` narrows it to the assigned value's type, and where branches meet, `x` has
-/// the union of their types. A loop or `try` loses the narrowing of the variables it assigns, and of the member paths
-/// if it calls. Narrowing applies to a local, and to a member path from a local or `this`, as `a.b.c`, until a part of
-/// the path is assigned (including through a possible alias) or a call or an `await` is made. A nested function
-/// narrows a captured variable afresh, until an `await`, and not at all once it or another assigns it. In `x == v` and
-/// a case label, an integer constant v stands for the literal of its value in x's type.
+/// `x.kind == "a"`, or testing a bool one, `x.ok`, narrows to the members with that literal; `&&`, `||`, `!` and
+/// `if`/`else` combine as expected, and `x ?? d` and `x?.` remove `null`. A `switch` on `x` with type or literal
+/// labels, or on `x.kind` with literal labels, narrows in each case. An assignment to `x` narrows it to the assigned
+/// value's type, and where branches meet, `x` has the union of their types. A loop or `try` loses the narrowing of the
+/// variables it assigns, and of the member paths if it calls. Narrowing applies to a local, and to a member path from a
+/// local or `this`, as `a.b.c`, until a part of the path is assigned (including through a possible alias) or a call or
+/// an `await` is made. A nested function narrows a captured variable afresh, until an `await`, and not at all once it
+/// or another assigns it. In `x == v` and a case label, an integer constant v stands for the literal of its value in
+/// x's type.
 ///
 /// ```
 /// function label(s: Shape | null): string {
@@ -1308,6 +1309,8 @@ export class Binding implements Ref {
 /// if (n == Status.OK || n == 404) { log(n) }   // n: i32 is 200 | 404
 /// type Ev = { kind: "key", code: i32 } | { kind: "move", x: i32, y: i32 }
 /// switch (e.kind) { case "key": use(e.code); case "move": use(e.x) }
+/// type Res = { ok: true, n: i32 } | { ok: false, why: string }
+/// if (r.ok) { use(r.n) } else { log(r.why) }
 /// ```
 class Narrowing {
 	b: Binding
@@ -4035,7 +4038,9 @@ class Checker {
 		const target = n.parts![0]
 		const op = n.t.kind
 		const t = this.target(target)
-		const now = target.type!
+		// What an operator reads: the target as narrowed, a member's too, whose own type is the declared one.
+		const now = (if (op != "=" && target.kind == "member") this.place(target)?.narrowed else null) ?? target.type!
+		n.type = now
 		const value = if (n.parts!.length > 1) n.parts![1] else null
 		if ((op == "++" || op == "--") && !now.isNumber()) {
 			throw this.error(n.t.loc, `${op} needs a number, got ${show(now)}`)
@@ -4959,10 +4964,6 @@ class Checker {
 				const f = new Facts(tv, [])
 				return if (op == "==") f else new Facts(f.no, f.yes)
 			}
-			const d = this.discriminated(p.parts![0], [p.parts![1]])
-			if (d != null) {
-				return if (op == "==") d else new Facts(d.no, d.yes)
-			}
 			const at = (x: Node, q: Node) => {
 				const b = this.place(x)
 				const t = b?.narrowed ?? b?.type
@@ -4973,7 +4974,10 @@ class Checker {
 				const no = Type.union(t!.alternatives().filter(m => m != v))
 				return new Facts([new Narrowing(b!, v)], [new Narrowing(b!, no)])
 			}
-			const f = at(p.parts![0], p.parts![1]) ?? at(p.parts![1], p.parts![0]) ?? new Facts([], [])
+			const e = at(p.parts![0], p.parts![1]) ?? at(p.parts![1], p.parts![0]) ?? new Facts([], [])
+			// A field's value may tell its object's type too.
+			const d = this.discriminated(p.parts![0], [p.parts![1]]) ?? this.discriminated(p.parts![1], [p.parts![0]])
+			const f = if (d == null) e else new Facts([...d.yes, ...e.yes], [...d.no, ...e.no])
 			return if (op == "==") f else new Facts(f.no, f.yes)
 		}
 		if (p.kind == "binary" && op == "instanceof") {
@@ -4997,35 +5001,39 @@ class Checker {
 		if (t.kind != "bool") {
 			this.fit(t, Bool, p)
 		}
-		return new Facts([], [])
+		return this.having(p, _ => [Type.literal("true", Bool)]) ?? new Facts([], [])
 	}
 
-	/// What x.k being one of string literals ls narrows x, a path to a union, to ([Narrowing]): the members whose k may be
-	/// one of them, and those whose k may be another; null where p is not such an x.k.
+	/// What x.k being one of ls, string, integer or bool literals, narrows x to, as having does; null too where one is
+	/// none.
 	private discriminated(p: Node, ls: Node[]): Facts | null {
+		const plain = (l: Node) => isTok(l, "string") || isTok(l, "true") || isTok(l, "false")
+		return if (ls.every(l => plain(l) || this.constant(l) != null)) this.having(p, k => ls.map(l => {
+			// an integer as k's integer type has it
+			const int = bases(k).alternatives().find(m => m.isInt()) ?? I32
+			return if (isTok(l, "string")) Type.literal(this.text(l.t), String)
+				else if (plain(l)) Type.literal(this.text(l.t), Bool)
+				else Type.literal(this.constant(l)!, int)
+		})) else null
+	}
+
+	/// What x.k being one of the literals vs gives for k's type narrows x, a path to a union, to ([Narrowing]): the
+	/// members whose k may be one of them, and those whose k may be another; null where p is not such an x.k.
+	private having(p: Node, vs: (k: Type) => Type[]): Facts | null {
 		const b = if (p.kind == "member" && p.t.kind == ".") this.place(p.parts![0]) else null
 		const t = if (b == null) null else b.narrowed ?? b.type
 		if (t == null || t.kind != "union") {
 			return null
 		}
-		const vs: Type[] = []
-		for (const l of ls) {
-			if (!isTok(l, "string")) {
-				return null
-			}
-			vs.push(Type.literal(this.text(l.t), String))
-		}
 		const yes: Type[] = []
 		const no: Type[] = []
 		for (const m of t.types ?? noTypes) {
-			const k = m.member(this.text(p.parts![1].t)) ?? String
-			for (const v of vs) {
-				if (v.fits(k)) {
-					yes.push(m)
-					break
-				}
+			const k = m.member(this.text(p.parts![1].t))
+			const ls = if (k == null) [] else vs(k)
+			if (k == null || ls.some(v => v.fits(k))) {
+				yes.push(m)
 			}
-			if (!k.fits(Type.union(vs))) {
+			if (k == null || !k.fits(Type.union(ls))) {
 				no.push(m)
 			}
 		}
@@ -5961,17 +5969,24 @@ class Checker {
 		}
 	}
 
-	/// The one object or interface of union want that has a field for each field literal n sets to a string, of a type
-	/// the string fits: the member its tags ([Unions]) select; null if none or several.
+	/// The one object or interface of union want that has a field for each field literal n sets to a string, integer or
+	/// bool literal, of a type it fits: the member its tags ([Unions]) select; null if none or several.
 	private byTags(n: Node, want: Type | null): Type | null {
 		const alts = want?.alternatives() ?? []
 		const ms = alts.filter(m => (m.kind == "object" || m.kind == "interface") && n.parts!.every(q => {
 			const v = if (q.kind == "unary") null else after(q, ":")
-			if (v == null || !isTok(v, "string")) {
+			const c = if (v == null) null else this.constant(v)
+			const base = if (v == null) null
+				else if (isTok(v, "string")) String
+				else if (isTok(v, "true") || isTok(v, "false")) Bool
+				else null
+			if (v == null || base == null && c == null) {
 				return true
 			}
 			const f = m.member(this.key(q.t))
-			return f != null && Type.literal(this.text(v.t), String).fits(f)
+			return f != null && (if (base != null) Type.literal(this.text(v.t), base).fits(f)
+				else f.alternatives().some(a => if (a.kind == "literal") a.text == c && UntypedInt.fits(a.base!)
+					else UntypedInt.fits(a)))
 		}))
 		return if (ms.length == 1) ms[0] else null
 	}
