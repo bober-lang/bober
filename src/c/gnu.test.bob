@@ -1,0 +1,226 @@
+//! C programs of what GNU's C and the C library's own sources need past chibicc's tests, compiled by bobcc, linked and
+//! run; each expects what clang's prints.
+
+import { readFile } from "../../std/fs"
+import { arch, os } from "../../std/os"
+import { run } from "../../std/process"
+import { LLVM } from "../backend/llvm"
+import { CompileError } from "../error"
+import { sysroot } from "../target"
+import { link } from "./bobcc"
+import { library } from "./builtins"
+import { File, Lexer } from "./lex"
+import { Parser } from "./parse"
+import { Preprocessor } from "./pp"
+
+/// What the C program src prints, at LLVM's level; it exits with 0.
+function output(name: string, src: string, level: u32): string {
+	const m = new LLVM("t.c", level)
+	const pp = new Preprocessor("t.c", [], [], f => if (f == "t.c") src else null)
+	pp.define("__SIZEOF_INT128__", "16")
+	const p = new Parser(pp, m)
+	p.library = library()
+	p.unit()
+	const out = `build/gnu-${name}${level}`
+	m.emit(out + ".o", false)
+	assert link(sysroot, [out + ".o"], out) == 0
+	assert run([out], out + ".txt") == 0
+	return readFile(out + ".txt")
+}
+
+/// Asserts that src prints expected, unoptimized and optimized.
+function prints(name: string, src: string, expected: string) {
+	assert output(name, src, 0) == expected
+	assert output(name, src, 2) == expected
+}
+
+test "_Complex" {
+	prints("complex",
+		`
+int printf(const char *, ...);
+double sqrt(double);
+typedef __builtin_va_list va_list;
+typedef float _Complex F; typedef double _Complex D; typedef long double _Complex L;
+__attribute__((noinline)) F mul(F a, F b) { return a * b; }
+__attribute__((noinline)) D quot(D a, int n, D b) { return a / b + n; }
+__attribute__((noinline)) L sum(L a, L b) { a -= b; a *= 2; return ~a * b; }
+D all(int n, ...) {
+	va_list ap; D s = 0;
+	__builtin_va_start(ap, n);
+	while (n--) { s += __builtin_va_arg(ap, F); s += __builtin_va_arg(ap, D); s += __builtin_va_arg(ap, L); }
+	__builtin_va_end(ap);
+	return s;
+}
+struct S { char c; F f; D d; } s = { 1, 2.0f + 3.0if, { 4, 5 } };
+struct S same(struct S x) { x.f *= 2; return x; }
+static D g = 1.5 + 2.0i, h = { 3, 4 };
+void p(D z) { printf("%g %g\\n", __real__ z, __imag__ z); }
+int main(void) {
+	p(mul(1 + 2.0i, 3 - 1.0i)); p(quot(g, 2, h)); p(sum(1 + 1.0il, 2 - 3.0i));
+	p(all(2, (F)(1 + 1.0i), (D)2.0i, (L)(3 + 1.0i), (F)1, (D)2, (L)3));
+	D z = g; z++; __imag__ z = 7; p(z); p(~z); p(-z); p(z ? z : 1); p(1 ? 2 : z);
+	printf("%d %d %d %d %d\\n", z == z, z != g, !z, z && 1, (int)sizeof(1.0f + 1.0if));
+	p(same(s).f); p(same(s).d); p((D){ 1, 2 }); p(2 - z); p(2 * z); p(z / 2); p(2 / z);
+	double inf = __builtin_inf(), x = 3 + 4.0i;
+	p(__builtin_complex(inf, 0.0) * (1 + 1.0i));
+	printf("%g\\n", x);
+	return 0;
+}`,
+		`5 5
+2.5 0
+-28 -10
+10 4
+2.5 7
+2.5 -7
+-2.5 -7
+2.5 7
+2 0
+1 1 0 1 8
+4 6
+4 5
+1 2
+-0.5 -7
+5 14
+1.25 3.5
+0.0904977 -0.253394
+inf inf
+3
+`)
+}
+
+test "overflow builtins" {
+	prints("overflow",
+		`
+int printf(const char *, ...);
+int main(void) {
+	long max = 0x7fffffffffffffff, min = -max - 1, r = 0; unsigned long u = 0; int i = 0; signed char c = 0;
+	int o = __builtin_add_overflow(max, 1, &r); printf("%d %ld\\n", o, r);
+	o = __builtin_sub_overflow(min, min, &r); printf("%d %ld\\n", o, r);
+	o = __builtin_mul_overflow(min, -1, &r); printf("%d %ld\\n", o, r);
+	o = __builtin_mul_overflow(-1ul, -1ul, &u); printf("%d %lu\\n", o, u);
+	o = __builtin_mul_overflow(-1ul, -1ul, &r); printf("%d %ld\\n", o, r);
+	o = __builtin_sub_overflow(0, 1, &u); printf("%d %lu\\n", o, u);
+	o = __builtin_sub_overflow(1u, 2u, &i); printf("%d %d\\n", o, i);
+	o = __builtin_add_overflow(max, min, &c); printf("%d %d\\n", o, c);
+	o = __builtin_sadd_overflow(0x7fffffff, 1, &i); printf("%d %d\\n", o, i);
+	o = __builtin_umull_overflow(max, 2, &u); printf("%d %lu\\n", o, u);
+	return 0;
+}`,
+		`1 -9223372036854775808
+0 0
+1 -9223372036854775808
+1 1
+1 1
+1 18446744073709551615
+0 -1
+0 -1
+1 -2147483648
+0 18446744073709551614
+`)
+}
+
+test "a _Complex converts as it is returned, may be volatile, and starts a struct without braces" {
+	prints("complex2",
+		`
+int printf(const char *, ...);
+struct s { double _Complex a; };
+struct t { struct s s; int k; };
+double _Complex wide(float _Complex a) { return a; }
+double _Complex real(void) { return 2.5; }
+double part(double _Complex a) { return a; }
+float _Complex narrow(double _Complex a) { return a; }
+void show(double _Complex a) { printf("%g %g\\n", __real__ a, __imag__ a); }
+int main(void) {
+	float _Complex f = 1.5f + 2.0fi;
+	volatile double _Complex v = f;
+	struct t t = { f, 3 };
+	v += 1;
+	show(wide(f));
+	show(real());
+	show(narrow(v));
+	show(t.s.a);
+	printf("%g %d\\n", part(v), t.k);
+	return 0;
+}`, `1.5 2
+2.5 0
+2.5 2
+1.5 2
+2.5 3
+`)
+}
+
+test "constructors run before main and destructors after it; numbers are told apart" {
+	prints("start",
+		`
+int printf(const char *, ...);
+__attribute__((constructor)) static void late(void) { printf("late\\n"); }
+__attribute__((constructor(101))) static void early(void) { printf("early\\n"); }
+__attribute__((destructor)) static void end(void) { printf("end\\n"); }
+int main(void) {
+	double inf = __builtin_inf(), nan = __builtin_nan("");
+	printf("%d %d %d\\n", __builtin_isnan(nan), __builtin_isnan(inf), __builtin_isnan(1.0f));
+	printf("%d %d %d\\n", __builtin_isinf(-inf) != 0, __builtin_isinf(nan), __builtin_isinf(1.0));
+	printf("%d %d %d\\n", __builtin_isfinite(inf), __builtin_isfinite(nan), __builtin_isfinite(1.0));
+	return 0;
+}`, `early
+late
+1 0 0
+1 0 0
+0 0 1
+end
+`)
+}
+
+test "register variables pass a system call its arguments" {
+	const call = if (arch == "x86_64") `
+	register long n __asm__("rax") = 1; register long a __asm__("rdi") = 1; register long b __asm__("rsi") = (long)s;
+	register long c __asm__("rdx") = 3;
+	__asm__ volatile("syscall" : "+r"(n) : "r"(a), "r"(b), "r"(c) : "rcx", "r11", "memory");`
+		else `
+	register long n __asm__("x8") = 64; register long a __asm__("x0") = 1; register long b __asm__("x1") = (long)s;
+	register long c __asm__("x2") = 3;
+	__asm__ volatile("svc 0" : "+r"(a) : "r"(n), "r"(b), "r"(c) : "memory");`
+	if (os == "linux") {
+		prints("register", `int main(void) { const char *s = "hi\\n"; ${call} return 0; }`, "hi\n")
+	}
+}
+
+test "asm names a register, assume_aligned gives its pointer back, and the CPU's macros are clang's" {
+	const reg = if (arch == "x86_64") "rcx" else "x9"
+	const macros = if (arch == "x86_64") "__x86_64__ && __SIZEOF_INT128__ == 16"
+		else "__ARM_FP == 0xE && __ARM_ARCH == 8 && __ARM_PCS_AAPCS64"
+	prints("asm",
+		`
+int printf(const char *, ...);
+int main(void) {
+	register long a asm("${reg}") = 7; long b;
+	asm("${if (arch == "x86_64") `movq %%${reg}, %0` else `mov %0, ${reg}`}" : "=r"(b) : "r"(a));
+	int i[4] = { 5 };
+	printf("%ld %d\\n", b, *(int *)__builtin_assume_aligned(i, 4));
+#if ${macros}
+	printf("macros\\n");
+#endif
+	return 0;
+}`, "7 5\nmacros\n")
+}
+
+test "cpuid.h reads the CPU's name" {
+	if (arch == "x86_64") {
+		prints("cpuid",
+			`
+#include <cpuid.h>
+int printf(const char *, ...);
+int main(void) {
+	unsigned a, b, c, d;
+	printf("%d %d", __get_cpuid(1, &a, &b, &c, &d), (d >> 26) & 1);
+	printf(" %d\\n", __get_cpuid_count(0x7fffffff, 0, &a, &b, &c, &d));
+	return 0;
+}`, "1 1 0\n")
+	}
+}
+
+test "inline assembly LLVM rejects is an error" {
+	const m = new LLVM("t.c", 0)
+	new Parser(new Lexer(new File("t.c", "void f(void) { __asm__(\"no such instruction\"); }")), m).unit()
+	assert m.emit("build/gnu-rejected.o", false) throws new CompileError("LLVM cannot compile this")
+}

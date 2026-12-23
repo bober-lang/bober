@@ -8,10 +8,10 @@ import { dot, isAlphabetic, lbracket, percent, underscore, zero } from "../../st
 import { chr, split } from "../../std/string"
 import { Backend, Block, Rmw, Unary, Value } from "../backend/backend"
 import { attrs, signature, vaList } from "../backend/abi"
-import { Gen, Val, float, global, int, mask, object } from "./gen"
+import { Gen, Val, float, global, int, mask, object, pair } from "./gen"
 import { CError, Tok, precedence } from "./lex"
-import { character, strings } from "./literal"
-import { Platform, target } from "../target"
+import { character, number, strings } from "./literal"
+import { arch, Platform, target } from "../target"
 import { bare } from "./predef"
 import * from "./type"
 
@@ -33,10 +33,16 @@ class Global {
 	weak = false
 	/// Whether a declaration has the visibility attribute hidden or internal.
 	hidden = false
+	/// Whether a declaration has the used attribute.
+	used = false
 	/// The string literal naming what a declaration's alias attribute makes it another name of, if one has it.
 	alias: Tok | null = null
 	/// The LLVM attributes of the function its declarations give.
 	fn: string[] = []
+	/// The priorities the function runs with as the program starts and ends, as its constructor and destructor attributes
+	/// say, or null.
+	starts: i32 | null = null
+	ends: i32 | null = null
 
 	constructor(v: Val, local: bool, tls: bool) {
 		this.v = v
@@ -52,9 +58,13 @@ class Attrs {
 	gnuInline = false
 	weak = false
 	hidden = false
+	used = false
 	alias: Tok | null = null
 	/// The LLVM attributes of the function, as noreturn.
 	fn: string[] = []
+	/// As Global has them.
+	starts: i32 | null = null
+	ends: i32 | null = null
 	/// What the unavailable attribute, or an availability one of the target, makes naming the declaration an error
 	/// for, as Val.unavailable says it.
 	unavailable: string | null = null
@@ -71,7 +81,7 @@ type Storage = "typedef" | "extern" | "static" | ""
 
 /// A word of a basic type, as in unsigned long int.
 type Word = "void" | "_Bool" | "char" | "short" | "int" | "long" | "float" | "double" | "signed" | "unsigned"
-	| "__int128"
+	| "__int128" | "_Complex"
 
 /// Declaration specifiers (C11 6.7.1-4).
 class Spec {
@@ -214,6 +224,15 @@ export class Parser {
 		}
 		if (g.hidden && !g.local) {
 			b.hidden(g.v.v)
+		}
+		if (g.used && (g.defined || g.tentative)) {
+			b.keep(g.v.v)
+		}
+		if (g.starts != null && g.defined) {
+			b.startup(g.v.v, g.starts)
+		}
+		if (g.ends != null && g.defined) {
+			this.g.atExit(g.v, g.ends)
 		}
 	}
 
@@ -438,7 +457,9 @@ export class Parser {
 			return
 		}
 		if (!this.eat("=")) {
-			this.scopes.set(name, this.g.temp(ty, 0, a.align))
+			const v = this.g.temp(ty, 0, a.align)
+			v.reg = a.asm
+			this.scopes.set(name, v)
 			return
 		}
 		if (isVla(ty)) {
@@ -449,6 +470,7 @@ export class Parser {
 			return
 		}
 		const v = this.g.temp(ty, 0, a.align)
+		v.reg = a.asm
 		this.scopes.set(name, v)
 		this.initLocal(v)
 	}
@@ -483,10 +505,13 @@ export class Parser {
 			this.g.b.overridable(g.v.v) // before a use, which would take its address as nonzero
 		}
 		g.hidden = g.hidden || s.attrs.hidden || a.hidden
+		g.used = g.used || s.attrs.used || a.used
 		g.v.unavailable = a.unavailable ?? s.attrs.unavailable ?? g.v.unavailable
 		g.v.caution = a.caution ?? s.attrs.caution ?? g.v.caution
 		g.alias = a.alias ?? s.attrs.alias ?? g.alias
 		g.fn = [...g.fn, ...s.attrs.fn, ...a.fn]
+		g.starts = a.starts ?? s.attrs.starts ?? g.starts
+		g.ends = a.ends ?? s.attrs.ends ?? g.ends
 		this.scopes.set(name, g.v)
 		return g
 	}
@@ -536,6 +561,9 @@ export class Parser {
 		while (this.specifier(s)) {}
 		const ty = qualified(s.named ?? basic(s.words), s)
 		if (ty == null) {
+			if (s.words.includes("_Complex")) {
+				throw CError.at(this.peek(), "a _Complex of integers is not supported")
+			}
 			throw CError.at(this.peek(), "only an integer of up to 8 bytes or a pointer can be _Atomic")
 		}
 		s.ty = ty
@@ -576,6 +604,7 @@ export class Parser {
 			case "typeof", "__typeof__", "__typeof": s.named = this.typeOf()
 			case "void", "_Bool", "char", "short", "int", "long", "float", "double", "unsigned",
 				"__int128": s.words.push(w as Word)
+			case "_Complex", "__complex__", "__complex": s.words.push("_Complex")
 			case "signed", "__signed", "__signed__": s.words.push("signed")
 			case "_Atomic":
 				s.atomic = true
@@ -604,7 +633,7 @@ export class Parser {
 	/// Reads the GNU and C23 attributes, _Alignas and asm labels ahead into a; returns whether there were any.
 	private attrs(a: Attrs): bool {
 		let any = false
-		while (this.attrsAhead() || isAsmLabel(this.peek().text)) {
+		while (this.attrsAhead() || isAsm(this.peek().text)) {
 			any = true
 			if (this.eat("[")) {
 				this.next()
@@ -624,7 +653,7 @@ export class Parser {
 			if (w == "_Alignas") {
 				const n = if (this.startsDecl(this.peek())) this.typeName().align else this.constant() as i32
 				a.align = max(a.align, n)
-			} else if (isAsmLabel(w)) {
+			} else if (isAsm(w)) {
 				a.asm = this.asmString()
 			} else {
 				this.expect("(")
@@ -657,6 +686,9 @@ export class Parser {
 				this.expect(")")
 			case "always_inline": a.fn.push("alwaysinline")
 			case "noreturn", "noinline", "cold", "returns_twice": a.fn.push(name)
+			case "used": a.used = true
+			case "constructor": a.starts = this.priority()
+			case "destructor": a.ends = this.priority()
 			case "visibility":
 				this.expect("(")
 				const v = this.next().text
@@ -686,6 +718,16 @@ export class Parser {
 					this.skipParens()
 				}
 		}
+	}
+
+	/// The priority a constructor or destructor attribute may give, else the last, 65535.
+	private priority(): i32 {
+		if (!this.eat("(")) {
+			return 65535
+		}
+		const n = this.constant() as i32
+		this.expect(")")
+		return n
 	}
 
 	private warn(t: Tok, msg: string) {
@@ -955,7 +997,7 @@ export class Parser {
 			}
 		} else {
 			const t = this.peek()
-			name = if (t.kind == "ident" && !this.attrsAhead() && !isAsmLabel(t.text)) this.next() else null
+			name = if (t.kind == "ident" && !this.attrsAhead() && !isAsm(t.text)) this.next() else null
 		}
 		const suffix = this.suffix(open)
 		this.attrs(a)
@@ -1507,7 +1549,7 @@ export class Parser {
 		const t = this.next()
 		const y = g.rv(this.assign())
 		const binary = op.slice(0, op.length - 1)
-		return g.store(this.lvalue(t, x, op != "="), if (op == "=") y else g.binary(binary, g.rv(x), y))
+		return g.store(this.lvalue(t, x, op != "="), if (op == "=") y else this.arithmetic(t, binary, g.rv(x), y))
 	}
 
 	/// v, checked to be an lvalue; one updated by what it holds may not be _Atomic, as that would be a load and a store.
@@ -1548,7 +1590,7 @@ export class Parser {
 		g.start(no)
 		const b = g.rv(this.ternary())
 		const t = joined(a.ty, b.ty)
-		const slot = if (t.kind == "void") null else g.temp(if (t instanceof Record) new Ptr(t) else t)
+		const slot = if (t.kind == "void") null else g.temp(if (byAddress(t)) new Ptr(t) else t)
 		this.keep(slot, g.cast(b, t))
 		g.br(end)
 		g.start(fix)
@@ -1559,13 +1601,13 @@ export class Parser {
 			return new Val(Void, 0)
 		}
 		const r = g.rv(slot)
-		return if (t instanceof Record) g.deref(r) else r
+		return if (byAddress(t)) g.deref(r) else r
 	}
 
 	/// Stores v in slot, a struct or union by address.
 	private keep(slot: Val | null, v: Val) {
 		if (slot != null) {
-			this.g.store(slot, if (v.ty instanceof Record) this.g.addressOf(v) else v)
+			this.g.store(slot, if (byAddress(v.ty)) this.g.addressOf(v) else v)
 		}
 	}
 
@@ -1579,6 +1621,14 @@ export class Parser {
 		return g.cast(if (taken) a else b, joined(a.ty, b.ty))
 	}
 
+	/// x op y, for the operator t; a _Complex has no order, remainder or bits.
+	private arithmetic(t: Tok, op: string, x: Val, y: Val): Val {
+		if ((part(x.ty) != null || part(y.ty) != null) && !["+", "-", "*", "/", "==", "!=", ","].includes(op)) {
+			throw CError.at(t, `${op} of a _Complex`)
+		}
+		return this.g.binary(op, x, y)
+	}
+
 	/// Binary operators binding at least as tightly as min.
 	private binary(min: i32): Val {
 		let x = this.cast()
@@ -1588,9 +1638,9 @@ export class Parser {
 			if (p < min) {
 				return x
 			}
-			this.next()
+			const t = this.next()
 			x = if (op == "&&" || op == "||") this.logic(op, x, p)
-				else this.g.binary(op, this.g.rv(x), this.g.rv(this.binary(p + 1)))
+				else this.arithmetic(t, op, this.g.rv(x), this.g.rv(this.binary(p + 1)))
 		}
 	}
 
@@ -1634,7 +1684,7 @@ export class Parser {
 				return this.suffixes(this.compound(t))
 			}
 			const v = this.g.rv(this.cast())
-			return if (t instanceof Record && !isCompatible(v.ty, t)) this.unionCast(at, t, v) else this.g.cast(v, t)
+			return if (t instanceof Record && t.part == null && !isCompatible(v.ty, t)) this.unionCast(at, t, v) else this.g.cast(v, t)
 		}
 		return this.unary()
 	}
@@ -1685,6 +1735,10 @@ export class Parser {
 				case "__extension__":
 					this.next()
 					return this.cast()
+				case "__real__", "__real", "__imag__", "__imag":
+					this.next()
+					const v = this.cast()
+					return if (startsWith(t.text, "__real")) g.real(v) else g.imag(v)
 				default: return this.postfix()
 			}
 		}
@@ -1780,7 +1834,7 @@ export class Parser {
 			}
 			const value = this.g.rv(this.assign())
 			const param = if (index < ft.params.length) ft.params[index][0] else Void
-			if (!(param instanceof Record) || value.ty instanceof Record) {
+			if (!(param instanceof Record) || param.part != null || value.ty instanceof Record) {
 				args.push(value)
 				continue
 			}
@@ -1811,14 +1865,15 @@ export class Parser {
 			case "number":
 				const c = t.value
 				if (c == null) {
-					throw CError.at(t, `bad number ${t.text}`)
+					const re = imaginary(t.text)
+					const im = if (re == null) null else number(re)
+					if (re == null || im == null || im[0].kind != "float") {
+						throw CError.at(t, `bad number ${t.text}`)
+					}
+					const x = this.constantOf(re, im)
+					return pair(this.g.cast(int(0, Int), x.ty), x)
 				}
-				const [ty, n, x] = c
-				if (ty.kind == "float" && ty.size > 8) {
-					// More exact than x: the back end reads the digits, less the l.
-					return new Val(ty, this.g.b.constFloatOf(this.g.ty(ty), t.text.slice(0, t.text.length - 1)))
-				}
-				return if (ty.kind == "float") float(x, ty) else int(n, ty)
+				return this.constantOf(t.text, c)
 			case "char":
 				const [ty, n] = character(t.text)
 				return int(n, ty)
@@ -1839,6 +1894,16 @@ export class Parser {
 		}
 	}
 
+	/// The constant text, of the type and value c.
+	private constantOf(text: string, c: [Type, i64, f64]): Val {
+		const [ty, n, x] = c
+		if (ty.kind == "float" && ty.size > 8) {
+			// More exact than x: the back end reads the digits, less the l.
+			return new Val(ty, this.g.b.constFloatOf(this.g.ty(ty), text.slice(0, text.length - 1)))
+		}
+		return if (ty.kind == "float") float(x, ty) else int(n, ty)
+	}
+
 	/// texts and the string literals ahead, as one: their elements' type, and their bytes, NUL included.
 	strings(texts: string[] = []): [Type, string] {
 		while (this.peek().kind == "string") {
@@ -1854,6 +1919,18 @@ export class Parser {
 			throw CError.at(t, "an atomic change takes a pointer to an integer or a pointer")
 		}
 		return p
+	}
+
+	/// The builtins __builtin_add_overflow and so on: whether x op y does not fit in what p points to, set to
+	/// its low bits.
+	private overflow(t: Tok, op: string, x: Val, y: Val, p: Val): Val {
+		const to = this.g.deref(this.pointer(t, this.g.rv(p)))
+		for (const ty of [x.ty, y.ty, to.ty]) {
+			if (!isInt(ty) || ty.size > 8) {
+				throw CError.at(t, `${t.text} takes integers of 64 bits at most`)
+			}
+		}
+		return this.g.overflow(if (op == "add") "+" else if (op == "sub") "-" else "*", x, y, to)
 	}
 
 	private identifier(t: Tok, name: string): Val {
@@ -2027,13 +2104,37 @@ export class Parser {
 			case "__atomic_compare_exchange_n": return g.cmpxchg(this.changed(t, a[0]), this.pointer(t, g.rv(a[1])),
 				a[2])
 			case "expect": return a[0]
+			case "add_overflow", "sub_overflow", "mul_overflow":
+				return this.overflow(t, b.slice(0, 3), g.rv(a[0]), g.rv(a[1]), a[2])
+			case "sadd_overflow", "saddl_overflow", "saddll_overflow", "ssub_overflow", "ssubl_overflow",
+				"ssubll_overflow", "smul_overflow", "smull_overflow", "smulll_overflow", "uadd_overflow",
+				"uaddl_overflow", "uaddll_overflow", "usub_overflow", "usubl_overflow", "usubll_overflow",
+				"umul_overflow", "umull_overflow", "umulll_overflow":
+				const ty = pointee(this.pointer(t, g.rv(a[2])).ty)
+				return this.overflow(t, b.slice(1, 4), g.cast(g.rv(a[0]), ty), g.cast(g.rv(a[1]), ty), a[2])
+			case "assume_aligned": return g.cast(g.rv(a[0]), new Ptr(Void))
+			case "complex": return pair(g.rv(a[0]), g.rv(a[1]))
 			case "constant_p":
 				return int(if (a[0].known == "int" || a[0].known == "float") 1 else 0, Int)
 				// The size is unknown: -1 for types 0 and 1, which ask for a maximum, else 0.
 			case "object_size": return int(if (g.rv(a[1]).n < 2) -1 else 0, ULong)
 			case "inf", "inff", "infl": return g.cast(float(1.0 / 0.0, Double), suffixed(b, "inf"))
 			case "huge_val", "huge_valf", "huge_vall": return g.cast(float(1.0 / 0.0, Double), suffixed(b, "huge_val"))
+				// The type _Float128 is long double's where that has 128 bits.
+			case "fabsf128": return g.intrinsic("fabs", LongDouble, g.rv(a[0]))
+			case "copysignf128": return this.libraryCall(t, "copysignl", a)
 			case "fabs", "fabsf", "fabsl": return g.intrinsic("fabs", suffixed(b, "fabs"), g.rv(a[0]))
+			case "isnan", "isinf", "isfinite":
+				const x = g.rv(a[0])
+				if (x.ty.kind != "float") {
+					throw CError.at(t, `${t.text} takes a floating-point number`)
+				}
+				if (b == "isnan") {
+					return g.binary("!=", x, x)
+				}
+				return g.binary(if (b == "isinf") "==" else "<", g.intrinsic("fabs", x.ty, x), g.cast(float(1.0 / 0.0, Double), x.ty))
+				// The registers a landing pad finds the exception and its selector in, by DWARF's numbers.
+			case "eh_return_data_regno": return int(if (a[0].n < 2) a[0].n else -1, Int)
 			case "nan", "nanf", "nanl": return g.cast(float(0.0 / 0.0, Double), suffixed(b, "nan"))
 			case "bswap16", "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount",
 				"popcountl", "popcountll":
@@ -2048,16 +2149,21 @@ export class Parser {
 			default:
 				const chk = startsWith(b, "__") && endsWith(b, "_chk")
 				const lib = if (chk) b.slice(2, b.length - 4) else b
-				if (!(this.scopes.get(lib) instanceof Val)) {
-					const f = this.library.get(lib)
-					if (f == null) {
-						throw CError.at(t, `unsupported builtin ${t.text}`)
-					}
-					this.declareGlobal(lib, f, new Spec(), new Attrs())
-				}
-				return g.call(this.identifier(t, lib), if (chk) unchecked(lib, a) else a)
+				return this.libraryCall(t, lib, if (chk) unchecked(lib, a) else a)
 		}
 		return new Val(Void, 0)
+	}
+
+	/// The call the builtin t makes of the library function name, declared here if the program does not.
+	private libraryCall(t: Tok, name: string, a: Val[]): Val {
+		if (!(this.scopes.get(name) instanceof Val)) {
+			const f = this.library.get(name)
+			if (f == null) {
+				throw CError.at(t, `unsupported builtin ${t.text}`)
+			}
+			this.declareGlobal(name, f, new Spec(), new Attrs())
+		}
+		return this.g.call(this.identifier(t, name), a)
 	}
 
 	/// The offset of the member designator ahead in ty, up to a ): the address of the member of an object
@@ -2101,8 +2207,15 @@ class Init {
 		if (ty instanceof Arr) {
 			return this.array(ty, off)
 		}
-		if (ty instanceof Record) {
+		if (ty instanceof Record && ty.part == null) {
 			this.record(ty, off)
+		} else if (part(ty) != null && this.pending == null && this.p.eat("{")) {
+			// GNU's {re, im}, or C's {z}.
+			const re = this.p.assign()
+			const im = if (this.p.eat(",") && !this.p.is("}")) this.p.assign() else null
+			const g = this.p.g
+			this.end(true)
+			this.put(ty, off, if (im == null) re else pair(g.cast(g.rv(re), part(ty)!), g.cast(g.rv(im), part(ty)!)), null)
 		} else {
 			this.put(ty, off, this.scalar(), null)
 		}
@@ -2127,7 +2240,11 @@ class Init {
 		const g = this.p.g
 		const x = g.cast(g.rv(v), ty)
 		const data = this.data
-		if (data == null) {
+		if (data != null && x.parts != null) {
+			const [re, im] = x.parts
+			this.put(re.ty, off, re, null)
+			this.put(im.ty, off + re.ty.size, im, null)
+		} else if (data == null) {
 			const d = this.at(ty, off)
 			d.bit = bit
 			g.store(d, x)
@@ -2223,7 +2340,7 @@ class Init {
 		// An expression: of its type, or else the first of the members' without braces. A string is only that.
 		if (this.pending == null && this.data == null && !this.p.is("{") && this.p.peek().kind != "string") {
 			const v = this.p.assign()
-			if (v.ty instanceof Record) {
+			if (byAddress(v.ty)) {
 				this.put(ty, off, v, null)
 				return
 			}
@@ -2465,13 +2582,28 @@ function unchecked(lib: string, a: Val[]): Val[] {
 	return out
 }
 
+/// The float constant that GNU's imaginary one text, which has an i or j in its suffix, is i times; null for another.
+function imaginary(text: string): string | null {
+	const n = text.length
+	for (const k of [n - 1, n - 2]) {
+		if (k > 0 && indexOf("iIjJ", text.slice(k, k + 1)) >= 0) {
+			return text.slice(0, k) + text.slice(k + 1, n)
+		}
+	}
+	return null
+}
+
 /// The float type of math.h's function base suffixed by name: f for float, l for long double.
 function suffixed(name: string, base: string): Type {
 	return if (name == base + "f") Float else if (name == base + "l") LongDouble else Double
 }
 
-/// The basic type its words name.
-function basic(words: Word[]): Type {
+/// The basic type its words name, null for a _Complex of integers.
+function basic(words: Word[]): Type | null {
+	if (words.includes("_Complex")) {
+		const t = basic(words.filter(w => w != "_Complex"))
+		return if (t == null) null else if (t.kind == "float") complex(t) else if (words.length == 1) complex(Double) else null
+	}
 	let longs = 0
 	let unsigned = false
 	let signed = false
@@ -2505,7 +2637,7 @@ function isSpecifier(w: string): bool {
 		case "typedef", "extern", "static", "auto", "register", "_Thread_local", "__thread", "inline", "__inline",
 			"__inline__", "_Noreturn", "struct", "union", "enum", "__builtin_va_list", "__int128_t", "__uint128_t",
 			"__int128", "typeof", "__typeof__", "__typeof", "void", "_Bool", "char", "short", "int", "long", "float",
-			"double", "signed", "__signed", "__signed__", "unsigned": true
+			"double", "_Complex", "__complex__", "__complex", "signed", "__signed", "__signed__", "unsigned": true
 		default: isQualifier(w)
 	}
 }
@@ -2520,8 +2652,11 @@ function isQualifier(w: string): bool {
 
 function isVolatileWord(w: string): bool { return w == "volatile" || w == "__volatile" || w == "__volatile__" }
 
-/// t qualified as s says, or null if it cannot be _Atomic.
-function qualified(t: Type, s: Spec): Type | null {
+/// t qualified as s says, or null if it cannot be _Atomic or is null.
+function qualified(t: Type | null, s: Spec): Type | null {
+	if (t == null) {
+		return null
+	}
 	const v = if (s.volatile) volatile(t) else t
 	return if (s.atomic) atomic(v) else v
 }
@@ -2549,6 +2684,8 @@ function intMode(m: string): i32 {
 		case "HI": return 2
 		case "SI": return 3
 		case "DI", "word", "pointer": return 4
+			// What libgcc's comparisons return, a word but on arm64.
+		case "libgcc_cmp_return": return if (arch == "x86_64") 4 else 3
 		case "TI": return 5
 		default: return 0
 	}
@@ -2564,8 +2701,7 @@ function moded(t: Type, mode: i32): Type {
 }
 
 function isAttribute(w: string): bool { return w == "__attribute__" || w == "__attribute" || w == "_Alignas" }
-function isAsmLabel(w: string): bool { return w == "__asm" || w == "__asm__" }
-function isAsm(w: string): bool { return w == "asm" || isAsmLabel(w) }
+function isAsm(w: string): bool { return w == "asm" || w == "__asm" || w == "__asm__" }
 /// Whether n is a value of the integer type t.
 function fits(n: i64, t: Type): bool { return n == wrap(n, t) }
 
@@ -2583,6 +2719,9 @@ function isAssignment(op: string): bool {
 		default: false
 	}
 }
+
+/// Whether an rvalue of type t is known by its address: a struct or union.
+function byAddress(t: Type): bool { return t instanceof Record && t.part == null }
 
 /// The type of c ? a : b.
 function joined(a: Type, b: Type): Type {

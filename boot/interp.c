@@ -2190,6 +2190,7 @@ void *bober_alias(void *di, void *file, const char *name, size_t n, void *type, 
 void *bober_variants(void *di, void *file, void *tag, unsigned at, void **types, int64_t *values, int32_t *offsets,
                      size_t count) { return 0; }
 void *bober_statepoints(void *m, void *tm) { return 0; }
+int bober_failed(void *c) { return 0; }
 
 int main(int argc, char **argv) {
   pthread_attr_t attr;

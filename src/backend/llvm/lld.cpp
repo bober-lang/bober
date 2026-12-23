@@ -63,6 +63,7 @@ int bober_lldb_dap(int n, const char **args) { return lldb_dap_main(n, const_cas
 LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
 	LLVMCodeGenOptLevel level) {
 	llvm::TargetOptions o;
+	o.UseInitArray = true; // constructors in .init_array, as clang has them: .ctors, the default, no C library reads now
 	o.MCOptions.MachORelocatableDwarf = true;
 	o.MCOptions.LibraryOptions = &llvm::cl::getCAPILibraryOptions(); // -mllvm's
 	auto *target = reinterpret_cast<llvm::Target *>(t); // as TargetMachineC.cpp unwraps one
@@ -696,6 +697,8 @@ LLVMMetadataRef bober_record(LLVMDIBuilderRef di, LLVMMetadataRef file, const ch
 	return wrap(b.createStructType(f, StringRef(name, n), f, 0, bits, 0, DINode::FlagZero, nullptr,
 		b.getOrCreateArray(fields), 0, nullptr, StringRef(id, len), nullptr, 0, typeKey(b, f->getContext(), {key, size})));
 }
+
+int bober_failed(LLVMContextRef c) { return llvm::unwrap(c)->getDiagHandlerPtr()->HasErrors; }
 
 LLVMMetadataRef bober_alias(LLVMDIBuilderRef di, LLVMMetadataRef file, const char *name, size_t n,
 	LLVMMetadataRef type, const char *key, size_t size) {

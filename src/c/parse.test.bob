@@ -29,6 +29,9 @@ function error(src: string): string {
 	return ""
 }
 
+/// The clobbers of every asm on x86-64, after its own.
+const flags = if (arch == "x86_64") ",~{dirflag},~{fpsr},~{flags}" else ""
+
 /// Whether a line of the module, its indentation aside, starts with prefix.
 function has(ir: string, prefix: string): bool { return split(ir, "\n").some(l => startsWith(trim(l), prefix)) }
 
@@ -109,12 +112,12 @@ test "asm statements become inline asm; a + operand is also an input, tied to it
 	const ir = compile("int f(int x, long y) { __asm__ volatile(\"add %w0, %w0, %w1 // $%%\" : \"+r\"(x) : \"r\"(y)"
 		+ " : \"memory\"); return x; }")
 	assert has(ir,
-		"%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // $$%\", \"=r,r,0,~{memory}\"" + "(i64 %6, i32 %7)")
+		"%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // $$%\", \"=r,r,0,~{memory}" + flags + "\"(i64 %6, i32 %7)")
 }
 
 test "asm operands may be named, as %[name] or with a modifier as %w[name]" {
 	const ir = compile("int f(int x, long y) { __asm__(\"add %w[x], %w[x], %w[y] // %%[x]\" : [x] \"+r\"(x) : [y] \"r\"(y)); return x; }")
-	assert has(ir, "%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // %[x]\", \"=r,r,0\"(i64 %6, i32 %7)")
+	assert has(ir, "%8 = call i32 asm sideeffect \"add ${0:w}, ${0:w}, ${1:w} // %[x]\", \"=r,r,0" + flags + "\"(i64 %6, i32 %7)")
 }
 
 test "file-scope asm goes to the module as is" {
@@ -129,6 +132,24 @@ test "a weak definition is one another module may override, also if a declaratio
 	assert has(ir, "@x = weak global")
 }
 
+test "a _Complex has no order, remainder or bits" {
+	assert error("int f(double _Complex a) { return a < 1; }") == "t.c:1:37: < of a _Complex"
+	assert error("void f(double _Complex a) { a %= 2; }") == "t.c:1:31: % of a _Complex"
+}
+
+test "constructors and destructors go to LLVM's list by priority, a destructor for atexit to call" {
+	const ir = compile("__attribute__((constructor)) static void a(void) {} __attribute__((constructor(101), destructor(200))) void b(void) {}")
+	assert has(ir, "@llvm.global_ctors = appending global [3 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @a, ptr null }, "
+		+ "{ i32, ptr, ptr } { i32 101, ptr @b, ptr null }, { i32, ptr, ptr } { i32 200, ptr @b.atexit, ptr null }]")
+	assert has(ir, "%2 = call i32 @atexit(ptr @b)")
+}
+
+test "a used definition is kept, though nothing names it" {
+	const ir = compile("__attribute__((used)) static int f(void) { return 1; } static int x __attribute__((used));"
+		+ " int h(void) __attribute__((used));")
+	assert has(ir, "@llvm.compiler.used = appending global [2 x ptr] [ptr @f, ptr @x], section \"llvm.metadata\"")
+}
+
 test "an alias is another name of a function, global or alias defined in the unit, static if it is; a static function may take the name itself" {
 	const ir = compile("static int f(void) { return 1; } extern __typeof__(f) g __attribute__((weak, alias(\"f\"))); static int h(void) __attribute__((alias(\"f\"))); int x; extern int y __attribute__((alias(\"x\"))); extern int z __attribute__((alias(\"y\")));")
 	assert has(ir, "define weak dso_local i32 @g()")
@@ -140,7 +161,7 @@ test "an alias is another name of a function, global or alias defined in the uni
 
 test "the asm constraint g, any operand, is a register" {
 	const ir = compile("void f(int x) { __asm__(\"\" : \"+g\"(x) : \"g\"(x)); }")
-	assert has(ir, "%6 = call i32 asm sideeffect \"\", \"=r,r,0\"(i32 %4, i32 %5)")
+	assert has(ir, "%6 = call i32 asm sideeffect \"\", \"=r,r,0" + flags + "\"(i32 %4, i32 %5)")
 }
 
 test "a K&R definition types its parameters by the declarations before its body, a float as a double" {
@@ -329,9 +350,9 @@ test "a declaration agrees with the others of its name, and a call with its prot
 
 test "an ignored attribute warns once, where it is first seen" {
 	const p = new Parser(new Lexer(new File("t.c",
-		"__attribute__((constructor)) void f(void);\n[[gnu::__constructor__]] void g(void);")), new Nothing())
+		"__attribute__((no_reorder)) void f(void);\n[[gnu::__no_reorder__]] void g(void);")), new Nothing())
 	p.unit()
-	assert p.warnings.length == 1 && p.warnings[0].toString() == "t.c:1:16: ignored attribute constructor"
+	assert p.warnings.length == 1 && p.warnings[0].toString() == "t.c:1:16: ignored attribute no_reorder"
 }
 
 /// The warnings parsing src gives, one per line.
@@ -469,3 +490,25 @@ test "a declaration introduced after the target's minimum version, or weak_impor
 	assert indexOf(ir, "icmp ne ptr @f, null") > 0 && indexOf(ir, "icmp ne ptr @x, null") > 0 // not folded to true
 }
 
+
+test "an asm operand that is a register variable is in its register" {
+	const [n, r] = if (arch == "x86_64") ["r10", "r8"] else ["x8", "x0"]
+	const ir = compile(`long f(long a) { register long n __asm__("${n}") = 1; register long r __asm__("${r}") = a; __asm__("svc 0" : "=r"(r) : "r"(n), "0"(r)); return r; }`)
+	assert has(ir, `%9 = call i64 asm sideeffect "svc 0", "={${r}},{${n}},0${flags}"(i64 %7, i64 %8)`)
+}
+
+test "the asm constraint Q is memory but on x86-64" {
+	const ir = compile("void f(int *p, int x) { int r; __asm__(\"stxr %w0, %w2, %1\" : \"=&r\"(r), \"=Q\"(*p) : \"r\"(x)); }")
+	assert arch == "x86_64" || has(ir, "%9 = call i32 asm sideeffect \"stxr ${0:w}, ${2:w}, ${1}\", \"=&r,=*Q,r\"(ptr elementtype(i32) %7, i32 %8)")
+}
+
+test "an access at a constant address is one" {
+	const ir = compile("int f(void) { *(volatile char *)0 = 0; *(int *)16 = 1; return *(int *)0; }")
+	assert has(ir, "store volatile i8 0, ptr null") && has(ir, "store i32 1, ptr inttoptr (i64 16 to ptr)")
+}
+
+test "the overflow builtins take integers" {
+	assert error("int r; int f(double x) { return __builtin_add_overflow(x, 1, &r); }")
+		== "t.c:1:33: __builtin_add_overflow takes integers of 64 bits at most"
+	assert error("_Complex int x;") == "t.c:1:14: a _Complex of integers is not supported"
+}

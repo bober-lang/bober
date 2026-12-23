@@ -9,7 +9,7 @@ import { dollar, isAlphabetic, isDigit, percent } from "../../std/ascii"
 import { max } from "../../std/math"
 import { arch, target, triple } from "../target"
 import * as c from "../../std/c"
-import { bober_alias, bober_compile_unit, bober_part, bober_record, bober_reference, bober_statepoints,
+import { bober_alias, bober_compile_unit, bober_failed, bober_part, bober_record, bober_reference, bober_statepoints,
 	bober_target_machine, bober_variants } from "./llvm/lld.h"
 import { LLVMAdd, LLVMAddAttributeAtIndex, LLVMAddCallSiteAttribute, LLVMAddCase, LLVMAddClause, LLVMAddDestination,
 	LLVMAddFunction, LLVMAddGlobal, LLVMAddModuleFlag, LLVMAddrSpaceCast, LLVMAnd, LLVMAppendBasicBlockInContext,
@@ -107,10 +107,13 @@ export class LLVM implements Backend {
 	/// The records debugStruct made, whose count is each one's identifier: it keeps LLVM from merging two alike records
 	/// and freeing the one the emitter's debugTypes still holds.
 	private records = 0
-	/// Whether collected was called; the layouts made, by type, and the entries of the roots.
+	/// Whether collected was called; the layouts made, by type; and what LLVM is to keep
+	/// though it sees nothing name it: the entries of the roots, and what keep was told.
 	private gc = false
 	private layouts = new HashMap[Type, Value]()
 	private roots: Value[] = []
+	/// What startup was told to run, as LLVM's list has it.
+	private starts: Value[] = []
 	/// The unit what is defined from here on goes in (unit), the unit of each function and global defined, and the
 	/// layouts of each unit.
 	private part: u32 = 0
@@ -551,27 +554,27 @@ export class LLVM implements Backend {
 	vaStart(ap: Value) { this.intrinsic("llvm.va_start", [this.ptr()], [ap]) }
 	frameAddress(): Value { return this.intrinsic("llvm.frameaddress", [this.ptr()], [this.constInt(this.int(32), 0)]) }
 
-	/// An operand in memory is an indirect one, *m, passed by its pointer, whose elementtype is what is there.
+	/// An operand in memory is an indirect one, as *m, passed by its pointer, whose elementtype is what is there.
 	asm(text: string, outs: Operand[], ins: Operand[], clobbers: string[]): Value[] {
 		let cons = ""
 		const types: Type[] = []
 		const args: Value[] = []
 		const argTypes: Type[] = []
-		const memory: [i32, Type][] = []
+		const indirect: [i32, Type][] = []
 		const constraint = (c: string) => {
 			cons += (if (cons == "") "" else ",") + c
 		}
 		const operand = (o: Operand, out: bool) => {
-			constraint((if (out) "=" else "") + (if (o.c == "m") "*m" else register(o.c)))
-			if (out && o.c != "m") {
+			constraint((if (out) "=" else "") + (if (o.inMemory()) "*" + o.c else register(o.c)))
+			if (out && !o.inMemory()) {
 				types.push(o.t)
 				return
 			}
-			if (o.c == "m") {
-				memory.push([args.length, o.t])
+			if (o.inMemory()) {
+				indirect.push([args.length, o.t])
 			}
 			args.push(o.v)
-			argTypes.push(if (o.c == "m") this.ptr() else o.t)
+			argTypes.push(if (o.inMemory()) this.ptr() else o.t)
 		}
 		for (const o of outs) {
 			operand(o, true)
@@ -582,13 +585,19 @@ export class LLVM implements Backend {
 		for (const c of clobbers) {
 			constraint(`~{${c}}`)
 		}
+		// As GCC has it, any asm on x86-64 changes the flags.
+		if (arch == "x86_64") {
+			for (const c of ["dirflag", "fpsr", "flags"]) {
+				constraint(`~{${c}}`)
+			}
+		}
 		const rt = if (types.length == 0) this.void() else if (types.length == 1) types[0] else this.struct(types)
 		const ft = this.fn(rt, argTypes)
 		const template = asmText(text)
 		const callee = LLVMGetInlineAsm(ft, template, template.length as u64, cons, cons.length as u64, 1, 0,
 			LLVMInlineAsmDialectATT as u32, 0)
 		const r = this.call(ft, callee, args)
-		for (const [k, t] of memory) {
+		for (const [k, t] of indirect) {
 			this.attr(r, k + 1, "elementtype", t)
 		}
 		const out: Value[] = []
@@ -713,6 +722,24 @@ export class LLVM implements Backend {
 		return if (this.sp == 0) 0 else LLVMDIBuilderCreateDebugLocation(this.ctx, line, col, this.sp, 0)
 	}
 
+	startup(fn: Value, priority: i32) {
+		this.starts.push(this.constStruct([this.constInt(this.int(32), priority), fn, this.constZero(this.ptr())]))
+	}
+
+	keep(v: Value) { this.roots.push(v) }
+
+	/// LLVM's list name of elems, which linking modules appends; none if empty.
+	private list(name: string, elems: Value[]): Value {
+		if (elems.length == 0) {
+			return 0
+		}
+		const t = LLVMTypeOf(elems[0])
+		const g = LLVMAddGlobal(this.m, LLVMArrayType2(t, elems.length as u64), name)
+		LLVMSetInitializer(g, this.constArray(t, elems))
+		LLVMSetLinkage(g, LLVMAppendingLinkage as u32)
+		return g
+	}
+
 	/// Completes the debug information, after which no more is taken.
 	private finish() {
 		if (this.di != 0) {
@@ -722,13 +749,11 @@ export class LLVM implements Backend {
 		}
 		if (this.roots.length > 0) {
 			// Kept, unreferenced as they are, through optimizing and LTO to the linker.
-			const t = LLVMArrayType2(this.ptr(), this.roots.length as u64)
-			const used = LLVMAddGlobal(this.m, t, "llvm.compiler.used")
-			LLVMSetInitializer(used, this.constArray(this.ptr(), this.roots))
-			LLVMSetLinkage(used, LLVMAppendingLinkage as u32)
-			LLVMSetSection(used, "llvm.metadata")
+			LLVMSetSection(this.list("llvm.compiler.used", this.roots), "llvm.metadata")
 			this.roots = []
 		}
+		this.list("llvm.global_ctors", this.starts)
+		this.starts = []
 	}
 
 	/// Pointers in address space 1 are made non-integral, so that LLVM keeps them pointers, which only a ref's
@@ -816,6 +841,14 @@ export class LLVM implements Backend {
 		this.compiled()
 		const kind = if (asm) LLVMAssemblyFile else LLVMObjectFile
 		checked(err => LLVMTargetMachineEmitToFile(this.tm, this.m, path, kind as u32, err) as u64)
+		this.emitted()
+	}
+
+	/// Throws if LLVM reported an error, on stderr, as it emitted code.
+	private emitted() {
+		if (bober_failed(this.ctx) != 0) {
+			throw new CompileError("LLVM cannot compile this")
+		}
 	}
 
 	/// Puts each function defined so far that has no section in one of its own, for a linker to drop those nothing names;
@@ -836,6 +869,7 @@ export class LLVM implements Backend {
 		this.compiled()
 		const buf = [0 as u64]
 		checked(err => LLVMTargetMachineEmitToMemoryBuffer(this.tm, this.m, LLVMObjectFile as u32, err, buf) as u64)
+		this.emitted()
 		const s = c.fromCBytes(LLVMGetBufferStart(buf[0]) as u64, LLVMGetBufferSize(buf[0]))
 		LLVMDisposeMemoryBuffer(buf[0])
 		return s
@@ -1487,13 +1521,16 @@ function checked(f: (err: u64[]) => u64) {
 	}
 }
 
-/// The constraint c as LLVM spells it: g, any operand, is a register, and on x86-64 the letters a, b, c, d, S
-/// and D name one register each.
+/// The constraint c as LLVM spells it: g, any operand, is a register, and on x86-64 the letters a, b, c, d, S,
+/// D, t and u name one register each. One in braces already is a register of its own.
 function register(c: string): string {
+	if (indexOf(c, "{") >= 0) {
+		return c
+	}
 	let out = ""
 	for (const ch of c) {
-		const k = if (arch == "x86_64") indexOf("abcdSD", chr(ch)) else -1
-		out += if (chr(ch) == "g") "r" else if (k < 0) chr(ch) else ["{ax}", "{bx}", "{cx}", "{dx}", "{si}", "{di}"][k]
+		const k = if (arch == "x86_64") indexOf("abcdSDtu", chr(ch)) else -1
+		out += if (chr(ch) == "g") "r" else if (k < 0) chr(ch) else ["{ax}", "{bx}", "{cx}", "{dx}", "{si}", "{di}", "{st}", "{st(1)}"][k]
 	}
 	return out
 }

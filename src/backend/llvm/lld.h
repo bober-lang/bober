@@ -37,6 +37,10 @@ LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, c
 /// src/gc.c reads them.
 LLVMErrorRef bober_statepoints(LLVMModuleRef m, LLVMTargetMachineRef tm);
 
+/// Whether LLVM has reported an error in c, as of inline assembly that no register fits: it goes on to emit code
+/// without what is wrong, and the C API tells only of an error of the file's.
+int bober_failed(LLVMContextRef c);
+
 /// A module, in m's context, of the n globals defs of m, each defined as there, of each other global of m they use a
 /// declaration, and of llvm.compiler.used those of defs it lists.
 LLVMModuleRef bober_part(LLVMModuleRef m, LLVMValueRef *defs, size_t n);
