@@ -20,10 +20,10 @@
 //! card is 512 bytes of the heap, a byte of the 128 MiB before it, which the write barrier sets for each place a ref is
 //! stored to, of a value of up to REACH bytes only that of its first (src/backend/backend.bob); so an old object holds
 //! a ref to a young or new one only on a dirty card or in the REACH bytes after one, and a fiber that has not run since
-//! a collection none. A major collection, once the old objects take over 64 MiB and two to four times the bytes live
-//! after the last, the more the less of what became old before the last had died by it, traces from every fiber and
-//! marks each old object it reaches in place, freeing those left unmarked onto the free lists promotion takes from.
-//! Each cleans every card.
+//! a collection none. A major collection, once the old objects take over 64 MiB, twice what makes a minor one, and two
+//! to four times the bytes live after the last, the more the less of what became old before the last had died by it,
+//! traces from every fiber and marks each old object it reaches in place, freeing those left unmarked onto the free
+//! lists promotion takes from. Each cleans every card.
 //! BOBER_GC_VERIFY=1 checks after each minor's trace that no old object or fiber left still holds a ref to a young
 //! object, as one that a missed barrier hides would.
 
@@ -79,7 +79,7 @@ static const struct { uint32_t size, inv; } classes[3 * CLASSES] = { SIZE_CLASSE
 #undef SIZE_CLASSES
 #undef SZ
 static uint8_t classOf[SMALL / 16 + 1];
-static int64_t every = 32 << 20;  // how much allocated collects
+static int64_t every = 32 << 20;  // how much allocated collects, BOBER_GC_EVERY
 static bool verify;
 static int64_t allocs, allocated, collections, majors;  // in all, for BOBER_GC_STATS, allocs of an isolate once it ends
 
@@ -96,6 +96,7 @@ typedef struct {
   uint32_t id, owned;            // the isolate's, and its first page, which links its others
   uint32_t end;                  // past the last page it took, of which all its are below
   uint32_t bumped[3 * CLASSES];  // the young page of each class being bumped through
+  uint32_t filled[3 * CLASSES];  // the old page of each class being filled, 0 if none
   char *spare[3 * CLASSES];      // the old slots of each class free, each linked through its first word
   int64_t reserved;  // what young may reach without a collection, as bober_reserve promised
   int64_t young;     // what has been allocated since the last collection
@@ -150,7 +151,7 @@ static void stats(void) {
 
 /// Starts the running thread's heap, of isolate id, whose entry's frame pointer is at.
 static void begin(uint32_t id, void **at) {
-  h_ = (Heap){.id = id, .major = 64 << 20, .bottom = at, .lets = calloc(1, lets_size + 1)};
+  h_ = (Heap){.id = id, .major = 2 * every, .bottom = at, .lets = calloc(1, lets_size + 1)};
   if (!h_.lets) fputs("out of memory\n", stderr), exit(1);
 }
 
@@ -196,9 +197,9 @@ void bober_gc_start(void **at) {
   refs = (uint64_t *)(heap + n), marks = refs + n / 512;
   for (const Let *l = bober_lets; l < bober_lets_end; l++)
     if (l->offset) *l->offset = lets_size, lets_size += (l->size + 15) & ~15;
-  begin(0, at);
   const char *e = getenv("BOBER_GC_EVERY");
   if (e) every = atoll(e);
+  begin(0, at);
   verify = getenv("BOBER_GC_VERIFY");
   if (getenv("BOBER_GC_STATS")) atexit(stats);
 }
@@ -264,16 +265,16 @@ static void release(uint32_t p, int n) {
   pthread_mutex_unlock(&page_mu);
 }
 
-/// An old slot of class c, its bits 0, counted in olds, from its free list, which a new page refills.
+/// An old slot of class c, its bits 0, counted in olds: a free one, or else the next of the page being filled, whose
+/// memory is so only taken as it fills.
 static char *promoted(int c) {
   uint32_t sz = classes[c].size;
-  if (!h_.spare[c]) {
-    uint32_t p = take(1, OLD);
-    pages[p].class = c, pages[p].used = PAGE;
-    for (char *h = at(p); h + sz <= at(p + 1); h += sz) *(char **)h = h_.spare[c], h_.spare[c] = h;
-  }
   char *h = h_.spare[c];
-  h_.spare[c] = *(char **)h, h_.olds += sz;
+  h_.olds += sz;
+  if (h) return h_.spare[c] = *(char **)h, h;
+  uint32_t p = h_.filled[c];
+  if (!p || pages[p].used + sz > PAGE) p = h_.filled[c] = take(1, OLD), pages[p].class = c;
+  h = at(p) + pages[p].used, pages[p].used += sz;
   return h;
 }
 
@@ -592,13 +593,15 @@ static void collect(bool freezing) {
       put(marks, cell(at(p)), 0), live += size, h_.olds += g->new ? size : 0, g->new = false;
     } else if (g->kind == OLD) {
       int64_t n = 0, size = classes[g->class].size;
-      for (char *h = at(p); h + size <= at(p + 1); h += size) n += bit(marks, cell(h));
+      char *end = at(p) + g->used;
+      for (char *h = at(p); h < end; h += size) n += bit(marks, cell(h));
       if (!n) {
+        if (h_.filled[g->class] == p) h_.filled[g->class] = 0;
         *pp = next[p], release(p, 1);
         continue;
       }
       live += n * size;
-      for (char *h = at(p); h + size <= at(p + 1); h += size)
+      for (char *h = at(p); h < end; h += size)
         if (bit(marks, cell(h))) put(marks, cell(h), 0);
         else {
           if (g->class < CLASSES) fill(refs, word(h), word(h + size), 0);
@@ -613,7 +616,7 @@ static void collect(bool freezing) {
     // live: twice live if all of it died, at most four times if little did.
     double dead = h_.olds - live, since = h_.olds - h_.kept;
     int64_t more = dead * 3 <= since ? 3 * live : dead >= since ? live : live * since / dead;
-    h_.kept = h_.olds = live, h_.major = live + more > 64 << 20 ? live + more : 64 << 20;
+    h_.kept = h_.olds = live, h_.major = live + more > 2 * every ? live + more : 2 * every;
   }
   pthread_mutex_lock(&page_mu);
   allocated += h_.young, collections++, majors += !h_.minor;
@@ -637,7 +640,8 @@ void bober_freeze(void) {
   for (uint32_t p = h_.owned; p; p = next[p]) {
     int n = pages[p].kind == BIG ? pages[p].pages : 1;
     int64_t size = pages[p].kind == BIG ? n * PAGE : classes[pages[p].class].size;
-    for (char *h = at(p); pages[p].class >= 2 * CLASSES && h + size <= at(p + n); h += size)
+    char *end = pages[p].kind == BIG ? at(p + n) : at(p) + pages[p].used;
+    for (char *h = at(p); pages[p].class >= 2 * CLASSES && h + size <= end; h += size)
       ((int64_t *)h)[1] = -1;  // a string's buffer, used up to past its end, so that none appends to it
     for (int i = 0; i < n; i++) pages[p + i].kind = FROZEN;
     mprotect(at(p), (int64_t)n * PAGE, PROT_READ);

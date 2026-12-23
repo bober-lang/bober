@@ -80,3 +80,50 @@ X
 # Not by run, as whose process the program would count bober's own peak.
 "$bober" build -release -o big big.bob
 ./big "$(uname)"
+# A program told to collect often stays small: what is held of each size takes its own bytes of the pages it is moved
+# to, not all of each, and what dies old goes soon, not once there are 64 MiB of it.
+cat > old.bob <<'X'
+import { args } from "std/process"
+import { RUSAGE_SELF, getrusage, rusage } from "sys/resource.h"
+
+class Box { v = 0 }
+
+let bytes: u8[][] = []
+let boxes: Box[][] = []
+let ring: u8[][] = []
+let last: u8[] = []
+
+function peak(): i64 {
+	const u = new rusage()
+	getrusage(RUSAGE_SELF, u)
+	return (u.ru_maxrss as i64) / (if (args()[0] == "Darwin") 1 << 10 else 1)
+}
+
+function small(kib: i64, most: i64): string {
+	return if (kib < most) "small" else `${kib} KiB`
+}
+
+function main() {
+	const before = peak()
+	for (const i of 1 ... 80) {
+		bytes.push(new u8[](i * 100))
+		boxes.push(new Box[](i * 12))
+	}
+	for (const _ of 0 ... 100000) {
+		last = new u8[](100)
+	}
+	// The pages of macOS are of 16 KiB, not 4.
+	const held = small(peak() - before, if (args()[0] == "Darwin") 4000 else 1000)
+	for (const i of 0 ... 100000) {
+		const b = new u8[](i * 97 % 8000 + 1)
+		if (i < 64) {
+			ring.push(b)
+		} else {
+			ring[i % 64] = b
+		}
+	}
+	print(`${held} ${small(peak(), 24 << 10)}`)
+}
+X
+"$bober" build -release -o old old.bob
+BOBER_GC_EVERY=65536 ./old "$(uname)"
