@@ -115,6 +115,8 @@ export class LLVM implements Backend {
 	/// layouts of each unit.
 	private part: u32 = 0
 	private homes = new HashMap[Value, u32]()
+	/// Of each unit, what it defines by a name another unit had first, which LLVM gave another in the module.
+	private renamed = new HashMap[u32, HashMap[string, Value]]()
 	private layoutsOf = new HashMap[u32, HashMap[Type, Value]]()
 	/// The access tags of an array's header and of its elements, once aliasing made them.
 	private tbaa: u64[] = []
@@ -186,11 +188,11 @@ export class LLVM implements Backend {
 
 	/// Another unit's too, but a local one: each unit has its own.
 	function(name: string, t: Type, local: bool): Value {
-		const f = LLVMGetNamedFunction(this.m, name)
-		if (f != 0 && (!local || this.homes.get(f) == this.part)) {
+		const f = if (local) this.named(name) else LLVMGetNamedFunction(this.m, name)
+		if (f != 0) {
 			return f
 		}
-		const fn = linkage(LLVMAddFunction(this.m, name, t), local)
+		const fn = this.own(name, () => linkage(LLVMAddFunction(this.m, name, t), local))
 		// Each keeps its frame pointer, by which the collector walks frames (src/gc.c), as debuggers and profilers do.
 		LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex as u32, this.stringAttr("frame-pointer", "all"))
 		if (this.small) {
@@ -207,7 +209,19 @@ export class LLVM implements Backend {
 	/// Not one another unit made, as each unit names its own (unit).
 	named(name: string): Value {
 		const v = this.symbol(name)
-		return if ((this.homes.get(v) ?? this.part) != this.part) 0 else v
+		return if ((this.homes.get(v) ?? this.part) == this.part) v else this.renamed.get(this.part)?.get(name) ?? 0
+	}
+
+	/// What make adds to the module as name, noted if another unit has the name.
+	private own(name: string, make: () => Value): Value {
+		const taken = this.symbol(name) != 0
+		const v = make()
+		if (taken) {
+			const mine = this.renamed.get(this.part) ?? new HashMap[string, Value]()
+			mine.set(name, v)
+			this.renamed.set(this.part, mine)
+		}
+		return v
 	}
 
 	private symbol(name: string): Value {
@@ -284,7 +298,7 @@ export class LLVM implements Backend {
 	}
 
 	literal(name: string, init: Value): Value {
-		const g = LLVMAddGlobal(this.m, LLVMTypeOf(init), name)
+		const g = this.own(name, () => LLVMAddGlobal(this.m, LLVMTypeOf(init), name))
 		LLVMSetInitializer(g, init)
 		LLVMSetGlobalConstant(g, 1)
 		this.weak(g)
@@ -836,7 +850,7 @@ export class LLVM implements Backend {
 	}
 
 	/// The objects of its n units, as many as it has: each optimized and made of a module of what the unit defines
-	/// (bober_part), the rest of the module named.
+	/// (bober_part), the rest of the module named, and named as the unit does: a literal's name is the program's.
 	objects(n: u32): string[] {
 		this.finish()
 		const defs: Value[][] = []
@@ -856,12 +870,19 @@ export class LLVM implements Backend {
 		add(LLVMGetFirstGlobal(this.m), v => LLVMGetNextGlobal(v))
 		add(LLVMGetFirstGlobalAlias(this.m), v => LLVMGetNextGlobalAlias(v))
 		const whole = this.m
-		const objects = defs.map(ds => {
+		const objects: string[] = []
+		for (const i of 0 ... defs.length - 1) {
+			const ds = defs[i]
 			this.m = bober_part(whole, ds, ds.length as u64)
-			const o = this.object()
+			for (const [name, v] of this.renamed.get(i as u32) ?? new HashMap[string, Value]()) {
+				const size = [0 as u64]
+				const p = LLVMGetValueName2(v, size)
+				const mine = this.symbol(c.fromCBytes(p, size[0]))
+				LLVMSetValueName2(mine, name, name.length as u64)
+			}
+			objects.push(this.object())
 			LLVMDisposeModule(this.m)
-			return o
-		})
+		}
 		this.m = whole
 		return objects
 	}
