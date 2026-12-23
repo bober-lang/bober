@@ -135,7 +135,7 @@ A package lists its own C libraries in `bober.pkg`. Bober compiles C sources its
 
 `link` names targets of the packages the project installs for `find_package`. For a project that installs none, or to add linker flags, write a small CMake project around it and use `target_link_libraries` and `target_link_options` there. A plain C library takes linker flags in `flags`; paths there are relative to its `src`, but as they are after `-Wl,`.
 
-`-release -target x86_64-linux` cross-compiles Bober and C sources with nothing else installed. For a CMake project, Bober tells CMake the target's system, CPU, triple and sysroot, and your `toolchain` file supplies the compiler and, for C++, a C++ standard library built for musl. Bober ships none.
+`-release -target x86_64-linux` cross-compiles Bober and C sources with nothing else installed. The first build for a target compiles its C library from the sources Bober ships and caches it. For a CMake project, Bober tells CMake the target's system, CPU, triple and sysroot, and your `toolchain` file supplies the compiler and, for C++, a C++ standard library built for musl. Bober ships none.
 
 When targeting JavaScript (`-js`, highly experimental), imports tagged `@TypeScript` read `.d.ts` typings directly ([src/dts.bob](src/dts.bob)) and automatically await `Promise`-returning functions:
 

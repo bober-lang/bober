@@ -30,7 +30,7 @@ import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
 import { arch, cross, host, platformOf, sysroot, target, targetName, targets, triple } from "./target"
-import { chr, codePoint, lower as lowercase, replace, split, trim, unquoted, utf8 } from "../std/string"
+import { chr, codePoint, lower as lowercase, parseInt, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import { Bodies, Reached, abi, header, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
@@ -70,6 +70,7 @@ import { Mono, digest, mono, shapes } from "./mono"
 import { Parser } from "./parse"
 import { builtin, root, shown } from "./root"
 import { CLib, Identity, Package, builds, dir, given, here, isName, load, nearest, out } from "./pkg"
+import { compile, foreignRoot } from "./sysroot"
 import { notice, update, version } from "./update"
 import { wasm } from "./wasm"
 import * as process from "../std/process"
@@ -93,7 +94,7 @@ class Flags @optarg.Cc {
 }
 
 type Command = Run | Install | Test | Check | Format | Init | Help | Version | Update | Report | Skill | Build | Bundle
-	| Lower | CompileUnit | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver | Dbg
+	| Lower | CompileUnit | CompileSysroot | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver | Dbg
 /// The commands that build a program.
 type Builds = Run | Test | Build | Dbg
 
@@ -156,8 +157,8 @@ export class Run @optarg.Cc {
 	args: string[] @optarg.Rest @optarg.Value["<file | @ns/name> [args]"] = []
 }
 
-/// The -target of run and build. A package has another target's files in targets/ (targets.sh); in bober's checkout its
-/// C library is in build/<target>/musl, as the build/musl of that target's package.
+/// The -target of run and build. A package has another target's files in targets/ (targets.sh) and builds its C library
+/// (src/sysroot.bob); in bober's checkout that is in build/<target>/musl, as the build/musl of that target's package.
 class Target @optarg.Cc {
 	/// with -release, build for another platform, e.g. x86_64-linux; does not run it
 	target: string @optarg.Verbose @optarg.Value["<target>"] = ""
@@ -258,6 +259,11 @@ class CompileUnit @optarg.Cc @optarg.Verbose @optarg.Name["compile-unit"] {
 	/// compile for another platform, e.g. x86_64-linux
 	target: string @optarg.Verbose @optarg.Value["<target>"] = "" // only of a unit that names no C (src/bc/file.bob)
 	args: string[] @optarg.Rest @optarg.Value["<file>"] = []
+}
+
+/// compile part of a target's C library, for the first build for it
+class CompileSysroot @optarg.Cc @optarg.Verbose @optarg.Name["compile-sysroot"] {
+	args: string[] @optarg.Rest @optarg.Value["<sources> <dir> <i> <n>"] = [] // src/sysroot.bob's compile's
 }
 
 /// optimize unchanged modules in the background; started by builds
@@ -502,14 +508,16 @@ function main(): u8 {
 		else if (c instanceof CompileUnit && c.args.length == 1) loweredFor(given(c.args[0]))
 		else cross
 	const wanted = if (c instanceof CompileUnit && asked == host) "" else asked
-	let files = "" // the package's of wanted, if another's; not for compile-unit, whose unit names builtin/ by bober's root
+	// Those of wanted, if another's, in a package (src/sysroot.bob); not for compile-unit, whose unit names builtin/ by
+	// bober's root.
+	let files = ""
 	if (wanted != "") {
 		const p = platformOf(wanted)
 		if (p == null) {
 			print(`bober: unknown target \`${wanted}\`; the targets are ${targets()}`)
 			return 2
 		}
-		if (!(c instanceof CompileUnit)) {
+		if (!(c instanceof CompileUnit || c instanceof CompileSysroot)) {
 			if (!((c instanceof Run || c instanceof Build) && c.compile.release)) {
 				print("bober: building for another platform needs `-release`: bober build -release -target <target> <file>")
 				return 2
@@ -523,7 +531,15 @@ function main(): u8 {
 						else `bober: cannot build for ${wanted}: its C library is not at ${at}${p.hint}`)
 					return 2
 				}
-				files = if (packaged()) at else ""
+				if (packaged()) {
+					setenv("BOBER_TARGET", wanted, 1) // whose C library processes of bober compile
+					try {
+						files = rooted(foreignRoot(parent(others), at, wanted)) // as this starts over where bober was started
+					} catch (e: CompileError | IoError) {
+						print(e)
+						return 1
+					}
+				}
 			}
 		}
 	}
@@ -781,6 +797,10 @@ bober: or paste it at https://github.com/bober-lang/bober/issues/new/choose\n`)
 		}
 		case CompileUnit: if (c.args.length == 1 && c.o != "") {
 			save(given(c.o), compileUnit(readFile(source(c.args[0]))))
+			return 0
+		}
+		case CompileSysroot: if (c.args.length == 4) {
+			compile(c.args[0], c.args[1], parseInt(c.args[2]), parseInt(c.args[3]))
 			return 0
 		}
 		case Reconcile:
@@ -2769,10 +2789,12 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 			throw new Unkept(`the image lacks ${v}`)
 		}
 	})
-	libraries(l, stubs)
-	for (const m of if (c.release) [] else mains) {
-		l.export(entry(p, m, false))
-		l.export(entry(p, m, true))
+	if (!c.release) { // whose image only holds the objects executable links, naming none
+		libraries(l, stubs)
+		for (const m of mains) {
+			l.export(entry(p, m, false))
+			l.export(entry(p, m, true))
+		}
 	}
 	const changed = l.changed()
 	let at = out // where the image is written

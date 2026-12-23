@@ -1,0 +1,258 @@
+//! The C library of another target a package compiles for: built by bobcc, once per target, from the sources in the
+//! package's sysroot/ (dist.sh), musl with Linux's headers, mimalloc, compiler-rt's builtins and libunwind. What only
+//! an image needs, libc.so and the like, it leaves out, as a program for another target is static. The target's own
+//! package has the same of clang's making (src/backend/llvm/Makefile).
+
+import { indexOf, startsWith } from "../std/algo"
+import { exists, glob, mkdirAll, readDir, readFile, removeAll, rename, symlink, writeFile } from "../std/fs"
+import { base, dir, join, rel, stem } from "../std/fs/path"
+import { combine, hash } from "../std/hash"
+import { stderr } from "../std/io"
+import { max, min, random } from "../std/math"
+import * as process from "../std/process"
+import { formatInt, split, trim } from "../std/string"
+import { object } from "./c/bobcc"
+import { cache } from "./cache"
+import { CompileError } from "./error"
+import { compilerId } from "./lift"
+import { archive } from "./link/ar"
+import { _SC_NPROCESSORS_ONLN, sysconf } from "unistd.h"
+
+/// A source, the object it is compiled to, relative to the sysroot's directory, and how.
+type Unit = { src: string, out: string, dirs: string[], macros: [string, string][], level: u32 }
+
+/// The archives musl has for the names POSIX gives parts of the C library, all of it being in libc.a.
+const empty = ["m", "rt", "pthread", "crypt", "util", "xnet", "resolv", "dl"]
+
+/// The directory of the target's files, laid out as root's, that a build for it takes as root (src/root.bob): lib, the
+/// package's of it, which files holds, and build/musl, its C library, built first if this bober has not yet, and those of
+/// an older bober at pkg removed. Links in it are to pkg.
+export function foreignRoot(pkg: string, files: string, target: string): string throws CompileError | IoError {
+	const version = formatInt(combine(compilerId(), hash(readFile(join(files, "lib/version")))), 16)
+	const all = join(cache, "sysroot", formatInt(hash(pkg), 16))
+	const at = join(all, version, target)
+	if (exists(at)) {
+		return at
+	}
+	if (exists(all)) {
+		for (const e of readDir(all).filter(e => e.name != version)) {
+			removeAll(join(all, e.name))
+		}
+	}
+	stderr.write(`building the C library of ${target}, once\n`)
+	const tmp = `${at}.${formatInt(random(), 36)}` // renamed whole, as another bober may be at it too
+	mkdirAll(tmp)
+	try {
+		build(join(pkg, "sysroot"), tmp, split(target, "-")[0])
+		symlink(join(files, "lib"), join(tmp, "lib"))
+		try {
+			rename(tmp, at)
+		} catch (e: IoError) {
+			if (!exists(at)) {
+				throw e
+			}
+		}
+	} finally {
+		if (exists(tmp)) {
+			removeAll(tmp)
+		}
+	}
+	return at
+}
+
+/// Builds the C library of the sources in from, for the CPU arch, into to/build/musl/usr.
+function build(from: string, to: string, arch: string) throws CompileError | IoError {
+	const usr = join(to, "build/musl/usr")
+	const lib = join(usr, "lib")
+	const obj = join(to, "obj")
+	mkdirAll(lib)
+	mkdirAll(obj)
+	headers(from, join(usr, "include"), cpu(arch))
+	writeFile(join(obj, "version.h"), `#define VERSION "${trim(readFile(join(from, "musl/VERSION")))}"\n`)
+
+	// By processes of bober's own, as many as the CPUs, each of which compiles every n-th source.
+	const us = units(from, cpu(arch))
+	const n = max(1, min(sysconf(_SC_NPROCESSORS_ONLN) as i32, us.length))
+	const started: process.Process[] = []
+	for (const i of 0 ... n - 1) {
+		started.push(process.start([process.executable(), "compile-sysroot", from, to, `${i}`, `${n}`]))
+	}
+	if (started.map(p => p.wait()).some(status => status != 0)) {
+		throw new CompileError("cannot build the C library")
+	}
+
+	for (const o of ["crt1", "crti", "crtn", "mimalloc"]) {
+		rename(join(obj, `${o}.o`), join(lib, `${o}.o`))
+	}
+	// Without the names each defines, which lld reads of the objects themselves.
+	for (const [name, a] of [["musl", "libc"], ["builtins", "libclang_rt.builtins"], ["libunwind", "libunwind"]]) {
+		const of = us.filter(u => startsWith(u.out, `${name}/`))
+		writeFile(join(lib, `${a}.a`), archive(of.map(u => [base(u.out), readFile(join(obj, u.out)), []])))
+	}
+	for (const l of empty) {
+		writeFile(join(lib, `lib${l}.a`), archive([]))
+	}
+	removeAll(obj)
+}
+
+/// Compiles every n-th of the sources in from from the i-th on, for the target bober runs with, for build in to.
+export function compile(from: string, to: string, i: i32, n: i32) throws CompileError | IoError {
+	const us = units(from, cpu(split(process.env("BOBER_TARGET")!, "-")[0]))
+	let k = i
+	while (k < us.length) {
+		const u = us[k]
+		const out = join(to, "obj", u.out)
+		mkdirAll(dir(out))
+		object(join(to, "build/musl"), u.src, out, u.dirs.map(d => if (d == "") join(to, "obj") else d), u.macros,
+			_ => {}, u.level)
+		k += n
+	}
+}
+
+/// The CPU arch as its triple names it, and the directories of the sources.
+function cpu(arch: string): string { return if (arch == "arm64") "aarch64" else arch }
+
+/// The headers of musl and Linux in to, as `make install-headers` makes them; Linux's are links.
+function headers(from: string, to: string, cpu: string) throws IoError {
+	const musl = join(from, "musl")
+	const copy = (d: string) => {
+		for (const h of glob(`${d}/**/*.h`)) {
+			const out = join(to, rel(d, h)!)
+			mkdirAll(dir(out))
+			writeFile(out, readFile(h))
+		}
+	}
+	copy(join(musl, "include"))
+	mkdirAll(join(to, "bits"))
+	for (const d of ["generic", cpu]) {
+		for (const h of glob(join(musl, "arch", d, "bits/*.h"))) {
+			writeFile(join(to, "bits", base(h)), readFile(h))
+		}
+	}
+	const types = [join(musl, "arch", cpu, "bits/alltypes.h.in"), join(musl, "include/alltypes.h.in")]
+	writeFile(join(to, "bits/alltypes.h"), types.map(f => alltypes(readFile(f))).join(""))
+	const calls = readFile(join(musl, "arch", cpu, "bits/syscall.h.in"))
+	const names = split(calls,
+		"\n").filter(l => indexOf(l, "__NR_") >= 0).map(l => split(l, "__NR_").join("SYS_") + "\n")
+	writeFile(join(to, "bits/syscall.h"), calls + names.join(""))
+	symlink(join(from, "include/linux"), join(to, "linux"))
+	symlink(join(from, "include/asm-generic"), join(to, "asm-generic"))
+	symlink(join(from, "asm", cpu), join(to, "asm"))
+}
+
+/// The header of the lines of an alltypes.h.in, as musl's mkalltypes.sed makes it: each `TYPEDEF type name;`,
+/// `STRUCT name {…};` and `UNION name {…};` is defined once, where a header asks for it.
+export function alltypes(src: string): string {
+	const out: string[] = []
+	for (const l of split(src, "\n")) {
+		const words = split(l, " ")
+		const kind = if (words[0] == "STRUCT") "struct" else if (words[0] == "UNION") "union" else ""
+		if (words[0] == "TYPEDEF") {
+			const last = words[words.length - 1]
+			out.push(once(last.slice(0, last.length - 1), `typedef ${words.slice(1, words.length).join(" ")}`))
+		} else if (kind != "") {
+			out.push(once(`${kind}_${words[1]}`, `${kind} ${words.slice(1, words.length).join(" ")}`))
+		} else {
+			out.push(l)
+		}
+	}
+	return out.join("\n")
+}
+
+/// The declaration of name, made once where asked for.
+function once(name: string, decl: string): string {
+	return `#if defined(__NEED_${name}) && !defined(__DEFINED_${name})
+${decl}
+#define __DEFINED_${name}
+#endif
+`
+}
+
+/// What the C library for the CPU is compiled of in from: mimalloc first, the longest to compile. An empty directory of a
+/// unit is that of the headers made for musl itself.
+function units(from: string, cpu: string): Unit[] throws IoError {
+	const us: Unit[] = []
+
+	const mi = join(from, "mimalloc")
+	us.push({
+		src: join(mi, "src/static.c"),
+		out: "mimalloc.o",
+		dirs: [join(mi, "include")],
+		macros: [
+			["NDEBUG", "1"],
+			["MI_MALLOC_OVERRIDE", "1"],
+			["MI_LIBC_MUSL", "1"],
+			["MI_NO_THP", "1"],
+			["MI_DEFAULT_ALLOW_THP", "1"]
+		],
+		level: 3
+	})
+
+	const musl = join(from, "musl")
+	const dirs = [join(musl, "arch", cpu), join(musl, "arch/generic"), "", join(musl, "src/include"),
+		join(musl, "src/internal")]
+	const xopen: [string, string] = ["_XOPEN_SOURCE", "700"]
+	for (const f of replaced([...glob(`${musl}/src/*/*.c`), ...glob(`${musl}/src/malloc/mallocng/*.c`)],
+		glob(`${musl}/src/*/${cpu}/*.[csS]`), cpu)) {
+		us.push({ src: f, out: `musl/${flat(rel(musl, f)!)}`, dirs: dirs, macros: [xopen], level: 2 })
+	}
+	for (const f of ["crt1.c", `${cpu}/crti.s`, `${cpu}/crtn.s`]) {
+		us.push({
+			src: join(musl, "crt", f),
+			out: `${stem(base(f))}.o`,
+			dirs: dirs,
+			macros: [xopen, ["CRT", "1"]],
+			level: 2
+		})
+	}
+
+	const rt = join(from, "builtins")
+	const rtDirs = [rt, join(from, "libunwind/include")] // unwind.h, for a cleanup in C
+	const hidden: [string, string] = ["VISIBILITY_HIDDEN", "1"]
+	const own = if (cpu == "x86_64") ["cpu_model/x86.c", "i386/fp_mode.c"] else ["cpu_model/aarch64.c"]
+	const lse = join(rt, "aarch64/lse.S")
+	for (const f of [...replaced(glob(`${rt}/*.c`), glob(`${rt}/${cpu}/*.[cS]`), cpu), ...own.map(f => join(rt, f))]) {
+		if (f != lse) {
+			us.push({ src: f, out: `builtins/${flat(rel(rt, f)!)}`, dirs: rtDirs, macros: [hidden], level: 2 })
+		}
+	}
+	if (cpu == "aarch64") {
+		// The atomics code compiled for any arm64 calls, one per operation, size and order, of one source.
+		for (const op of ["cas", "swp", "ldadd", "ldclr", "ldeor", "ldset"]) {
+			for (const size of if (op == "cas") [1, 2, 4, 8, 16] else [1, 2, 4, 8]) {
+				for (const order of 1 ... 5) {
+					us.push({
+						src: lse,
+						out: `builtins/outline_atomic_${op}${size}_${order}.o`,
+						dirs: [rt],
+						macros: [[`L_${op}`, "1"], ["SIZE", `${size}`], ["MODEL", `${order}`], ["HAS_ASM_LSE", "1"],
+							hidden],
+						level: 2
+					})
+				}
+			}
+		}
+	}
+
+	const unwind = join(from, "libunwind")
+	for (const f of ["libunwind.cpp", "UnwindLevel1.c", "UnwindLevel1-gcc-ext.c", "UnwindRegistersRestore.S",
+		"UnwindRegistersSave.S"]) {
+		us.push({
+			src: join(unwind, "src", f),
+			out: `libunwind/${stem(f)}.o`,
+			dirs: [join(unwind, "include"), join(unwind, "src")],
+			macros: [["NDEBUG", "1"], ["_LIBUNWIND_IS_NATIVE_ONLY", "1"], ["_LIBUNWIND_HAVE_GETAUXVAL", "1"]],
+			level: 2
+		})
+	}
+	return us
+}
+
+/// The sources all, but in place of those the CPU's own, each in the directory cpu beside it, have the name of, these.
+function replaced(all: string[], own: string[], cpu: string): string[] {
+	const names = own.map(f => join(dir(dir(f)), stem(base(f))))
+	return [...all.filter(f => !names.includes(join(dir(f), stem(base(f))))), ...own]
+}
+
+/// The name of the object of the source at path, of all its names, as two may share the last.
+function flat(path: string): string { return `${split(path, "/").join("_")}.o` }

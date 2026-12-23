@@ -3,9 +3,11 @@
 # builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, version, the line
 # naming the commit (src/update.bob), and target, that of all these, others being targets.sh's to add; skills/;
 # spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers and libraries, with libc.so, which
-# loads images; macOS's is the system's. With LICENSE, and NOTICES, the licences of the code of others it holds: each as
-# it lies in vendor/, or in vendor/NOTICES if its code is fetched (bober.pkg) or ported into std/, and on Linux the
-# host's of the sysroot's Linux headers. Runs in the repo.
+# loads images; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
+# target's of: musl, mimalloc, and of LLVM (src/backend/llvm/Makefile) the builtins and libunwind, with the host's
+# headers of Linux, those of its CPU in asm/<CPU>, the other CPU's being targets.sh's to add. With LICENSE, and NOTICES,
+# the licences of the code of others it holds: each as it lies in vendor/, or in vendor/NOTICES if its code is fetched
+# (bober.pkg) or ported into std/, and on Linux the host's of the sysroot's Linux headers. Runs in the repo.
 set -e
 notice() { printf '== %s\n\n' "$1"; shift; cat "$@"; echo; }
 rm -rf build/dist
@@ -34,6 +36,19 @@ if [ "$(uname)" != Darwin ]; then
 		find build/musl/usr/include -path '*/c++' -prune -o -type f -print
 		find build/musl/usr/lib -name '*.[ao]' ! -name 'libc++*' -o -name libc.so
 	} | tar -cf - -T - | tar -xf - -C build/dist/bober
+	s=build/dist/bober/sysroot
+	mkdir -p $s/musl/arch $s/mimalloc $s/include $s/asm
+	cp -R build/musl/src/builtins build/musl/src/libunwind $s/
+	(cd vendor/musl && cp -R VERSION crt include src "$OLDPWD/$s/musl/")
+	for a in $(ls vendor/musl/arch); do # but the CPUs bober has not
+		case $a in
+			aarch64 | x86_64 | generic) cp -R "vendor/musl/arch/$a" $s/musl/arch/ ;;
+			*) rm -rf $s/musl/src/*/"$a" "$s/musl/crt/$a" ;;
+		esac
+	done
+	cp -R vendor/mimalloc/include vendor/mimalloc/src $s/mimalloc/
+	cp -R build/musl/usr/include/linux build/musl/usr/include/asm-generic $s/include/
+	cp -R build/musl/usr/include/asm "$s/asm/$(uname -m)"
 	{
 		notice "mimalloc, MIT" vendor/mimalloc/LICENSE
 		notice "Linux's headers, GPL-2.0 WITH Linux-syscall-note" /usr/share/doc/linux-libc-dev/copyright \
