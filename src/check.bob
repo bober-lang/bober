@@ -422,6 +422,9 @@ export class Iteration implements Ref {
 /// namespace's or import's, its module's path and the colon; else "".
 export function symbolOf(p: Node): string { return if (p.ref instanceof Binding) p.ref.symbol else "" }
 
+/// How a case label reads ([switch]).
+type Reading = "type" | "value" | "either"
+
 /// An edit to a module's source: what it does, and the text that replaces what the location spans.
 export type Fix = [string, Loc, string]
 
@@ -3675,11 +3678,13 @@ class Checker {
 	///
 	/// The subject is evaluated once. A label is a constant, equal to the subject with `==`, or an inclusive range
 	/// `lo ... hi` of integer constants, or a type, matching a union, object or interface subject as `instanceof` does
-	/// and narrowing it alike ([Binary operators]), or equal to a `Type` subject. The body of the first matching case
-	/// runs, else `default`'s if present; without one, labels naming each member of the subject's type, as a type it is an
-	/// instance of, a literal ([Literal types]) or a range holding it, and a bool as `true` and `false`, leave no way
-	/// past the switch. Cases do not fall through, each has at least one statement, and `break` is not allowed inside a
-	/// case, even within a loop; `continue` is.
+	/// and narrowing it alike ([Binary operators]), or equal to a `Type` subject. A label `[…]` or `{…}` is a type if a
+	/// part of it is one and none is a value, `null` and literals being either, but it is warned of, as it looks like a
+	/// value: `typeof […]` and `typeof {…}` say that it is a type. In a label, `typeof T` of a type `T` is `T`. The
+	/// body of the first matching case runs, else `default`'s if present; without one, labels naming each member of the
+	/// subject's type, as a type it is an instance of, a literal ([Literal types]) or a range holding it, and a bool as
+	/// `true` and `false`, leave no way past the switch. Cases do not fall through, each has at least one statement,
+	/// and `break` is not allowed inside a case, even within a loop; `continue` is.
 	///
 	/// ```
 	/// switch (c) {
@@ -3691,6 +3696,7 @@ class Checker {
 	/// }
 	/// switch (a) { case 1 | 2: g() }    // error: not a constant; write 1, 2
 	/// switch (v) { case string: n = v.length; case i32: n = v }
+	/// switch (p) { case typeof [i32, string]: n = p[0]; case i32: n = p }
 	/// switch (code) { case 200: return "OK"; case 404: return "Not Found" }   // code: 200 | 404, ends by a return
 	/// switch (ok) { case true: return 1; case false: return 0 }               // ends by a return
 	/// ```
@@ -3900,12 +3906,24 @@ class Checker {
 			for (const q of p.parts!) {
 				this.fit(this.expr(q, subject), subject, q)
 			}
-		} else if (this.isType(p) && !isTypeValue(subject)) {
-			const t = this.typeExpr(p)
-			if (!this.narrows(subject, t)) {
-				throw this.error(start(p), `\`${show(subject)}\` is never \`${show(t)}\``)
+			return
+		}
+		const q = leftmost(p)
+		const like = q.kind == "array" || q.kind == "object" // a value
+		const other = !isTypeValue(subject)
+		if ((other || like || q.kind == "unary") && this.reads(p) == "type") {
+			const t = this.typeLabel(p)
+			p.type = meta(t)
+			if (like) {
+				const x = this.source(q)
+				this.report(start(q), `\`${x}\` looks like a value but is a type here; write \`typeof ${x}\``, true,
+					["Insert typeof", Loc.at(start(q).pos, 0), "typeof "])
 			}
-			types.push(t)
+			if (other && !this.narrows(subject, t)) {
+				throw this.error(start(p), `\`${show(subject)}\` is never \`${show(t)}\``)
+			} else if (other) {
+				types.push(t)
+			}
 		} else {
 			const v = this.expr(p, subject)
 			if (v.join(subject) == null) {
@@ -3917,6 +3935,63 @@ class Checker {
 				types.push(t)
 			}
 		}
+	}
+
+	/// How case label p reads: as a type, a value, or either, as null and literals do, which are of the kind of what
+	/// they stand beside. A tuple or an object is a type if a part is and none is a value.
+	private reads(p: Node): Reading {
+		const ps = p.parts ?? []
+		switch (p.kind) {
+			case "token":
+				if (["null", "string", "int", "true", "false"].includes(p.t.kind)) {
+					return "either"
+				}
+				return if (this.isType(p)) "type" else "value"
+			case "member":
+				return if (this.namespace(p)?.exports?.get(this.text(ps[1].t))?.isType == true) "type" else "value"
+			case "unary": switch (p.t.kind) {
+				case "typeof": return "type"
+				case "-": return if (isTok(ps[0], "int")) "either" else "value"
+				case "...", "async": return this.reads(ps[0])
+				default: return "value"
+			}
+			case "paren": return this.reads(ps[0])
+			case "index": return if (this.reads(ps[0]) == "type") "type" else "value"
+			case "arrow": return if (ps[1].kind == "block") "value" else this.reads(ps[1])
+			case "binary": return if (p.t.kind == "|") this.together(ps) else "value"
+			case "array", "object": return if (ps.length == 0) "value" else this.together(ps)
+			case "method": return "type"
+			case "prop":
+				const t = after(p, ":")
+				return if (t == null) "value" else this.reads(t)
+			default: return "value"
+		}
+	}
+
+	/// How what ps are the parts of reads.
+	private together(ps: Node[]): Reading {
+		let all: Reading = "either"
+		for (const p of ps) {
+			const r = this.reads(p)
+			if (r == "value") {
+				return r
+			}
+			all = if (r == "type") r else all
+		}
+		return all
+	}
+
+	/// The type that case label p, which reads as one, stands for: of `typeof T`, T a type, T itself.
+	private typeLabel(p: Node): Type {
+		const ps = p.parts ?? []
+		if (p.kind == "unary" && p.t.kind == "typeof" && this.reads(ps[0]) == "type") {
+			p.type = meta(this.typeLabel(ps[0]))
+			return standsFor(p.type)!
+		} else if (p.kind == "paren" || p.kind == "binary") {
+			p.type = Type.union(ps.map(q => this.typeLabel(q)))
+			return p.type
+		}
+		return this.typeExpr(p)
 	}
 
 	/// Checks a try, whose catches and finally may run after any part of its body, so that what the body narrows holds
@@ -7583,6 +7658,11 @@ export function start(p: Node): Loc {
 	const q = p.parts?.at(0)
 	const first = if (q == null) p.t.loc else start(q)
 	return if (first.pos < p.t.loc.pos) first else p.t.loc
+}
+
+/// The part of p it starts with that no `|`, brackets after it or parentheses are around.
+function leftmost(p: Node): Node {
+	return if (p.kind == "binary" || p.kind == "index" || p.kind == "paren") leftmost(p.parts![0]) else p
 }
 
 /// The source of p, of a module of source src.
