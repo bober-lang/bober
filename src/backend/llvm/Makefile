@@ -15,10 +15,13 @@ prefix := -ffile-prefix-map=$(root)=/bober
 all: $(sysroot)/usr/lib/libc++.a $(sysroot)/usr/lib/mimalloc.o
 
 # Each function in a section of its own, for ld (src/bober.bob) to drop those a program does not call; made anew as this
-# file changes, since CI restores it from an older build.
+# file changes, since CI restores it from an older build. No huge pages, in which the little a small program allocates
+# here and there takes 10 MB, and what is freed goes back by the 4 KB: bober itself is as fast so, though C that reads
+# 200 MB at random takes a fifth longer.
 $(sysroot)/usr/lib/mimalloc.o: $(sysroot)/usr/lib/libc.a Makefile
-	clang --target=$(triple) --sysroot=$(sysroot) -O3 -DNDEBUG -DMI_MALLOC_OVERRIDE -DMI_LIBC_MUSL=1 -fno-builtin-malloc \
-		-ffunction-sections -I$(root)/vendor/mimalloc/include -c -o $@ $(root)/vendor/mimalloc/src/static.c
+	clang --target=$(triple) --sysroot=$(sysroot) -O3 -DNDEBUG -DMI_MALLOC_OVERRIDE -DMI_LIBC_MUSL=1 -DMI_NO_THP \
+		-DMI_DEFAULT_ALLOW_THP=1 -fno-builtin-malloc -ffunction-sections -I$(root)/vendor/mimalloc/include -c -o $@ \
+		$(root)/vendor/mimalloc/src/static.c
 
 $(sysroot)/usr/lib/libc++.a: $(sysroot)/runtimes-flags | $(sysroot)/usr/lib/libc.a
 	mkdir -p $(src) && curl -sSL $(llvm) | tar xz -C $(src) --strip-components=1
