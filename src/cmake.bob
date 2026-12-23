@@ -1,0 +1,260 @@
+//! What a C library gives the linker, as CMake or bober.pkg says it: the arguments a program linking a CMake target
+//! links with, read of a project that links it, and the flags of a library without CMake.
+
+import { endsWith, indexOf, startsWith } from "../std/algo"
+import { Rest, Unknown, decode, quoted } from "../std/encoding/json"
+import { exists, glob, readFile } from "../std/fs"
+import { base, dir as parent, isAbs, isLocal, join, rel } from "../std/fs/path"
+import { stderr } from "../std/io"
+import { split } from "../std/string"
+import { ParseError } from "../std/types"
+import { CompileError } from "./error"
+import { sysroot, target } from "./target"
+
+/// The CMakeLists.txt of a project whose one program links targets, of those the packages installed in prefix define,
+/// in C++ too if the toolchain has a compiler of it. Without the toolchain's own flags, which are for its compiler to
+/// link by, and without what a preset sets of how the project itself is built, so that the flags CMake lists are the
+/// targets'; cleared before project() where that includes it, else after, as the toolchain's file may set it too. Its
+/// first line numbers how linkage reads it: raised with a change there, that what it read is read anew.
+export const probe = (prefix: string, targets: string[]) => `# 1
+cmake_minimum_required(VERSION 3.20)
+foreach(v IN ITEMS PROJECT_INCLUDE PROJECT_INCLUDE_BEFORE PROJECT_TOP_LEVEL_INCLUDES)
+	unset(CMAKE_\${v} CACHE)
+	unset(CMAKE_\${v})
+endforeach()
+list(PREPEND CMAKE_PREFIX_PATH ${quoted(prefix)})
+project(probe C)
+include(CheckLanguage)
+check_language(CXX)
+if(CMAKE_CXX_COMPILER)
+	enable_language(CXX)
+endif()
+file(GLOB_RECURSE configs ${["lib*", "share", "cmake"].map(d => quoted(`${prefix}/${d}/*onfig.cmake`)).join(" ")})
+foreach(config IN LISTS configs)
+	if(config MATCHES "/([^/]+)(Config|-config)\\\\.cmake$")
+		get_filename_component(dir "\${config}" DIRECTORY)
+		find_package(\${CMAKE_MATCH_1} CONFIG PATHS "\${dir}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+	endif()
+endforeach()
+string(TOUPPER "\${CMAKE_BUILD_TYPE}" type)
+foreach(flags IN ITEMS C_FLAGS CXX_FLAGS C_LINK_FLAGS CXX_LINK_FLAGS EXE_LINKER_FLAGS)
+	set(CMAKE_\${flags} "")
+	set(CMAKE_\${flags}_\${type} "")
+endforeach()
+foreach(v IN ITEMS LINKER_TYPE INTERPROCEDURAL_OPTIMIZATION INTERPROCEDURAL_OPTIMIZATION_\${type})
+	unset(CMAKE_\${v} CACHE)
+	unset(CMAKE_\${v})
+endforeach()
+add_executable(probe main.c)
+foreach(target IN ITEMS ${targets.map(quoted).join(" ")})
+	if(NOT TARGET "\${target}")
+		get_property(has DIRECTORY PROPERTY IMPORTED_TARGETS)
+		message(FATAL_ERROR "no CMake target \${target} is installed, but: \${has}")
+	endif()
+	target_link_libraries(probe PRIVATE "\${target}")
+	get_target_property(type "\${target}" TYPE)
+	if(type STREQUAL OBJECT_LIBRARY)
+		target_link_libraries(probe PRIVATE "$<TARGET_OBJECTS:\${target}>")
+		if(CMAKE_CXX_COMPILER) # as CMake does not say whether they are C++
+			set_property(TARGET probe PROPERTY LINKER_LANGUAGE CXX)
+		endif()
+	endif()
+endforeach()
+`
+
+// The replies of CMake's file API (cmake-file-api(7)) that say how the probe is linked.
+class Reply {
+	link: Link = new Link()
+	sources: Source[] = []
+	rest: Unknown[] @Rest = []
+}
+class Source {
+	path: string = ""
+	rest: Unknown[] @Rest = []
+}
+class Link {
+	language: string = ""
+	commandFragments: Fragment[] = []
+	rest: Unknown[] @Rest = []
+}
+class Fragment {
+	fragment: string = ""
+	rest: Unknown[] @Rest = []
+}
+class Toolchains {
+	toolchains: Toolchain[] = []
+	rest: Unknown[] @Rest = []
+}
+class Toolchain {
+	language: string = ""
+	compiler: Compiler = new Compiler()
+	rest: Unknown[] @Rest = []
+}
+class Compiler {
+	implicit: Implicit = new Implicit()
+	rest: Unknown[] @Rest = []
+}
+/// What a compiler links unasked, and where it looks for it.
+class Implicit {
+	linkLibraries: string[] = []
+	linkDirectories: string[] = []
+	rest: Unknown[] @Rest = []
+}
+
+/// The linker's arguments for the targets of the probe configured in build, of library name: those CMake lists, and if
+/// one is C++, the C++ runtime its compiler links, and the objects it has as sources, of a target that has another's. A path under cwd is relative to it.
+export function linkage(build: string, cwd: string, name: string): string[] throws CompileError | IoError {
+	const at = join(build, ".cmake/api/v1/reply")
+	const read = (what: string) => {
+		const files = glob(`${at}/${what}-*.json`)
+		if (files.length == 0) {
+			throw new CompileError(`${name}: CMake gave no ${what} in ${at}`)
+		}
+		return readFile(files[0])
+	}
+	try {
+		const reply = decode[Reply](read("target-probe"))
+		const link = reply.link
+		const implicit = decode[Toolchains](read("toolchains-v1")).toolchains.find(t => t.language == link.language)
+			?.compiler?.implicit ?? new Implicit()
+		const given = link.commandFragments.map(f => f.fragment)
+		if (link.language == "CXX") {
+			if (implicit.linkLibraries.length == 0) {
+				stderr.write(`${name}: warning: CMake did not find which C++ library the compiler links, so none is, as where a toolchain file sets CMAKE_TRY_COMPILE_TARGET_TYPE to STATIC_LIBRARY\n`)
+			}
+			given.push(...implicit.linkLibraries.map(l => if (startsWith(l, "-") || isAbs(l)) l else `-l${l}`))
+		}
+		const root = parent(build)
+		const xs = reply.sources.map(s => if (isAbs(s.path)) s.path else join(root, s.path)).filter(s => endsWith(s, ".o"))
+		for (const g of given) {
+			xs.push(...words(g))
+		}
+		return linkerArgs(xs, build, implicit.linkDirectories, name).map(a => {
+			const r = if (isAbs(a)) rel(cwd, a) else null
+			return if (r != null && isLocal(r)) r else a
+		})
+	} catch (e: ParseError) {
+		throw new CompileError(`${name}: cannot read CMake's reply in ${at}: ${e.kind} error at byte ${e.at}`)
+	}
+}
+
+/// The words a shell splits s into.
+export function words(s: string): string[] {
+	const out: string[] = []
+	let w: string | null = null
+	let quote = ""
+	let i = 0
+	while (i < s.length) {
+		const c = s.slice(i, i + 1)
+		if (quote != "" && c == quote) {
+			quote = ""
+		} else if (quote == "" && (c == `"` || c == "'")) {
+			quote = c
+			w = w ?? ""
+		} else if (quote == "" && (c == " " || c == "\n" || c == "\t")) {
+			if (w != null) {
+				out.push(w)
+			}
+			w = null
+		} else if (c == "\\" && quote != "'" && i + 1 < s.length) {
+			i++
+			w = (w ?? "") + s.slice(i, i + 1)
+		} else {
+			w = (w ?? "") + c
+		}
+		i++
+	}
+	if (w != null) {
+		out.push(w)
+	}
+	return out
+}
+
+/// flags, as a compiler takes them to link library name, for the linker itself, in their order: files, relative ones in
+/// dir, and what -Wl, and -Xlinker pass on. A -l is the static library of dir's -L's, then of dirs, or one of an
+/// SDK, but for the target's C library and unwinder, which every program links. A flag only a compiler knows is an error.
+export function linkerArgs(flags: string[], dir: string, dirs: string[], name: string): string[] throws CompileError {
+	const under = (p: string) => if (isAbs(p)) join(p) else join(dir, p)
+	const xs: string[] = []
+	let i = 0
+	while (i < flags.length) {
+		const f = flags[i]
+		if (startsWith(f, "-Wl,")) {
+			xs.push(...split(f.slice(4, f.length), ","))
+		} else if (f == "-Xlinker" && i + 1 < flags.length) {
+			i++
+			xs.push(flags[i])
+		} else if (["-L", "-l", "-F"].includes(f) && i + 1 < flags.length) {
+			i++
+			xs.push(f + flags[i])
+		} else if (["-framework", "-weak_framework", "-u"].includes(f) && i + 1 < flags.length) {
+			i++
+			xs.push(...[f, flags[i]])
+		} else if (f == "-pthread" || f == "") {
+			// The C library has threads.
+		} else if (startsWith(f, "-") && !["-L", "-l", "-F"].some(p => startsWith(f, p))) {
+			throw new CompileError(`${name}: ${f} is a compiler's flag, not the linker's, which \`-Wl,\` passes one to`)
+		} else {
+			xs.push(if (startsWith(f, "-")) f else under(f))
+		}
+		i++
+	}
+	const looked = [...xs.filter(x => startsWith(x, "-L")).map(x => under(x.slice(2, x.length))), ...dirs]
+	const out: string[] = []
+	for (const x of xs) {
+		if (startsWith(x, "-L")) {
+			continue
+		} else if (startsWith(x, "-F")) {
+			out.push("-F" + under(x.slice(2, x.length)))
+		} else if (startsWith(x, "-l")) {
+			const l = x.slice(2, x.length)
+			const file = if (startsWith(l, ":")) l.slice(1, l.length) else `lib${l}.a`
+			if (target.own.includes(file)) {
+				continue
+			}
+			const d = looked.find(d => exists(join(d, file)))
+			if (d != null) {
+				out.push(join(d, file))
+			} else if (target.format == "macho" && exists(`${sysroot}/usr/lib/lib${l}.tbd`)) {
+				out.push(x)
+			} else {
+				throw new CompileError(`${name}: no ${file} to link for ${target.name} is in ${looked.join(", ")}`)
+			}
+		} else if (!startsWith(x, "-") && (endsWith(x, ".so") || indexOf(base(x), ".so.") >= 0)) {
+			throw new CompileError(`${name}: ${x} is a shared library; bober links static ones`)
+		} else {
+			out.push(x)
+		}
+	}
+	return out
+}
+
+/// Of args, linkerArgs' of all libraries, the files an image links, each once, and the SDK's stubs of the shared
+/// libraries it loads; an argument only a release build's linker knows is an error.
+export function imageArgs(args: string[]): [string[], string[]] throws CompileError {
+	const files: string[] = []
+	const stubs: string[] = []
+	let i = 0
+	while (i < args.length) {
+		const a = args[i]
+		const framework = a == "-framework" || a == "-weak_framework"
+		const to = if (framework || startsWith(a, "-l") || endsWith(a, ".tbd")) stubs else files
+		let f = a
+		if (framework && i + 1 < args.length) {
+			i++
+			f = `${sysroot}/System/Library/Frameworks/${args[i]}.framework/${args[i]}.tbd`
+		} else if (startsWith(a, "-l")) {
+			f = `${sysroot}/usr/lib/lib${a.slice(2, a.length)}.tbd`
+		} else if (startsWith(a, "-") || !["o", "a", "tbd"].some(e => endsWith(a, `.${e}`))) {
+			if (a != "--start-group" && a != "--end-group") {
+				throw new CompileError(`only a -release build can link with ${a}`)
+			}
+			f = ""
+		}
+		if (f != "" && !to.includes(f)) {
+			to.push(f)
+		}
+		i++
+	}
+	return [files, stubs]
+}

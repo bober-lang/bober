@@ -18,10 +18,10 @@ import { foreign, root } from "./root"
 /// whether long double is a double, and whether its arm64 convention is the standard AAPCS64;
 /// the sysroot of its C library, given bober's root and the target if not its own, and what else to say where it is not
 /// there;
-/// the lines of a CMake toolchain file that name sysroot;
+/// the lines of a CMake toolchain file that name sysroot, and what CMake calls the OS;
 /// lld's arguments that link args into out, and those a program of bober's needs besides;
-/// of sysroot: the static libraries an image links, those it does if of C++, the shared ones it has the loader load, and
-/// the loader to run it by, "" if that is the system's;
+/// of sysroot: the static libraries an image links, the shared ones it has the loader load, and the loader to run it by,
+/// "" if that is the system's; and the names of those every program links with its C library, or that this has in it;
 /// whether its kernel checks signatures: it kills who maps a signed file changed in place, and lets only its own
 /// debugserver debug;
 /// and whether an app owns main, a release build then making a static library for it.
@@ -42,11 +42,12 @@ export type Platform = {
 	sysroot: (root: string, target: string) => string,
 	hint: string,
 	cmake: (sysroot: string) => string,
+	system: string,
 	link: (sysroot: string, args: string[], out: string, kind: LinkKind) => string[],
 	program: (out: string) => string[],
 	statics: string[],
-	cxx: string[],
 	shared: string[],
+	own: string[],
 	loader: string,
 	signed: bool,
 	library: bool
@@ -84,6 +85,7 @@ const linux: Platform = {
 	hint: "",
 	cmake: sysroot => `set(CMAKE_SYSROOT "${sysroot}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
+	system: "Linux",
 	link: (sysroot, args, out, kind) => {
 		// With mimalloc for musl's malloc, which a position-independent executable exports, by the names of musl's
 		// dynamic.list, that the C library and what it loads take it for theirs; and threads' stacks of 8 MiB, as glibc's,
@@ -101,19 +103,18 @@ set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
 	// Without the sections nothing names, but those the run time finds by their bounds (BOBER_SECTION, src/os/elf.h),
 	// with a build ID (compilerId) and each segment at the same distance from its offset in the file, as perf's DWARF
 	// unwinder takes it.
-	program: _ => ["--build-id", "-z", "separate-loadable-segments", "--gc-sections", "-z", "nostart-stop-gc", "-lc++",
-		"-lc++abi"],
+	program: _ => ["--build-id", "-z", "separate-loadable-segments", "--gc-sections", "-z", "nostart-stop-gc"],
 	statics: ["usr/lib/libunwind.a", "usr/lib/libclang_rt.builtins.a"],
-	cxx: ["usr/lib/libc++.a", "usr/lib/libc++abi.a"],
 	shared: ["usr/lib/libc.so"],
+	own: ["libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a", "libresolv.a", "libcrypt.a",
+		"libunwind.a", "libgcc.a", "libgcc_eh.a", "libclang_rt.builtins.a"],
 	loader: "usr/lib/libc.so",
 	signed: false,
 	library: false
 }
 
 /// What an Apple OS is besides: its version macro's name, its platform's for ld64 and in the triple, and more macros.
-type Apple = { env: string, ld: string, os: string, suffix: string, macros: string, frameworks: string[],
-	libraries: string[] }
+type Apple = { env: string, ld: string, os: string, system: string, suffix: string, macros: string }
 
 /// Apple's OS name, of the least version minimum: Mach-O, Darwin's C library and Apple's arm64 calling convention.
 /// Its math.h declares functions of _Float16, which bobcc has not: as a float they parse, and no one calls them. Its
@@ -123,12 +124,6 @@ function apple(name: string, minimum: string, arches: string[], available: strin
 	sysroot: string, a: Apple): Platform {
 	const v = split(minimum, ".")
 	const version = `${v[0]}${if (v[1].length == 1) "0" else ""}${v[1]}00`
-	const frameworks: string[] = []
-	for (const f of a.frameworks) {
-		frameworks.push(...["-framework", f])
-	}
-	const tbds = [...a.libraries.map(n => `usr/lib/${n}.tbd`),
-		...a.frameworks.map(f => `System/Library/Frameworks/${f}.framework/${f}.tbd`)]
 	return {
 		name: name,
 		minimum: minimum,
@@ -156,14 +151,14 @@ ${a.macros}`,
 		sysroot: (_root, _target) => sysroot,
 		hint: hint,
 		cmake: sysroot => `set(CMAKE_OSX_SYSROOT "${sysroot}")`,
+		system: a.system,
 		link: (sysroot, args, out, kind) => ["ld64.lld", if (kind == "shared") "-dylib" else "-execute", "-arch", arch,
 			"-platform_version", a.ld, minimum, minimum, "-syslibroot", sysroot, "-o", out, ...args, "-lSystem"],
-		// The debug map's names of objects relative, and the libraries lldb needs.
-		program: out => ["-oso_prefix", if (isAbs(out)) parent(out) + "/" else ".", "-lc++",
-			...frameworks, "-lcompression", "-lobjc", "-dead_strip_dylibs"],
+		// The debug map's names of objects relative.
+		program: out => ["-oso_prefix", if (isAbs(out)) parent(out) + "/" else ".", "-dead_strip_dylibs"],
 		statics: [],
-		cxx: [],
-		shared: tbds,
+		shared: ["usr/lib/libSystem.B.tbd"],
+		own: ["libc.a", "libm.a", "libpthread.a", "libdl.a", "libSystem.a"],
 		loader: "",
 		signed: true,
 		library: library
@@ -171,12 +166,11 @@ ${a.macros}`,
 }
 
 /// 14.0 is the first whose every release has the C++ library tpde needs, which came with 13.3. Its SDK is the command
-/// line tools'. An image may bind in what lldb needs.
+/// line tools'.
 const macos = apple("macOS", "14.0", ["x86_64", "arm64"], ["macos", "macosx"], false,
 	"; build it on a Mac with Xcode's Command Line Tools",
-	"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", { env: "MAC_OS_X", ld: "macos", os: "macos", suffix: "",
-		macros: "", frameworks: ["CoreFoundation", "Foundation", "CoreServices", "Security"],
-		libraries: ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A", "libcompression"] })
+	"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", { env: "MAC_OS_X", ld: "macos", os: "macos", system: "Darwin",
+		suffix: "", macros: "" })
 
 /// iOS on a device or its simulator, a platform of its own of the same arm64 code; 17.0 is chosen, no feature needs it
 /// yet. Its SDK is in Xcode's developer directory, DEVELOPER_DIR's as xcrun takes it, the latest of it by the name
@@ -186,8 +180,7 @@ function ios(sdk: string, ld: string, suffix: string, macros: string): Platform 
 	return apple("iOS", "17.0", ["arm64"], ["ios"], true,
 		"; install Xcode, or set DEVELOPER_DIR to its Contents/Developer",
 		`${developer}/Platforms/${sdk}.platform/Developer/SDKs/${sdk}.sdk`, { env: "IPHONE_OS", ld: ld, os: "ios",
-			suffix: suffix, macros: macros, frameworks: [],
-			libraries: ["libSystem.B", "libc++.1", "libc++abi", "libobjc.A"] })
+			system: "iOS", suffix: suffix, macros: macros })
 }
 
 /// Each platform by its name in a target; wasm's C is only the front end's, which types it as Linux's.

@@ -43,6 +43,7 @@ import { cache } from "./cache"
 import { decompile, doc, ls } from "./doc"
 import { Facts, Options, Tune, emit, emitUnits, entry, learn, symbolPath } from "./emit"
 import { Ignore, TypeError, check, checking, deflation, loads, lowered as always, normal } from "./check"
+import { imageArgs, linkage, linkerArgs, probe } from "./cmake"
 import { CompileError, Unkept, bug } from "./error"
 import { formatFile } from "./format"
 import { located } from "./graph"
@@ -268,6 +269,8 @@ export class Reconcile @optarg.Verbose {
 	unchanged: string[] @optarg.Value["<file>"] = []
 	/// an archive the build linked from
 	archives: string[] @optarg.Value["<file>"] = []
+	/// the stub of a shared library the build linked with
+	stubs: string[] @optarg.Value["<file>"] = []
 	args: string[] @optarg.Rest @optarg.Value["<file ...>"] = []
 }
 /// print a module's docs, or list a directory's modules
@@ -349,8 +352,7 @@ function limits(options: string): string {
 export const machine = if (arch == "arm64") arm64 else x64
 export const format = if (target.format == "macho") macho else elf
 
-/// Links the objects and linker options args into the executable out by bobcc's link, with libc++ for C++ libraries,
-/// folding identical code; throws a CompileError if it fails.
+/// Links the objects and linker options args into the executable out by bobcc's link, folding identical code; throws a CompileError if it fails.
 export function ld(args: string[], out: string) {
 	if (link(sysroot, ["--icf=all", ...args, ...target.program(out)], out) != 0) {
 		throw new CompileError(`cannot link ${out}`)
@@ -362,14 +364,16 @@ const under = (cwd: string, p: string) => if (isAbs(p)) p else join(cwd, p)
 /// p rooted, as run runs the command it is in where bober was started.
 const rooted = (p: string) => under(fromCString(getcwd(0, 0)), p)
 
-/// The CMake toolchain file of C library c, built in cwd: bober's defaults for the target, its triple, the sysroot and on
-/// ELF static executables, with the compilers CMake finds, run by ccache if found with paths under cwd made relative,
+/// The CMake toolchain file of C library c, built in cwd: bober's defaults for the target, its triple, if not bober's
+/// own what CMake calls it, the sysroot and on ELF static executables, with the compilers CMake finds, run by ccache if found with paths under cwd made relative,
 /// so that checkouts share hits, and so without precompiled headers, then c's toolchain file, which may override them.
 /// Its stamps hold it, but CI's cache key does not (.github/actions/setup): a change here wants one there too.
 export const toolchain = (c: CLib, cwd: string) => `set(CMAKE_C_COMPILER_TARGET ${triple})
 set(CMAKE_CXX_COMPILER_TARGET ${triple})
 set(CMAKE_ASM_COMPILER_TARGET ${triple})
-${target.cmake(under(cwd, sysroot))}
+${if (cross == "" || cross == host) "" else `set(CMAKE_SYSTEM_NAME ${target.system})
+set(CMAKE_SYSTEM_PROCESSOR ${if (arch == "arm64" && target.format == "elf") "aarch64" else arch})
+`}${target.cmake(under(cwd, sysroot))}
 find_program(CCACHE ccache)
 if(CCACHE)
 	set(CMAKE_C_COMPILER_LAUNCHER \${CCACHE} "base_dir=${cwd}")
@@ -1468,7 +1472,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 	const ms = mains.map(m => p.module(normal(m)))
 	const o = { main: -1, tests: false, tune: f.tuned }
 	// What it links besides its modules, of the program its modules' turns of monomorphizing make known (relink).
-	let objects: [string[], bool] | null = null
+	let objects: [string[], string[]] | null = null
 	const linking = () => {
 		objects ??= linked(p, program(p, ms), tests, f.headers.I)
 		return objects!
@@ -1499,7 +1503,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 			throw e
 		}
 		const [at, version] = made
-		const command = if (f.release && target.library) [rooted(library(p, ms, linking(), at, main))]
+		const command = if (f.release && target.library) [rooted(library(p, ms, linking()[0], at, main))]
 			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests))]
 			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
@@ -2351,11 +2355,11 @@ export let shared = join(root, "build", cross)
 function packaged(): bool { return exists(join(root, "lib/std.bobc")) }
 
 /// What p links besides its modules ms, compiled where not yet: the C of these (cObjects), and the run time, with
-/// tests their network; and whether one is C++.
-function linked(p: Program, ms: i32[], tests: bool, includes: string[]): [string[], bool] {
-	const [cs, cxx] = cObjects(p, ms, includes)
+/// tests their network; and the versions of its packages' lists of C libraries (cObjects).
+function linked(p: Program, ms: i32[], tests: bool, includes: string[]): [string[], string[]] {
+	const [cs, lists] = cObjects(p, ms, includes)
 	return [[...cs, ...(if (packaged()) glob(join(root, "lib/*.[ao]")) else runtime(shared)),
-		...(if (!tests) [] else if (packaged()) glob(join(root, "lib/net/*.o")) else network(shared))], cxx]
+		...(if (!tests) [] else if (packaged()) glob(join(root, "lib/net/*.o")) else network(shared))], lists]
 }
 
 /// Of build/image.so as lowered read it, the stamp, its linker and bytes; each store of it has a new random stamp, so
@@ -2367,9 +2371,9 @@ let done: [Program, u64, u64] | null = null
 /// Of the program's modules each relink linked, how many it kept the code of and how many it compiled.
 let compiles = [0, 0]
 
-/// Links p's modules, each compiled as o says, the objects and archives files, if cxx the sysroot's libc++,
+/// Links p's modules, each compiled as o says, what linking gives, objects, archives and shared libraries (imageArgs),
 /// and the C library's libunwind and compiler builtins into build/image.so, the one image of all that is built there,
-/// which loads the C library, on macOS the system's with those and libc++ in it, and exports the entries of p's modules
+/// which loads the C library, on macOS the system's with those in it, and exports the entries of p's modules
 /// mains. The image is kept (src/link/link.bob), and a build links only what it does not hold: each object is named
 /// by what it is made of, `<what>@<version>`, a module by its bytecode, which has the ABIs of the modules it imports,
 /// and its Bound, its units, `<path>^<world>...`, by its bytecode as monomorphized too, so that programs share them,
@@ -2390,7 +2394,7 @@ let compiles = [0, 0]
 /// Returns its path, or if pin that of a link to it of this process's, which the launcher removes, by which what the
 /// process runs loads this build's image though another build replaces it; and the version of p's program, the hash of
 /// the names of what it is linked from, of a module its bytecode's, whichever backend compiled it.
-function image(p: Program, mains: i32[], linking: () => [string[], bool], pin: bool, o: Options, s: Stream | null,
+function image(p: Program, mains: i32[], linking: () => [string[], string[]], pin: bool, o: Options, s: Stream | null,
 	c: Compile, fresh = false): [string, u64] {
 	const out = `${dir}/image.so`
 	// What a process gone left, a copy <out>.<pid> or a pin <out>.<pid>.<n>.run, which keeps the image from being
@@ -2418,7 +2422,7 @@ function image(p: Program, mains: i32[], linking: () => [string[], bool], pin: b
 }
 
 /// The image out, which image links of old, the image continued if not null, written in place if alone.
-function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: bool, o: Options, s: Stream | null,
+function relink(p: Program, mains: i32[], linking: () => [string[], string[]], pin: bool, o: Options, s: Stream | null,
 	c: Compile, out: string, old: File | null, alone: bool): [string, u64] {
 	const lib = `${sysroot}/usr/lib`
 	const d = decoded
@@ -2623,8 +2627,19 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 	}
 	decoded = null
 	// The files linked, of the program now known, as an archive the continued image did not look in has it linked anew.
-	const [files, cxx] = linking()
-	const statics = [...(if (cxx) target.cxx else []), ...target.statics].map(f => `${sysroot}/${f}`)
+	const [args, lists] = linking()
+	const [files, stubs] = if (c.release) [args, [] as string[]] else imageArgs(args)
+	// An empty object stands for each package's list, as an image of another may hold members of what it no longer names.
+	for (const list of if (c.release) [] else lists) {
+		parts.push(list)
+		if (!has(list)) {
+			if (l.holds(key(list)).length > 0) {
+				throw new Unkept("the continued image links other C libraries", [], true, true)
+			}
+			l.add(new Object(list, machine.arch))
+		}
+	}
+	const statics = target.statics.map(f => `${sysroot}/${f}`)
 	const archives: string[] = []
 	// All the glue files (glued) share a key. Unlink the ones no longer in use before linking their
 	// replacements, or an earlier weak definition wins, even across a change of the names imported.
@@ -2708,6 +2723,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 				r.tune = c.tune
 				r.unchanged = found
 				r.archives = archives
+				r.stubs = stubs
 				r.args = mains.map(m => p.modules[m].path)
 				reconciling = r
 			}
@@ -2753,7 +2769,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], bool], pin: 
 			throw new Unkept(`the image lacks ${v}`)
 		}
 	})
-	libraries(l)
+	libraries(l, stubs)
 	for (const m of if (c.release) [] else mains) {
 		l.export(entry(p, m, false))
 		l.export(entry(p, m, true))
@@ -2853,7 +2869,7 @@ export function reconcile(r: Reconcile) {
 			}
 			xs.push(of)
 		}
-		swap(xs, r.archives, sink)
+		swap(xs, r.archives, r.stubs, sink)
 	} finally {
 		lock.close()
 	}
@@ -2872,20 +2888,20 @@ function heldNow(): string[] {
 }
 
 /// Links in the image each x of each module's xs for the unit TPDE made of its key, if the image still holds that, with
-/// the members of the archives that define what they name (reconcile). If they do not link together, as one names what
+/// the members of the archives that define what they name, and the shared libraries of stubs (reconcile). If they do not link together, as one names what
 /// an edit since left undefined, each module's alone, dropped if they cannot. False, and nothing, if the image is of
 /// another compiler.
-function swap(xs: [string, Object][][], archives: string[], sink: Sink): bool {
+function swap(xs: [string, Object][][], archives: string[], stubs: string[], sink: Sink): bool {
 	try {
-		return swapAll(xs, archives, sink)
+		return swapAll(xs, archives, stubs, sink)
 	} catch (e: Stale | CompileError) {
-		return xs.length == 1 || xs.every(x => swap([x], archives, sink))
+		return xs.length == 1 || xs.every(x => swap([x], archives, stubs, sink))
 	}
 }
 
 /// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
 /// (keep, recorded), with the image locked alone, lest it replace a copy a build writes meanwhile.
-function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool {
+function swapAll(xs: [string, Object][][], archives: string[], stubs: string[], sink: Sink): bool {
 	const out = `${dir}/image.so`
 	const old = open(out)
 	try {
@@ -2906,7 +2922,7 @@ function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool
 			l.remove(tpde)
 			l.add(x, home(x.name) == "")
 		}
-		libraries(l)
+		libraries(l, stubs)
 		lazy(l, archives)
 		l.supply((names, gone) => {
 			if (gone.length > 0) {
@@ -2922,14 +2938,14 @@ function swapAll(xs: [string, Object][][], archives: string[], sink: Sink): bool
 	}
 }
 
-/// Has the image l links be loaded with each library, as the loader finds it, of the file that has its exports: its own
+/// Has the image l links be loaded with the C library and those of stubs, as the loader finds it, of the file that has its exports: its own
 /// name, or as Apple's text stub of it says; loaded, where the format may leave it out, if the image binds in it.
-function libraries(l: Linker) {
-	for (const f of target.shared) {
-		const bytes = mapFile(`${sysroot}/${f}`)
+function libraries(l: Linker, stubs: string[]) {
+	for (const f of [...target.shared.map(f => `${sysroot}/${f}`), ...stubs]) {
+		const bytes = mapFile(f)
 		const at = indexOf(bytes, "install-name:") + 13
 		const name = if (endsWith(f, ".tbd")) replace(trim(bytes.slice(at, indexOf(bytes, "\n", at))), "'", "") else base(f)
-		l.library(name, format.exports(`${sysroot}/${f}`, bytes))
+		l.library(name, format.exports(f, bytes))
 	}
 }
 
@@ -3328,8 +3344,8 @@ function starter(p: Program, m: i32, tests: bool, name: string): LLVM {
 
 /// The executable of main, or of its tests, of p's program of mains, a release build's, build/<name> or
 /// build/<name>.test: linked, as ld does, of the object file that the image at, this build's own link to it, removed
-/// once read, holds of each of its modules, of files, and of a C main calling the entry.
-function executable(p: Program, mains: i32[], files: string[], at: string, main: string, tests: bool): string {
+/// once read, holds of each of its modules, of what links links, and of a C main calling the entry.
+function executable(p: Program, mains: i32[], links: string[], at: string, main: string, tests: bool): string {
 	const exe = `${dir}/${name(main)}${if (tests) ".test" else ""}`
 	const objects = [`${exe}.o`]
 	starter(p, p.module(normal(main)), tests, shown(exe)).emit(objects[0], false)
@@ -3339,7 +3355,7 @@ function executable(p: Program, mains: i32[], files: string[], at: string, main:
 		save(objects[objects.length - 1], l.sections("bober_obj", `${p.modules[m].path}^R`)[0])
 	}
 	remove(at)
-	ld([...objects, ...files], exe)
+	ld([...objects, ...links], exe)
 	return exe
 }
 
@@ -3347,10 +3363,10 @@ function executable(p: Program, mains: i32[], files: string[], at: string, main:
 /// program of mains of p: of the object file that the image at, removed once read, holds of each of its modules, as
 /// executable links, of the objects of what links links and the members of its archives, and of an object of bober_init
 /// (src/rt.h), which calls main's entry, which returns once main did, and ends the call into Bober it began.
-function library(p: Program, mains: i32[], links: [string[], bool], at: string, main: string): string {
-	const [files, cxx] = links
-	if (cxx) {
-		throw new CompileError(`${main}: a library for ${target.name} cannot use C++ libraries yet`)
+function library(p: Program, mains: i32[], links: string[], at: string, main: string): string {
+	const flag = links.find(l => !endsWith(l, ".a") && !endsWith(l, ".o"))
+	if (flag != null) {
+		throw new CompileError(`${main}: a library for ${target.name} cannot link with ${flag} yet`)
 	}
 	const out = `${dir}/${name(main)}.a`
 	const b = new LLVM(shown(out))
@@ -3370,7 +3386,7 @@ function library(p: Program, mains: i32[], links: [string[], bool], at: string, 
 		objects.push([`${name(main)}.${m}.o`, l.sections("bober_obj", `${p.modules[m].path}^R`)[0]])
 	}
 	remove(at)
-	for (const file of files) {
+	for (const file of links) {
 		if (!endsWith(file, ".a")) {
 			objects.push([base(file), mapFile(file)])
 			continue
@@ -3405,9 +3421,11 @@ export let monoKept = 0
 export let monoRead = 0
 
 /// The objects of the glue of p's modules ms of C headers but the bundle's, of source hash 0, compiled with includes
-/// and those of the packages of these modules, and all C libraries of each package one of whose headers it imports,
-/// which lld takes in any order, and of which it links what it uses; and whether one is CMake's, and so C++.
-function cObjects(p: Program, ms: i32[], includes: string[]): [string[], bool] {
+/// and those of the packages of these modules, and the linker's arguments for all C libraries of each package one of
+/// whose headers it imports, those of flags alone of any, of whose archives, in any order, it links what it uses; and of
+/// each package `<its bober.pkg>:flags@<version>`, of the arguments of flags alone, and if it imports its headers
+/// `<its bober.pkg>@<version>`, of all.
+function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[]] {
 	const packages: [string, string[]][] = []
 	const headers: string[] = []
 	const cIncludes = includes.slice(0, includes.length)
@@ -3431,29 +3449,42 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], bool] {
 		}
 	}
 	const libs: string[] = []
-	let cxx = false
 	for (const m of ms) {
 		const c = if (p.modules[m].source == 0) null else glued(p, m, cIncludes)
 		if (c != null) {
 			libs.push(c)
 		}
 	}
+	const lists: string[] = []
 	for (const [d, dirs] of packages) {
-		if (!headers.some(h => dirs.some(i => startsWith(h, `${i}/`)))) {
-			continue
-		}
+		const used = headers.some(h => dirs.some(i => startsWith(h, `${i}/`)))
+		const of: string[] = []
+		const alone: string[] = []
 		const p = load(d)
 		for (const [name, c] of p.c) {
-			if (c.cmake.version > 0) {
-				cxx = true
-				const listed = split(readFile(`${out(p.name, name)}/libs`), "\n").filter(l => l != "")
-				libs.push(...listed)
-			} else if (c.sources.length > 0) {
-				libs.push(archive(c, out(p.name, name), join(d, "bober.pkg"), dirs))
+			if (used && c.cmake.version > 0) {
+				of.push(...split(readFile(`${out(p.name, name)}/link`), "\n").filter(l => l != ""))
+			} else if (used && c.sources.length > 0) {
+				of.push(archive(c, out(p.name, name), join(d, "bober.pkg"), dirs))
+			}
+			const src = c.src
+			if ((used || c.sources.length == 0) && src instanceof string) {
+				const flags = linkerArgs(c.flags, src, [], name)
+				of.push(...flags)
+				alone.push(...(if (c.sources.length == 0) flags else []))
+			}
+		}
+		lists.push(`${d}/bober.pkg:flags@${hash(alone.join("\n"))}`)
+		if (used) {
+			lists.push(`${d}/bober.pkg@${hash(of.join("\n"))}`)
+		}
+		for (const x of of) {
+			if (!endsWith(x, ".o") || !libs.includes(x)) { // an object once, as an image links it
+				libs.push(x)
 			}
 		}
 	}
-	return [libs, cxx]
+	return [libs, lists]
 }
 
 /// The bundle command, which dist.sh runs in the repo: writes the bundle of builtin/'s and std/'s modules, lowered
@@ -3600,13 +3631,14 @@ function archive(c: CLib, out: string, pkg: string, includes: string[]): string 
 	return a
 }
 
-/// Builds and installs each CMake project of the package p in h into its out in home's build/, listing the static
-/// libraries it installs in out/libs, unless its stamp is what it was last: its entry in p, its patches and toolchain
-/// files, the stamps of those of p before it and the files of its src if a directory, by their contents, not times,
-/// which a checkout or a cache resets; a file's hash taken from o/hashes where its time and size are as recorded there
-/// and older than it, as git's index. Its src, copied or fetched with its hash checked to out/src, patched, and
-/// configured afresh with its preset "bober" and toolchain file, finding those of p before it, in out/build, which is
-/// kept, as the archive fetched.
+/// Builds and installs each CMake project of the package p in h into its out in home's build/, unless its stamp is what
+/// it was last: its entry in p, but its targets, its patches and toolchain files, the stamps of those of p before it
+/// and the files of its src if a directory, by their contents, not times, which a checkout or a cache resets; a file's
+/// hash taken from o/hashes where its time and size are as recorded there and older than it, as git's index. Its src,
+/// copied or fetched with its hash checked to out/src, patched, and configured afresh with its preset "bober" and
+/// toolchain file, finding those of p before it, in out/build, which is kept, as the archive fetched. Then lists in
+/// out/link what the linker takes for a program that links its targets (linkage), as CMake says of a project that does,
+/// out/probe, configured as it is; CI's cache holds that too, so a change of probe wants one of its key.
 function cmake(h: string) {
 	const [at, cwd] = [dir, fromCString(getcwd(0, 0))]
 	dir = builds // though a test builds elsewhere
@@ -3646,49 +3678,118 @@ function cmake(h: string) {
 			+ hashed.map(h => `${h[0]} ${h[2]}\n`).join("")
 		const prefixes = before.map(b => under(cwd, b)).join(";")
 		before.push(o)
-		if (exists(`${o}/stamp`) && readFile(`${o}/stamp`) == entry) {
-			continue
-		}
-		// Gone while it builds, so that the stamps of a build cut short tell, as CI keys its cache by them.
-		if (exists(`${o}/stamp`)) {
-			remove(`${o}/stamp`)
-		}
-		stderr.write(`building ${name} with cmake from ${if (src instanceof string) src else src[0]}\n`)
-		let root = `${o}/src`
-		if (exists(root)) {
-			removeAll(root)
-		}
-		if (src instanceof string) {
-			run(["cmake", "-E", "copy_directory", src, root])
-		} else {
-			// Its one directory as out/src, the same for any URL.
-			const url = split(src[0], "#")
-			save(`${o}/fetch.cmake`,
-				`file(DOWNLOAD "${url[0]}" "${o}/src.tar" EXPECTED_HASH SHA256=${src[1]} SHOW_PROGRESS)
-file(ARCHIVE_EXTRACT INPUT "${o}/src.tar" DESTINATION "${o}/fetch")`)
-			run(["cmake", "-P", `${o}/fetch.cmake`])
-			rename(glob(`${o}/fetch/*`)[0], root)
-			if (url.length > 1) {
-				root = join(root, url[1])
-			}
-		}
-		for (const x of c.patches) {
-			run(["patch", "-s", "-p1", "-d", `${o}/src`, "-i", under(cwd, x)])
-		}
 		const preset = [...c.cmake.fields.map(e => `${quoted(e[0])}:${e[1].text}`), `"name":"bober"`,
 			`"generator":"Ninja"`]
-		save(`${root}/CMakeUserPresets.json`,
-			`{"version":${c.cmake.version},"configurePresets":[{${preset.join(",")}}]}`)
-		save(`${o}/toolchain.cmake`, tools)
-		run(["cmake", "-S", root, "-B", `${o}/build`, "--fresh", "--preset", "bober", "--toolchain",
-			under(cwd, `${o}/toolchain.cmake`), `-DCMAKE_PREFIX_PATH=${prefixes}`])
-		run(["cmake", "--build", `${o}/build`])
-		run(["cmake", "--install", `${o}/build`, "--prefix", o])
-		save(`${o}/libs`, installed(o).join("\n"))
-		save(`${o}/stamp`, entry)
+		// Configures the project in root into build, with its preset.
+		const configure = (root: string, build: string) => {
+			save(`${root}/CMakeUserPresets.json`,
+				`{"version":${c.cmake.version},"configurePresets":[{${preset.join(",")}}]}`)
+			run(["cmake", "-S", root, "-B", build, "--fresh", "--preset", "bober", "--toolchain",
+				under(cwd, `${o}/toolchain.cmake`), `-DCMAKE_PREFIX_PATH=${prefixes}`, "--no-warn-unused-cli"])
+		}
+		// Whether o/link is of the same project, which o/linked holds, and the files it lists outside of the package, as a
+		// compiler's, are there.
+		const targets = c.link ?? []
+		const lists = probe(under(cwd, o), targets)
+		const probed = () => c.link != null && exists(`${o}/link`) && exists(`${o}/linked`) && readFile(`${o}/linked`) == lists
+			&& split(readFile(`${o}/link`), "\n")
+				.every(l => !isAbs(l) || ![".a", ".o", ".tbd"].some(e => endsWith(l, e)) || exists(l))
+		// Lists in o/link what linking c's targets takes, there meanwhile as it was, as another bober may be about to read it.
+		const links = () => {
+			const root = `${o}/probe`
+			if (c.link == null) {
+				if (exists(`${o}/linked`)) {
+					remove(`${o}/linked`)
+				}
+				save(`${o}/link.new`, [...split(readFile(`${o}/libs`), "\n"), ...cxx()].join("\n"))
+				rename(`${o}/link.new`, `${o}/link`)
+				return
+			}
+			for (const old of [`${o}/linked`, root].filter(exists)) {
+				removeAll(old)
+			}
+			const query = `${root}/build/.cmake/api/v1/query`
+			mkdirAll(query)
+			save(`${query}/codemodel-v2`, "")
+			save(`${query}/toolchains-v1`, "")
+			save(`${root}/main.c`, "int main(void) { return 0; }\n")
+			save(`${root}/CMakeLists.txt`, lists)
+			if (targets.length > 0) {
+				configure(root, `${root}/build`)
+			}
+			save(`${o}/link.new`, (if (targets.length > 0) linkage(`${root}/build`, cwd, name) else []).join("\n"))
+			rename(`${o}/link.new`, `${o}/link`) // whole, if at all
+			save(`${o}/linked`, lists)
+		}
+		const built = () => exists(`${o}/stamp`) && readFile(`${o}/stamp`) == entry
+		if (built() && probed()) {
+			continue
+		}
+		// One bober at a time, the next finding it made.
+		const lock = open(`${o}/lock`, "w")
+		try {
+			if (!lock.lock(false, false)) {
+				stderr.write(`waiting for another bober to build ${name}\n`)
+				lock.lock(false, true)
+			}
+			if (built()) {
+				if (!probed()) {
+					links()
+				}
+				continue
+			}
+			// Gone while it builds, so that the stamps of a build cut short tell, as CI keys its cache by them.
+			if (exists(`${o}/stamp`)) {
+				remove(`${o}/stamp`)
+			}
+			stderr.write(`building ${name} with cmake from ${if (src instanceof string) src else src[0]}\n`)
+			let root = `${o}/src`
+			if (exists(root)) {
+				removeAll(root)
+			}
+			if (src instanceof string) {
+				run(["cmake", "-E", "copy_directory", src, root])
+			} else {
+				// Its one directory as out/src, the same for any URL.
+				const url = split(src[0], "#")
+				save(`${o}/fetch.cmake`,
+					`file(DOWNLOAD "${url[0]}" "${o}/src.tar" EXPECTED_HASH SHA256=${src[1]} SHOW_PROGRESS)
+file(ARCHIVE_EXTRACT INPUT "${o}/src.tar" DESTINATION "${o}/fetch")`)
+				run(["cmake", "-P", `${o}/fetch.cmake`])
+				rename(glob(`${o}/fetch/*`)[0], root)
+				if (url.length > 1) {
+					root = join(root, url[1])
+				}
+			}
+			for (const x of c.patches) {
+				run(["patch", "-s", "-p1", "-d", `${o}/src`, "-i", under(cwd, x)])
+			}
+			save(`${o}/toolchain.cmake`, tools)
+			configure(root, `${o}/build`)
+			run(["cmake", "--build", `${o}/build`])
+			// What it installed before goes, as CMake keeps a file of about the same time, and links finds any package there.
+			for (const f of glob(`${o}/*`)) {
+				if (!["src", "src.tar", "build", "lock", "link", "toolchain.cmake"].includes(base(f))
+					&& !startsWith(base(f), "hashes")) {
+					removeAll(f)
+				}
+			}
+			run(["cmake", "--install", `${o}/build`, "--prefix", o])
+			save(`${o}/libs`, installed(o).join("\n"))
+			links()
+			save(`${o}/stamp`, entry)
+		} finally {
+			lock.close()
+		}
 	}
 	dir = at
 }
+
+/// What links bober's own C++ of a bober.pkg without `link`, which the last bober published builds: gone once one
+/// that knows it is.
+const cxx = () => if (target.format == "elf") [`${sysroot}/usr/lib/libc++.a`]
+	else ["-lc++", "-framework", "CoreFoundation", "-framework", "Foundation", "-framework", "CoreServices", "-framework",
+		"Security", "-lcompression", "-lobjc"]
 
 /// The static libraries the CMake project built in o/build installed into o, as its install manifest lists them.
 function installed(o: string): string[] {
