@@ -127,3 +127,16 @@ function main() {
 X
 "$bober" build -release -o old old.bob
 BOBER_GC_EVERY=65536 ./old "$(uname)"
+
+# Freezing constants, the default and "full" each count as a major. "minor" only adds to the total.
+cat > collect.bob <<'X'
+import { GC } from "std/runtime"
+
+function main() {
+	GC.collect()
+	GC.collect("full")
+	GC.collect("minor")
+}
+X
+BOBER_GC_EVERY=33554432 BOBER_GC_STATS=1 "$bober" run collect.bob 2> stats || { cat stats; exit 1; }
+sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats

@@ -562,16 +562,18 @@ static void frames(void **fp) {
   }
 }
 
+enum Collection { AUTOMATIC, MINOR, MAJOR, FREEZE };
+
 /// Traces from the running isolate's roots, then frees its young pages, the new objects not reached and, in a major,
 /// the old ones; freezing, only from bober_roots. Probes bober:gc_start with the bytes allocated since the last
 /// collection, and bober:gc_end with those old.
-static void collect(bool freezing) {
+static void collect(enum Collection kind) {
   PROBE(gc_start, h_.young);
-  h_.minor = !freezing && h_.olds <= h_.major;
+  h_.minor = kind == MINOR || (kind == AUTOMATIC && h_.olds <= h_.major);
   memset(h_.bumped, 0, sizeof h_.bumped);
   for (const Root *g = bober_roots; !frozen_top && g < bober_roots_end; g++)
     if (g->global) root(g->global, g->layout->size, g->layout);
-  if (!freezing) {
+  if (kind != FREEZE) {
     frames(__builtin_frame_address(0));
     bober_parked(frames, !h_.minor);
     for (const Let *l = bober_lets; l < bober_lets_end; l++)
@@ -641,8 +643,10 @@ static void drop(void) {
   pthread_mutex_unlock(&page_mu);
 }
 
+void bober_collect(int full) { collect(full ? MAJOR : MINOR); }
+
 void bober_freeze(void) {
-  collect(true);
+  collect(FREEZE);
   for (uint32_t p = h_.owned; p; p = next[p]) {
     int n = pages[p].kind == BIG ? pages[p].pages : 1;
     int64_t size = pages[p].kind == BIG ? n * PAGE : classes[pages[p].class].size;
@@ -692,7 +696,7 @@ __attribute__((noinline)) static void lay(char *p, int64_t n, const bober_layout
 /// one that overflowed, is out of memory here, before take counts its pages in an int.
 __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c, const bober_layout *l) {
   if ((uint64_t)size > (uint64_t)bober_heap_size) fputs("out of memory\n", stderr), exit(1);
-  if ((h_.young += size) > every && h_.young > h_.reserved) collect(false);
+  if ((h_.young += size) > every && h_.young > h_.reserved) collect(AUTOMATIC);
   char *h;
   if (size > SMALL) {
     uint32_t p = take((size + PAGE - 1) / PAGE, BIG);
@@ -716,7 +720,7 @@ __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c
 /// Collects now if what was allocated would, so that slow does not while n more bytes are allocated.
 void bober_reserve(int64_t n) {
   if (h_.young + n <= h_.reserved) return;  // within what was reserved before, as bober's first 512 MiB
-  if (h_.young > every) collect(false);
+  if (h_.young > every) collect(AUTOMATIC);
   h_.reserved = h_.young + n;
   if (n >= 2 << 20 && !advice) advise(MADV_HUGEPAGE);
 }
