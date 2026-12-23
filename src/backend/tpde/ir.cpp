@@ -56,32 +56,26 @@ u32 type(Module &m, Type::Kind kind, u64 n = 0, Run elems = {}) {
 			return it->second;
 		}
 	}
-	Type t{.kind = kind, .n = n, .elems = elems, .offs = u32(m.nums.size()), .parts = {u32(m.partList.size())}};
-	auto scalar = [&](u64 size, bool fp) {
-		t.size = t.align = size;
-		m.partList.push_back({0, u8(size), u8(kind == Type::Int ? n : size * 8), fp, kind == Type::Ptr && n == 1});
-	};
-	auto add = [&](u32 e, u64 off) {
-		Run r = m.types[e].parts;
-		for (u32 k = r.at; k < r.at + r.n; k++) {
-			Part p = m.partList[k];
-			p.off += off;
-			m.partList.push_back(p);
-		}
+	Type t{.kind = kind, .n = n, .elems = elems, .offs = u32(m.nums.size())};
+	auto scalar = [&](u64 size) { t.size = t.align = size, t.count = 1; };
+	auto add = [&](const Type &e, u64 times) {
+		t.count += e.count * times;
+		t.ref |= e.ref && times > 0;
+		t.wide |= e.wide && times > 0;
 	};
 	switch (kind) {
-	case Type::Int: scalar(n <= 8 ? 1 : n <= 16 ? 2 : n <= 32 ? 4 : 8, false); break;
-	case Type::F32: scalar(4, true); break;
-	case Type::F64: scalar(8, true); break;
-	case Type::LongDouble: scalar(16, true); break;
-	case Type::Ptr: scalar(8, false); break;
+	case Type::Int: scalar(n <= 8 ? 1 : n <= 16 ? 2 : n <= 32 ? 4 : 8); break;
+	case Type::F32: scalar(4); break;
+	case Type::F64: scalar(8); break;
+	case Type::LongDouble: scalar(16), t.wide = true; break;
+	case Type::Ptr: scalar(8), t.ref = n == 1; break;
 	case Type::Struct:
 		for (u32 k = elems.at; k < elems.at + elems.n; k++) {
 			const Type &e = m.types[m.elemList[k]];
 			u32 align = n ? 1 : e.align;
 			t.align = std::max(t.align, align);
 			m.nums.push_back(alignUp(t.size, align));
-			add(m.elemList[k], m.nums.back());
+			add(e, 1);
 			t.size = m.nums.back() + e.size;
 		}
 		t.size = alignUp(t.size, t.align);
@@ -90,15 +84,12 @@ u32 type(Module &m, Type::Kind kind, u64 n = 0, Run elems = {}) {
 		const Type &e = m.types[m.elemList[elems.at]];
 		t.align = e.align;
 		t.size = e.size * n;
-		for (u64 i = 0; i < n; i++) {
-			add(m.elemList[elems.at], i * e.size);
-		}
+		add(e, n);
 		break;
 	}
 	default: break;
 	}
-	t.parts.n = m.partList.size() - t.parts.at;
-	m.types.push_back(t);
+	m.types.push_back(std::move(t));
 	return m.types.size() - 1;
 }
 
@@ -128,8 +119,28 @@ u32 address(Module &m, u32 base, i64 off, u32 t) {
 }
 
 /// Whether t holds a long double, which TPDE cannot compute with.
-bool longDouble(const Module &m, u32 t) {
-	return std::ranges::any_of(m.parts(m.types[t]), [](const Part &p) { return p.fp && p.size > 8; });
+bool longDouble(const Module &m, u32 t) { return m.types[t].wide; }
+
+/// Sets in bits, one per 8 bytes, those of the refs in a t at offset off.
+void mark(const Module &m, const Type &t, u64 off, std::string &bits) {
+	if (!t.ref) {
+		return;
+	}
+	std::span<const u32> es = m.elems(t);
+	switch (t.kind) {
+	case Type::Ptr: bits[off / 64] |= char(1 << off / 8 % 8); break;
+	case Type::Struct:
+		for (size_t k = 0; k < es.size(); k++) {
+			mark(m, m.types[es[k]], off + m.nums[t.offs + k], bits);
+		}
+		break;
+	case Type::Array:
+		for (u64 i = 0; i < t.n; i++) {
+			mark(m, m.types[es[0]], off + i * m.types[es[0]].size, bits);
+		}
+		break;
+	default: break;
+	}
 }
 
 /// Appends an instruction to the current block, which jumps to succs if it is the terminator.
@@ -178,6 +189,21 @@ void home(Module &m, u32 v) {
 }
 
 } // namespace
+
+void Module::flatten(const Type &t, u32 off, Part *&to) const {
+	if (t.kind != Type::Struct && t.kind != Type::Array) {
+		if (t.count > 0) {
+			const u8 bits = u8(t.kind == Type::Int ? t.n : t.size * 8);
+			*to++ = {off, u8(t.size), bits, t.kind >= Type::F32 && t.kind <= Type::LongDouble, t.ref};
+		}
+		return;
+	}
+	std::span<const u32> es = elems(t);
+	for (u64 k = 0; t.count > 0 && k < (t.kind == Type::Array ? t.n : es.size()); k++) {
+		const Type &e = types[es[t.kind == Type::Array ? 0 : k]];
+		flatten(e, off + u32(t.kind == Type::Array ? k * e.size : nums[t.offs + k]), to);
+	}
+}
 
 void bober::group(Module &m) {
 	if (m.grouped) {
@@ -588,22 +614,17 @@ const char *TpdeVerifyModule(TpdeModuleRef m) {
 }
 
 void TpdeSetCollected(TpdeModuleRef m) { m->collected = true; }
-int TpdeHoldsRef(TpdeModuleRef m, TpdeTypeRef t) { return std::ranges::any_of(m->parts(m->types[t]), &Part::ref); }
+int TpdeHoldsRef(TpdeModuleRef m, TpdeTypeRef t) { return m->types[t].ref; }
 TpdeValueRef TpdeLayout(TpdeModuleRef m, TpdeTypeRef t) {
 	u32 &have = m->layouts[u64(m->unit) << 32 | t];
 	if (have) {
 		return have;
 	}
-	const Type &ty = m->types[t];
-	u32 word = type(*m, Type::Int, 64);
-	std::vector<u64> bits((ty.size / 8 + 63) / 64);
-	for (const Part &p : m->parts(ty)) {
-		bits[p.off / 512] |= u64(p.ref) << (p.off / 8 % 64);
-	}
-	for (u64 &b : bits) {
-		b = constant(*m, word, b);
-	}
-	TpdeValueRef fields[] = {constant(*m, word, ty.size), TpdeConstArray(m, word, bits.data(), bits.size())};
+	u64 size = m->types[t].size;
+	std::string bits((size / 8 + 63) / 64 * 8, 0); // whole words, as the collector reads them
+	mark(*m, m->types[t], 0, bits);
+	TpdeValueRef fields[] = {
+		constant(*m, type(*m, Type::Int, 64), size), TpdeConstString(m, bits.data(), bits.size())};
 	return have = TpdeAddGlobal(m, "", TpdeConstStruct(m, fields, 2, 0), 1, 0);
 }
 void TpdeSetSection(TpdeModuleRef m, TpdeValueRef g, const char *name) { m->sym(g).section = name; }

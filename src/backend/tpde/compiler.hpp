@@ -226,7 +226,7 @@ struct Adaptor {
 
 	std::span<u32> inst_operands(u32 i) const { return m->ops(i); }
 	auto inst_results(u32 i) const {
-		return std::views::single(i) | std::views::drop(m->types[m->vals[i].type].parts.n == 0);
+		return std::views::single(i) | std::views::drop(m->types[m->vals[i].type].count == 0);
 	}
 	bool inst_fused(u32) const { return false; }
 	u32 inst_fmt_ref(u32 i) const { return i; }
@@ -238,7 +238,7 @@ struct Adaptor {
 		allocas.clear();
 		refs.clear();
 		dynamic = calls = false;
-		auto holdsRef = [&](u32 t) { return std::ranges::any_of(m->parts(m->types[t]), &Part::ref); };
+		auto holdsRef = [&](u32 t) { return m->types[t].ref; };
 		for (u32 a : cur_args()) {
 			if (m->collected && holdsRef(m->vals[a].type)) {
 				refs.push_back({a, cur_entry_block()});
@@ -379,11 +379,11 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		u32 v = s.val;
 		while (m().vals[v].op == Op::Agg) {
 			for (u32 e : m().ops(v)) {
-				if (part < type(e).parts.n) {
+				if (part < type(e).count) {
 					v = e;
 					break;
 				}
-				part -= type(e).parts.n;
+				part -= type(e).count;
 			}
 		}
 		const Value &c = m().vals[v];
@@ -787,7 +787,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 
 	bool compile_inst(u32 i, InstRange r) {
 		const Value &v = m().vals[i];
-		if (m().collected && this->adaptor->calls && v.op != Op::Alloca && std::ranges::any_of(parts(i), &Part::ref)) {
+		if (m().collected && this->adaptor->calls && v.op != Op::Alloca && type(i).ref) {
 			open.push_back({i, v.block});
 		}
 		if ((v.op == Op::ICmp || v.op == Op::Offset) && defer(i, r)) {
@@ -844,7 +844,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		if (!ops.empty() && (sign || m().attr(f, 0, AttrKind::ZeroExt)) && bits(ops[0]) < 32) {
 			auto [vr, vp] = this->val_ref_single(ops[0]);
 			rb.add(std::move(vp).into_extended(sign, bits(ops[0]), 32), {});
-		} else if (!ops.empty() && !parts(ops[0]).empty()) {
+		} else if (!ops.empty() && type(ops[0]).count != 0) {
 			rb.add(ops[0]);
 		}
 		rb.ret();
@@ -1176,9 +1176,9 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		std::span<u32> ops = m().ops(i);
 		const Type &t = type(ops[0]);
 		std::span<const u32> elems = m().elems(t);
-		u32 first = 0, n = m().types[elems[t.kind == Type::Struct ? v.imm : 0]].parts.n;
+		u64 first = 0, n = m().types[elems[t.kind == Type::Struct ? v.imm : 0]].count;
 		for (u64 k = 0; k < v.imm; k++) {
-			first += m().types[elems[t.kind == Type::Struct ? k : 0]].parts.n;
+			first += m().types[elems[t.kind == Type::Struct ? k : 0]].count;
 		}
 		ValueRef a = this->val_ref(ops[0]);
 		ValueRef res = this->result_ref(i);
@@ -1189,7 +1189,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 			return true;
 		}
 		ValueRef e = this->val_ref(ops[1]);
-		for (u32 k = 0; k < t.parts.n; k++) {
+		for (u64 k = 0; k < t.count; k++) {
 			res.part(k).set_value(k >= first && k < first + n ? e.part(k - first) : a.part(k));
 		}
 		return true;
@@ -1224,7 +1224,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	/// some in the last registers and the rest on the stack, as LLVM passes it; an array's all in registers or all on
 	/// the stack, as C's on arm64 (src/backend/abi.bob, which passes a C struct that does not fit through memory).
 	void prologue_assign_arg(tpde::CCAssigner *cc, u32 k, u32 arg, u32 align = 1, bool split = false) {
-		if (type(arg).parts.n > 0) {
+		if (type(arg).count > 0) {
 			B::prologue_assign_arg(cc, k, arg, align, split || type(arg).kind == Type::Struct);
 		}
 	}
@@ -1234,7 +1234,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		u32 callee = ops[0];
 		tpde::util::SmallVector<CallArg, 8> args;
 		for (u32 k = 1; k < ops.size(); k++) {
-			if (type(ops[k]).parts.n == 0) {
+			if (type(ops[k]).count == 0) {
 				continue; // An empty struct, which takes no register.
 			}
 			CallArg &a = args.emplace_back(ops[k]);
@@ -1256,7 +1256,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 			}
 		}
 		std::optional<ValueRef> res;
-		if (type(i).parts.n != 0) {
+		if (type(i).count != 0) {
 			res.emplace(this->result_ref(i));
 		}
 		bool variadic = m().types[v.imm].n;

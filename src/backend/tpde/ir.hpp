@@ -1,10 +1,11 @@
 // The module tpde.h builds: types, values and blocks in vectors of small fixed records, their handles the indices,
-// 0 for none. What varies in length, operands, type elements, parts and bytes, lives in pools the records point
+// 0 for none. What varies in length, operands, type elements and bytes, lives in pools the records point
 // into, so building allocates only when a pool grows. Instructions are values too, numbered within their function
 // so TPDE can keep per-value state in arrays, and kept in the order built; group sorts them into their blocks.
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -42,8 +43,11 @@ struct Type {
 	Run elems;
 	/// Where the byte offsets of struct fields start in Module::nums.
 	u32 offs = 0;
-	/// In Module::partList.
-	Run parts;
+	/// How many parts a value of it has, and whether one is a ref or a long double.
+	u64 count = 0;
+	bool ref = false, wide = false;
+	/// The parts, once Module::parts was asked for them.
+	mutable std::unique_ptr<Part[]> list;
 };
 
 enum class Op : u8 {
@@ -128,7 +132,6 @@ struct Module {
 	std::vector<Sym> syms;
 	/// The pools records point into.
 	std::vector<u32> opList, elemList, succList, instList, blockList;
-	std::vector<Part> partList;
 	std::vector<u64> nums;
 	std::string bytes;
 	/// The address constants, which TPDE numbers after each function's own values.
@@ -156,7 +159,18 @@ struct Module {
 
 	std::span<u32> ops(u32 v) { return {opList.data() + vals[v].ops.at, vals[v].ops.n}; }
 	std::span<const u32> elems(const Type &t) const { return {elemList.data() + t.elems.at, t.elems.n}; }
-	std::span<const Part> parts(const Type &t) const { return {partList.data() + t.parts.at, t.parts.n}; }
+	/// The parts of a value of t, listed when first asked for: only of a value code moves by its parts, not of any type
+	/// a large array is in memory.
+	std::span<const Part> parts(const Type &t) const {
+		if (!t.list && t.count > 0) {
+			t.list = std::make_unique_for_overwrite<Part[]>(t.count);
+			Part *to = t.list.get();
+			flatten(t, 0, to);
+		}
+		return {t.list.get(), t.count};
+	}
+	/// Writes the parts of a t at offset off to to, and moves it past them.
+	void flatten(const Type &t, u32 off, Part *&to) const;
 	std::span<const u32> succs(u32 b) const { return {succList.data() + blocks[b].succs.at, blocks[b].succs.n}; }
 	std::span<const u32> insts(u32 b) const { return {instList.data() + blocks[b].insts.at, blocks[b].insts.n}; }
 	std::span<const u32> blocksOf(const Sym &s) const { return {blockList.data() + s.blocks.at, s.blocks.n}; }
