@@ -1975,11 +1975,12 @@ class Gen {
 		const target = p.parts![0]
 		const how = p.t.kind
 		if (target.kind == "array") {
+			const places = this.targets(target, p)
 			const temps = this.elements(target, p.parts![1])
 			if (temps.length == 0) {
 				this.to(p.parts![1], this.ty(target.type!))
 			}
-			return this.unpack(target, temps)
+			return this.unpack(target, places, temps)
 		}
 		const at = this.place(target, how != "=")
 		if (how == "=") {
@@ -2030,28 +2031,48 @@ class Gen {
 		return if (s?.kind == "unary" && this.ty(s!.parts![0].type!) == t) s!.parts![0] else null
 	}
 
-	/// Stores the tuple on the stack, or the elements temps hold, into the places array pattern p lists, each assigned
-	/// in order.
-	private unpack(p: Node, temps: i32[] = []) {
+	/// The places array pattern p of assignment n lists, a pattern's in it too, their objects and indices kept in temps,
+	/// so that they are as before n's value is evaluated and before any is assigned.
+	private targets(p: Node, n: Node): Place[] {
+		const places: Place[] = []
+		for (const q of p.parts!) {
+			if (q.kind == "unary") {
+				throw this.fail(q, "`...` in a destructuring assignment is not supported")
+			} else if (q.kind == "array") {
+				places.push(...this.targets(q, n))
+			} else {
+				places.push(this.place(q, true, n))
+			}
+		}
+		return places
+	}
+
+	/// Stores the tuple on the stack, or the elements temps hold, into the places of array pattern p, each assigned in
+	/// order.
+	private unpack(p: Node, places: Place[], temps: i32[] = []) {
 		const t = p.type!
 		const tmp = if (temps.length > 0) -1 else this.temp(this.ty(t))
 		if (tmp >= 0) {
 			this.op(op.SetLocal, tmp)
 			this.mark(op.Pattern)
 		}
+		let k = 0
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
-			if (q.kind == "unary") {
-				throw this.fail(q, "`...` in a destructuring assignment is not supported")
+			const at = if (q.kind == "array") null else places[k]
+			if (at != null) {
+				this.parts(at)
 			}
-			const at = if (q.kind == "array") null else this.place(q, false)
 			this.op(op.Local, if (tmp >= 0) tmp else temps[i])
 			const e = if (tmp >= 0) this.read(t, `${i}`, element(t, i)!) else this.ty(element(t, i)!)
 			if (at == null) {
-				this.unpack(q)
+				const n = leaves(q)
+				this.unpack(q, places.slice(k, k + n))
+				k += n
 			} else {
 				this.cast(e, at.type)
 				this.op(at.store, at.a, at.b)
+				k++
 			}
 		}
 	}
@@ -2079,8 +2100,8 @@ class Gen {
 	}
 
 	/// Where assignment target p is, with its object and index pushed, or if saved kept in temps for parts to push,
-	/// each marked Kept.
-	private place(p: Node, saved: bool): Place {
+	/// each marked Kept; of a target of destructuring n, if given.
+	private place(p: Node, saved: bool, n: Node | null = null): Place {
 		const l = if (p.kind == "token") this.localOf(p) else null
 		if (l != null) {
 			const at = new Place(op.Local, op.SetLocal, l)
@@ -2098,7 +2119,8 @@ class Gen {
 		// A local's member's object is the local, loaded again before the value, not kept in a temp, as a local T[n] whose
 		// index assigns nothing, which may so be kept off the heap; unless narrowed, as loaded it is cast.
 		const again = i == null || r.type!.kind == "fixed" && quiet(i)
-		const loc = if (saved && again && r.kind == "token") this.localOf(r) else null
+		const moved = n != null && this.moves(n, r)
+		const loc = if (saved && again && !moved && r.kind == "token") this.localOf(r) else null
 		const key = if (i == null) this.text(p.parts![1]) else this.fieldKey(i, r.type!)
 		const own = if (loc != null
 			&& (access(i ?? p.parts![1])?.path.length ?? 0) == 0
@@ -2123,6 +2145,12 @@ class Gen {
 			}
 		}
 		return at
+	}
+
+	/// Whether destructuring assignment n may assign local x before it stores all its targets.
+	private moves(n: Node, x: Node): bool {
+		const b = x.ref
+		return b instanceof Binding && b.mutable && (!quiet(n.parts![1]) || lists(n.parts![0], b))
 	}
 
 	/// Pushes the object and index of place at kept in temps.
@@ -2201,14 +2229,16 @@ class Gen {
 				}
 				// An Object op places each field once and props only before its spreads, so it makes the object of the
 				// parts up to the first prop after a spread or naming a field again; each later part, in source order, is
-				// set on it or, a spread, makes it anew. Its temp's SetLocal and last load are marked a Spread.
+				// set on it or, a spread, makes it anew, as does one that may change what is spread before it. Its temp's
+				// SetLocal and last load are marked a Spread.
 				let n = 0
 				while (n < p.parts!.length
 					&& p.parts![n].kind != "unary"
 					&& !p.parts!.slice(0, n).some(q => this.key(q.t) == this.key(p.parts![n].t))) {
 					n++
 				}
-				while (n < p.parts!.length && p.parts![n].kind == "unary") {
+				const m = n
+				while (n < p.parts!.length && p.parts![n].kind == "unary" && (n == m || quiet(p.parts![n]))) {
 					n++
 				}
 				this.spread(op.Object, t, p.parts!.slice(0, n), (q: Node, i: i32) => this.prop(q))
@@ -2848,18 +2878,28 @@ class Gen {
 		return false
 	}
 
-	/// Pushes the object of type t literal p makes: each part's value kept in a temp, in order, then each field's, of the
-	/// last part that gives it.
+	/// Pushes the object of type t literal p makes: each part's value kept in a temp, in order, or of a spread before one
+	/// that may change what it spreads, each field's; then each field's, of the last part that gives it.
 	private parted(p: Node, t: Type) {
 		const from = new HashMap[string, [i32, Type | null]]()
-		for (const q of p.parts!) {
+		for (const k of 0 ... p.parts!.length - 1) {
+			const q = p.parts![k]
 			if (q.kind == "unary") {
 				const s = q.parts![0].type!
 				const l = this.temp(this.ty(s))
 				this.expr(q.parts![0])
 				this.op(op.SetLocal, l)
+				const last = p.parts!.slice(k + 1, p.parts!.length).every(quiet)
 				for (const f of fields(constraint(s))) {
-					from.set(f.name, [l, s])
+					if (last) {
+						from.set(f.name, [l, s])
+						continue
+					}
+					this.op(op.Local, l)
+					this.read(s, f.name, f.type)
+					const v = this.temp(this.ty(f.type))
+					this.op(op.SetLocal, v)
+					from.set(f.name, [v, null])
 				}
 			} else {
 				const l = this.temp(this.ty(q.type!))
@@ -2888,9 +2928,9 @@ class Gen {
 		this.value(after(q, ":") ?? q, q.type!)
 	}
 
-	/// Pushes ps, each as item pushes it but a spread's value as it is, then op o, which makes them one value of type t;
-	/// each followed by an Init if none is spread. An array or object of more than a chunk, none spread, is outlined, but
-	/// one holding Types, which is known when compiling.
+	/// Pushes ps, each as item pushes it but a spread's value as it is, or an array's copy if a later one may change it,
+	/// then op o, which makes them one value of type t; each followed by an Init if none is spread. An array or object of
+	/// more than a chunk, none spread, is outlined, but one holding Types, which is known when compiling.
 	private spread[E](o: Opcode, t: Type, ps: Node[],
 		item: (q: Node, i: i32) => void throws E) throws E | CompileError {
 		const init = !ps.some(q => q.kind == "unary" && q.t.kind == "...")
@@ -2905,7 +2945,15 @@ class Gen {
 		for (const i of 0 ... ps.length - 1) {
 			const q = ps[i]
 			if (q.kind == "unary" && q.t.kind == "...") {
-				this.expr(q.parts![0])
+				const x = q.parts![0]
+				this.expr(x)
+				if (o == op.Array
+					&& x.kind != "array"
+					&& x.type!.kind != "string"
+					&& !ps.slice(i + 1, ps.length).every(quiet)) {
+					this.op(op.Array, this.ty(x.type!), 1, this.code.list([0]))
+					this.mark(op.Spread)
+				}
 				spreads.push(i)
 			} else {
 				item(q, i)
@@ -3525,8 +3573,27 @@ function singleDiffers(s: string, value: f64): bool {
 
 /// Whether evaluating p assigns nothing, as it calls and awaits nothing.
 function quiet(p: Node): bool {
-	return (p.kind == "token" || p.kind == "paren" || p.kind == "binary" || p.kind == "member" || p.kind == "index")
-		&& (p.parts ?? []).every(quiet)
+	return switch (p.kind) {
+		case "arrow": true // made, not run
+		case "unary": !["async", "spawn", "await"].includes(p.t.kind) && p.parts!.every(quiet)
+		case "token", "paren", "binary", "member", "index", "array", "object", "prop", "ifExpr":
+			(p.parts ?? []).every(quiet)
+		default: false
+	}
+}
+
+/// Whether array pattern p of an assignment lists the local of b.
+function lists(p: Node, b: Binding): bool {
+	return if (p.kind == "array") p.parts!.some(q => lists(q, b)) else p.kind == "token" && p.ref == b
+}
+
+/// How many places array pattern p of an assignment lists, a pattern's in it too.
+function leaves(p: Node): i32 {
+	let n = 0
+	for (const q of p.parts!) {
+		n += if (q.kind == "array") leaves(q) else 1
+	}
+	return n
 }
 
 /// Whether the zero value of t is new each time, not a constant: of an array, tuple or class, or as of a param's
