@@ -27,8 +27,8 @@ import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
-	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, perInstance, readonlyOf, reflects,
-	setOf, small, spells } from "./type"
+	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, readonlyOf, setOf, small,
+	spells } from "./type"
 import { idOf } from "../std/hash"
 
 /// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
@@ -1257,6 +1257,8 @@ export class Binding implements Ref {
 	static = false
 	/// For a const of a param's kind, as `const k = T.kind`, the binding narrowing the param ([Reflection]).
 	kindOf: Binding | null = null
+	/// The descriptor whose type this binding introduces, or whose name it holds.
+	reflected: Binding | null = null
 	failed = false
 	/// Whether a function it is captured by assigns it, so that it is not narrowed.
 	shared = false
@@ -1449,6 +1451,8 @@ class Checker {
 	private testing = false
 	private fn: Fn | null = null
 	private depth = 0
+	/// Fresh types introduced by reflection inside the current function, including its parameters.
+	private localTypes: Type[] = []
 	/// In a local class's body, the function depth it is declared at, whose locals but types it cannot capture
 	/// ([Classes and interfaces]); else -1.
 	private wall = -1
@@ -2365,12 +2369,16 @@ class Checker {
 		} else {
 			this.bind(pattern, t, n.t.kind == "let")
 		}
-		if (init != null && n.t.kind == "const" && this.locals.level > 0) {
-			this.generic(pattern, init, this.isStatic(init))
-			if (b != null) {
-				b.kindOf = this.kindOf(init)
-				b.fresh = init.kind == "new" && t.kind == "class"
+		if (init != null && b != null && n.t.kind == "const" && this.locals.level > 0) {
+			b.static = this.isStatic(init)
+			b.generic = this.dependent(init)
+			b.kindOf = this.kindOf(init)
+			if (t.isString()) {
+				b.reflected = this.memberOfBinding(init)
+			} else if (b.static) {
+				this.bindMember(pattern, b)
 			}
+			b.fresh = init.kind == "new" && t.kind == "class"
 		}
 	}
 
@@ -2524,6 +2532,7 @@ class Checker {
 		builds: Type | null = null): Type {
 		const top = this.locals.level == 0 && !this.ofC
 		const [paths, mark] = this.open()
+		const first = this.localTypes.length
 		const ps = this.paramsOf(n)
 		this.typeParams(n, ps, true)
 		const listed = after(n, "throws")
@@ -2561,6 +2570,7 @@ class Checker {
 		}
 		const t = returning(sig, r, ps, thrown)
 		this.close(paths, mark)
+		this.checkLocalTypes(n, t, first)
 		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
 		}
@@ -2601,6 +2611,9 @@ class Checker {
 			types.push(pt)
 			if (typed) {
 				this.bind(name, pt, true)
+				if (name.kind == "token" && pt.kind == "object") {
+					this.bindMember(name, name.ref as Binding)
+				}
 			} else {
 				this.failNames(name)
 			}
@@ -3864,39 +3877,77 @@ class Checker {
 		}
 	}
 
-	/// Marks the name pattern binds, if one, as static where it is, and the names it binds as depending on a type param
-	/// where the value of p does. A type such a name holds that is known only per instantiation stands for a param of its
-	/// own: each of `T.members` for one of T's, and the type of each of `T.fields` for one of T's fields', as each of a
-	/// known type's does ([Reflection]).
+	/// Bind a fresh type parameter for each unrolled loop over types or member descriptors.
 	private generic(pattern: Node, p: Node, static: bool) {
-		if (pattern.kind == "token") {
-			this.locals.get(this.text(pattern.t))!.static = static
+		if (pattern.kind != "token") {
+			return
 		}
-		const of = if (p.kind == "member") standsFor(p.parts![0].type!) else null
-		const member = if (of == null) "" else this.text(p.parts![1].t)
-		const one = of != null && of.kind != "param" && member == "members"
-		const each = of != null && ["fields", "declaredFields", "methods", "statics"].includes(member)
-		if (pattern.kind == "token" && (one || each || this.dependent(p))) {
-			const b = this.locals.get(this.text(pattern.t))!
-			b.generic = this.dependent(p)
-			const t = b.type!
-			const f = t.member("type")
-			if (one && isTypeValue(t) || each && f == Meta || of?.kind == "param" && t == Meta) {
-				// Its own, not made once, as each binding's stands for another type.
-				const d: Type = {
-					...new Type("param"),
-					text: if (member == "declaredFields") "fields" else member,
-					params: [of!],
-					base: if (one) of else partOf(of!, member)
-				}
-				names.set(d, this.text(pattern.t))
-				if (member == "methods") {
-					d.base = methodSignature(d, of!.underlying())
-				}
-				const kind = if (member == "methods") "method" else if (member == "statics") "static" else "field"
-				b.type = if (isTypeValue(t)) meta(d) else reflectedField(t, d, of!, kind)
+		const b = this.locals.get(this.text(pattern.t))!
+		b.static = static
+		b.generic = this.dependent(p)
+		if (!static) {
+			return
+		}
+		if (b.type != Meta) {
+			this.bindMember(pattern, b)
+		} else if (p.kind == "member" && p.parts![1].ref instanceof Selection) {
+			const of = standsFor(p.parts![0].type!)
+			if (of != null) {
+				b.generic = true
+				b.type = meta(this.freshMember(pattern, of, this.text(p.parts![1].t)))
 				pattern.type = b.type
 			}
+		}
+	}
+
+	/// A descriptor's owner and kind are part of its type, including in an array returned by a call.
+	private bindMember(pattern: Node, b: Binding) {
+		const t = b.type!
+		const m = descriptor(t)
+		if (m == null || m.type != Meta) {
+			return
+		}
+		const d = this.freshMember(pattern, m.owner, m.collection)
+		b.generic = true
+		b.reflected = b
+		b.type = Type.object(members(t).map(f => if (f.name == "type") ({ ...f, type: meta(d) }) else f))
+		pattern.type = b.type
+	}
+
+	/// Two bindings may select different members of the same owner.
+	private freshMember(pattern: Node, of: Type, member: string): Type {
+		const d: Type = {
+			...new Type("param"),
+			text: member,
+			params: [of],
+			base: if (member == "members" && of.kind != "param") of else partOf(of, member)
+		}
+		this.localTypes.push(d)
+		names.set(d, this.text(pattern.t))
+		if (member == "methods") {
+			d.base = methodSignature(d, of.underlying())
+		}
+		return d
+	}
+
+	/// A caller cannot name a type bound by the body or a descriptor parameter. An inner
+	/// function can still use a type bound by its enclosing function.
+	private checkLocalTypes(n: Node, signature: Type, first: i32) {
+		if (first == this.localTypes.length) {
+			return
+		}
+		const local = this.localTypes.slice(first, this.localTypes.length)
+		while (this.localTypes.length > first) {
+			this.localTypes.pop()
+		}
+		function escapes(t: Type): bool {
+			if (t.kind == "param") {
+				return local.includes(t) || (t.params ?? noTypes).some(escapes)
+			}
+			return t.parts().some(escapes)
+		}
+		if (escapes(signature)) {
+			this.report(start(n), "a function signature cannot depend on a locally reflected type")
 		}
 	}
 
@@ -5359,7 +5410,7 @@ class Checker {
 		const t = switch (n.kind) {
 			case "postfix": this.concrete(a, o.nonNull())
 			case "member": this.field(o, n.parts![1], assigned, isTok(a, "this"), reflectionView(a), selected)
-			case "index": this.index(o, n, assigned, want)
+			case "index": this.index(o, n, assigned)
 			default: this.call(o.called() ?? o, n, want)
 		}
 		if (n.kind == "call" && n != this.deferred) {
@@ -5463,16 +5514,14 @@ class Checker {
 		return t
 	}
 
-	/// The type of member name of a Type standing for t where it says more than builtin/type.bob's: an element, a
-	/// function's result or a literal's value ([Reflection]), which only a literal, null or a param has; of a param
-	/// whose constraint does not tell it, an element or result is a param standing for it.
+	/// The type of a member of a Type standing for t where it says more than builtin/type.bob's ([Reflection]).
 	private reflected(t: Type, name: Tok): Type | null {
 		const e = t.underlying()
 		const k = this.key(name)
-		if (t.kind == "param" && e == null && (k == "elem" || k == "result")) {
-			return meta(Type.derived(t, k, null))
-		}
 		switch (k) {
+			case "fields", "declaredFields", "methods", "statics":
+				const kind = if (k == "methods") "method" else if (k == "statics") "static" else "field"
+				return Type.array(reflectedField(elementOf(Meta.member(k)!)!, Meta, t, kind))
 			case "elem": return if (e?.kind == "array") meta(e!.params![0])
 				else if (e?.kind == "fixed") meta(e!.base!)
 				else null
@@ -5486,9 +5535,10 @@ class Checker {
 		return null
 	}
 
-	private member(o: Type, n: Node, assigned = false, own = false, view = false, selected = false): Type {
+	private member(o: Type, n: Node, assigned = false, own = false, view = false, selected = false,
+		key: string | null = null): Type {
 		const name = n.t
-		const k = this.key(name)
+		const k = key ?? this.key(name)
 		if (assigned && readonlyOf(o) != null) {
 			throw this.error(name.loc, `cannot assign to \`${k}\` of \`${show(o)}\`, which is readonly`)
 		}
@@ -5579,10 +5629,10 @@ class Checker {
 		n.ref = new Selection(k, a)
 		const record = elementOf(Meta.member("fields")!)!
 		const method = fields(w).find(field => field.name == k)?.method ?? false
-		return reflectedField(record, t, s, if (method) "method" else "field")
+		return reflectedField(record, meta(t), s, if (method) "method" else "field", readonlyMember(w, k, false))
 	}
 
-	private index(o: Type, n: Node, assigned: bool, want: Type | null): Type {
+	private index(o: Type, n: Node, assigned: bool): Type {
 		const args = n.parts!.slice(1, n.parts!.length)
 		if (assigned && o.isString()) {
 			throw this.error(n.t.loc, "strings are immutable")
@@ -5591,7 +5641,7 @@ class Checker {
 			throw this.error(n.t.loc, `cannot assign to the elements of \`${show(o)}\`, which are readonly`)
 		}
 		if (isTypeValue(o)) {
-			return (if (args.length == 1) this.byName(o, n, want, assigned) else null) ?? meta(this.typeExpr(n))
+			return (if (args.length == 1) this.byName(o, n, assigned) else null) ?? meta(this.typeExpr(n))
 		}
 		switch (o.kind) {
 			case "function":
@@ -5614,7 +5664,10 @@ class Checker {
 			return m
 		}
 		const t = this.value(i)
-		const r = this.byName(o, n, want, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
+		if (isTok(i, "ident") && t.kind == "literal" && t.base == String) {
+			return this.member(o, i, assigned, isTok(n.parts![0], "this"), false, false, unquoted(t.text))
+		}
+		const r = this.byName(o, n, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
 		if (r != null) {
 			return r
 		}
@@ -5650,42 +5703,52 @@ class Checker {
 		throw this.error(n.t.loc, unindexed(o, t, assigned))
 	}
 
-	/// The param of T.fields, T.methods or, of the Type T, T.statics that subscript n of o names a member of, by its
-	/// name ([Reflection]), else null; only a field is assigned, and a method or static converts to a function type or
-	/// is its own.
-	private byName(o: Type, n: Node, want: Type | null, assigned: bool): Type | null {
+	/// The descriptor selected by a name, directly or through an immutable alias.
+	private memberOfBinding(p: Node): Binding | null {
+		const i = unparen(p)
+		if (isTok(i, "ident")) {
+			return this.find(this.text(i.t))?.reflected ?? null
+		}
+		if (i.kind == "member" && this.text(i.parts![1].t) == "name") {
+			const a = unparen(i.parts![0])
+			return if (isTok(a, "ident")) this.find(this.text(a.t)) else null
+		}
+		return null
+	}
+
+	/// A reflected subscript has the member's own type, independent of the context it is used in.
+	private byName(o: Type, n: Node, assigned: bool): Type | null {
 		const i = n.parts![1]
-		const named = i.kind == "member" && this.text(i.parts![1].t) == "name"
-		const f = if (named) standsFor((i.parts![0].type ?? this.expr(i.parts![0], null)).member("type") ?? Null)
-			else null
-		const k = f?.text ?? ""
-		const of = if (k == "statics") standsFor(o) else o
-		if (f == null || !reflects(f) || unnarrowed(f.params![0]) != unnarrowed(of)) {
+		const b = this.memberOfBinding(i)
+		const m = if (b == null || b.decl != null || b.isType) null else descriptor(b.type ?? Null)
+		if (m == null) {
+			return null
+		}
+		const f = standsFor(m.type)
+		const of = if (m.collection == "statics") standsFor(o) else o
+		if (f == null || unnarrowed(m.owner) != unnarrowed(of)) {
 			return null
 		}
 		if (i.type == null) {
 			this.value(i)
 		}
-		if (k != "fields" && assigned) {
-			throw this.error(n.t.loc, `cannot assign to \`${this.source(n)}\``)
-		} else if (k == "methods" && f.base?.kind == "function" && want != f) {
-			return f.base
-		} else if (k != "fields" && want?.kind != "function" && want != f) {
-			throw this.error(start(n), `\`${this.source(n)}\` can only be used where a function type is expected`)
+		if (!i.type!.isString()) {
+			return null
 		}
-		return f
+		if (assigned && (m.collection != "fields" || b!.type!.member("readonly")?.text == "true")) {
+			throw this.error(n.t.loc, `cannot assign to \`${this.source(n)}\``)
+		}
+		n.ref = b
+		return this.refine(f)
 	}
 
-	/// The Type of param v, a static index, of the function type a Type stands for, where a reads that Type's params,
-	/// a param standing for it if the Type's is a param whose constraint does not tell it; else null ([Reflection]).
+	/// The type of parameter v where a reads the params of a known signature ([Reflection]).
 	private paramAt(a: Node, v: string | null): Type | null {
 		const params = a.kind == "member" && this.text(a.parts![1].t) == "params" && this.namespace(a) == null
 		const k = if (v == null || !params) null else small(v)
 		const t = if (k == null) null else standsFor(a.parts![0].type ?? this.expr(a.parts![0], null))
 		const e = t?.underlying()
-		return if (e?.kind == "function" && k! < (e!.types?.length ?? 0)) meta(e!.types![k!])
-			else if (t?.kind == "param" && e == null) meta(Type.derived(t!, `params[${k}]`, null))
-			else null
+		return if (e?.kind == "function" && k! < (e!.types?.length ?? 0)) meta(e!.types![k!]) else null
 	}
 
 	/// The result of calling callee, of type f, with args, where want is wanted. The callee takes the type of f as
@@ -6201,6 +6264,7 @@ class Checker {
 		const fs = want?.alternatives().filter(m => m.kind == "function" && (m.types?.length ?? 0) == k) ?? []
 		const w = aim(want, ["function"]) ?? (if (fs.length == 1) fs[0] else null)
 		const [paths, mark] = this.open()
+		const first = this.localTypes.length
 		const sig = this.params(n.parts![0], w)
 		this.arrayRest(n.parts![0])
 		const declared = if (isTok(n.parts![1], ":")) this.annotation(n.parts![2]) else null
@@ -6245,6 +6309,7 @@ class Checker {
 			}
 		}
 		this.close(paths, mark)
+		this.checkLocalTypes(n, t, first)
 		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
 		}
@@ -6865,10 +6930,6 @@ class Checker {
 		} else if (!this.fits(v, want, start(at))) {
 			if (failed(want)) {
 				return
-			} else if (perInstance(v) && at.type == v
-				&& (want.kind == "function" || at.kind == "index" && at.parts![1].type!.isString())) {
-				at.type = want // a reflected member's value, checked per instantiation ([Reflection])
-				return
 			}
 			throw this.error(start(at), mismatch(want, v))
 		} else if (v.isLoose()) {
@@ -7277,11 +7338,31 @@ export function selfOf(t: Type): Type {
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
 function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t, ...ps]) }
 
-function reflectedField(record: Type, signature: Type, owner: Type, kind: string): Type {
+/// The member collection described by a record with an exact owner and kind ([Reflection]).
+function descriptor(t: Type): { owner: Type, collection: string, type: Type } | null {
+	if (t.kind != "object") {
+		return null
+	}
+	const owner = standsFor(t.member("owner") ?? Null)
+	if (owner == null || t.member("name")?.isString() != true) {
+		return null
+	}
+	const collection = switch (t.member("kind")?.text) {
+		case "\"field\"": "fields"
+		case "\"method\"": "methods"
+		case "\"static\"": "statics"
+		default: ""
+	}
+	const signature = t.member("type") ?? Null
+	return if (collection != "" && isTypeValue(signature)) ({ owner: owner, collection, type: signature }) else null
+}
+
+function reflectedField(record: Type, signature: Type, owner: Type, kind: string, readonly = false): Type {
 	return Type.object((record.fields ?? noFields).map(field => new Field(field.name, switch (field.name) {
-		case "type": meta(signature)
+		case "type": signature
 		case "owner": meta(owner)
 		case "kind": Type.literal(quoted(kind), String)
+		case "readonly": if (readonly) Type.literal("true", Bool) else field.type
 		default: field.type
 	})))
 }
@@ -7857,7 +7938,7 @@ function methodSignature(method: Type, shape: Type | null): Type | null {
 /// type sets its object types and interfaces embed, if each type with fields in it is one of those; else null.
 function partOf(p: Type, member: string): Type | null {
 	const c = p.base
-	if (c == null || !isSet(c) || member == "statics" || member == "methods") {
+	if (c == null || !isSet(c) || member != "members" && member != "fields" && member != "elem") {
 		return null
 	} else if (member == "members") {
 		return c

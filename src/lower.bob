@@ -663,7 +663,7 @@ class Unit {
 				return if (t.params != null) p.type(kind.Sized, e, this.param(t.params[0], g))
 					else p.type(kind.FixedArray, e, t.n)
 			case "tuple": return p.type(kind.Tuple, this.list(t.types ?? noTypes, t.rest, g, all))
-			case "function": return this.fn(t, null, g, all)
+			case "function": return this.fn(t, null, g, all, exact)
 			case "union": return p.union((t.types ?? noTypes).map(u => this.ty(u, true, g, all)))
 			case "object":
 				const names: i32[] = []
@@ -716,17 +716,17 @@ class Unit {
 
 	/// The Func of function t: its params, a defaulted one Optional, one typed ...T, by a C header, Embed, and its result;
 	/// if all, in a Throws of the Sum of its errors where it lists some.
-	fn(t: Type, params: Node | null = null, g: Gen | null = null, all = false): i32 {
+	fn(t: Type, params: Node | null = null, g: Gen | null = null, all = false, exact = false): i32 {
 		const ps: i32[] = []
 		for (const i of 0 ... (t.types?.length ?? 0) - 1) {
-			const p = this.ty(t.types![i], all, g, all)
+			const p = this.ty(t.types![i], exact, g, all)
 			const embed = params != null && after(params.parts![i], ":")?.t.kind == "..."
 			ps.push(if (t.rest && i == t.types!.length - 1) this.prog.type(kind.Rest, p)
 				else if (i >= t.n) this.prog.type(kind.Optional, p)
 				else if (embed) this.prog.type(kind.Embed, p)
 				else p)
 		}
-		const f = this.prog.type(kind.Func, this.prog.list(ps), this.ty(t.base!, all, g, all))
+		const f = this.prog.type(kind.Func, this.prog.list(ps), this.ty(t.base!, exact, g, all))
 		return this.withErrors(f, t, g, all)
 	}
 
@@ -1046,6 +1046,10 @@ class Gen {
 		const l = this.code.local(this.prog.intern(name), t, mods)
 		if (b != null) {
 			this.slots.set(b, l)
+			if (b.reflected == b) {
+				const held = standsFor(b.type!.member("type")!)!
+				this.holds.set(held.id, this.prog.type(kind.Of, l, this.prog.intern("type")))
+			}
 		}
 		return l
 	}
@@ -1428,12 +1432,9 @@ class Gen {
 			}
 			this.expr(over)
 			const l = this.local(this.text(pattern), this.ty(pattern.type!), decl.Readonly, pattern.ref as Binding)
-			// The param a Type the local holds stands for, or a field of it, is that Type: Of the local.
-			for (const key of ["", "type"]) {
-				const held = standsFor((if (key == "") pattern.type else pattern.type!.member(key)) ?? Null)
-				if (held?.kind == "param") {
-					this.holds.set(held!.id, this.prog.type(kind.Of, l, if (key == "") 0 else this.prog.intern(key)))
-				}
+			const held = standsFor(pattern.type!)
+			if (held?.kind == "param") {
+				this.holds.set(held!.id, this.prog.type(kind.Of, l))
 			}
 			this.loop(p.parts![3], exit, this.open(op.Each, l))
 		} else {
@@ -2134,11 +2135,11 @@ class Gen {
 		const at = if (key != null) this.slot(o, key) else new Place(op.Subscript, op.SetSubscript)
 		at.type = this.ty(p.type!)
 		if (key == null) {
-			this.expr(i!)
+			this.subscript(p)
 		}
 		if (saved) {
 			if (key == null) {
-				at.index = this.temp(this.ty(i!.type!))
+				at.index = this.code.local(0, this.ty(i!.type!), decl.Readonly)
 				this.op(op.SetLocal, at.index)
 				this.mark(op.Kept)
 			}
@@ -2552,7 +2553,8 @@ class Gen {
 			// A generic class named without args is the generic itself, which its instances have as base
 			// ([Reflection]).
 			const generic = d != null && c.kind == "class" && c.params != null
-			return this.typeOf(p, if (generic) this.prog.type(kind.Named, this.u.nominal(c, this)) else this.ty(c))
+			return this.typeOf(p, if (generic) this.prog.type(kind.Named, this.u.nominal(c, this))
+				else this.u.ty(c, true, this))
 		}
 		if (d == null) {
 			// Its Type's ([Generics]).
@@ -2606,7 +2608,7 @@ class Gen {
 			case "index":
 				const known = standsFor(p.type!)
 				if (known != null) {
-					return this.typeOf(p, this.ty(known))
+					return this.typeOf(p, this.u.ty(known, true, this))
 				}
 				const a = p.parts![0]
 				const i = p.parts![1]
@@ -2629,11 +2631,8 @@ class Gen {
 				if (key != null) {
 					return this.read(o, key, p.type!)
 				}
-				this.expr(i)
-				// A member by its name ([Reflection]), unless a param's, converted to its exact type.
-				const named = i.type!.isString() && p.type!.kind != "param"
-				this.op(op.Subscript, if (named) this.ty(p.type!) else 0,
-					if (named) this.u.ty(p.type!, true, this, true) else 0)
+				this.subscript(p)
+				this.op(op.Subscript)
 			case "postfix":
 				this.receiver(p, chain)
 				this.op(op.Cast, this.ty(p.type!))
@@ -2686,7 +2685,20 @@ class Gen {
 		}
 		this.expr(p.parts![0])
 		this.op(op.Field, this.prog.intern(selection.key))
-		return this.ty(p.parts![0].type!.member(this.text(p.parts![1])) ?? p.type!)
+		// Metadata already has the checked type, including the owner and kind of each descriptor.
+		const t = this.ty(p.type!)
+		return if (holdsType(this.prog, t)) t else this.ty(p.parts![0].type!.member(this.text(p.parts![1])) ?? p.type!)
+	}
+
+	/// A reflected key always comes from its descriptor, even through a closure or an assert's temps.
+	private subscript(p: Node) {
+		const l = this.localOf(p)
+		if (l != null) {
+			this.op(op.Local, l)
+			this.op(op.Field, this.prog.intern("name"))
+		} else {
+			this.expr(p.parts![1])
+		}
 	}
 
 	/// The member a subscript of a value of type o by i names: a string literal's, or a tuple's element by its index
@@ -2695,7 +2707,10 @@ class Gen {
 		if (isTok(i, "string")) {
 			return unquoted(this.text(i))
 		}
-		return if (o.kind == "tuple") i.type!.text else null
+		if (isTok(i, "ident") && i.type!.kind == "literal" && i.type!.base == String) {
+			return unquoted(i.type!.text)
+		}
+		return if (o.kind == "tuple" && i.type!.isInt()) i.type!.text else null
 	}
 
 	/// Pushes, of the object of type o on the stack, each embedded field down to the one member k names is promoted
@@ -3343,7 +3358,7 @@ class Gen {
 				this.orElse(a.type!, () => this.value(b, t), t)
 				return this.ty(t)
 			case "|": if (standsFor(t) != null) {
-				return this.typeOf(p, this.ty(standsFor(t)!))
+				return this.typeOf(p, this.u.ty(standsFor(t)!, true, this))
 			}
 		}
 		this.value(a, t)
