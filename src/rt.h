@@ -53,6 +53,8 @@ int32_t bober_spawn_join(uint64_t handle, void *out, void *err, void *trap_out);
 #define BOBER_PAGE (1 << 16)
 /// Marks the card of place p, where a ref may have been stored, as the write barrier of compiled code does.
 void bober_written(void *p);
+/// Copies the n bytes at from, which may hold refs, to place to, and marks each card they are on.
+void bober_move(void *to, const void *from, int64_t n);
 /// A number that is p's alone while what p points into lives, however it moves, and may be another's after: where p
 /// is once old (src/gc.c), as is 0 for null.
 uint64_t bober_id(void *p);

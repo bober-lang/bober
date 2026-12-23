@@ -217,6 +217,12 @@ void bober_written(void *p) {
   cards[card < CARDS ? card : CARDS - 1] = 1;
 }
 
+void bober_move(void *to, const void *from, int64_t n) {
+  memcpy(to, from, n);
+  for (int64_t i = 0; i < n; i += 1 << CARD) bober_written((char *)to + i);
+  if (n > 0) bober_written((char *)to + n - 1);
+}
+
 /// n free pages in a row, of kind, their memory zero, the running isolate's.
 static uint32_t take(int n, int kind) {
   pthread_mutex_lock(&page_mu);
