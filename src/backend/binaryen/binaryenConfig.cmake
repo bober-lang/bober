@@ -1,0 +1,3 @@
+find_library(BINARYEN binaryen REQUIRED)
+add_library(binaryen STATIC IMPORTED)
+set_target_properties(binaryen PROPERTIES IMPORTED_LOCATION "${BINARYEN}" IMPORTED_LINK_INTERFACE_LANGUAGES CXX)

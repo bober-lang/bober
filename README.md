@@ -115,6 +115,28 @@ function main() {
 }
 ```
 
+A package lists its own C libraries in `bober.pkg`. Bober compiles C sources itself. It builds a CMake project with your toolchain and asks CMake how to link the targets you name, with their libraries and linker flags:
+
+```json
+{
+    "name": "@acme/app",
+    "c": {
+        "tables": { "src": "vendor/tables", "sources": ["*.c"], "include": ["."], "flags": ["-Lprebuilt", "-lindex"] },
+        "fmt": {
+            "src": ["https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz", "<sha256>"],
+            "cmake": { "version": 6, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+            "toolchain": "toolchain.cmake",
+            "link": ["fmt::fmt"],
+            "include": ["include"]
+        }
+    }
+}
+```
+
+`link` names targets of the packages the project installs for `find_package`. For a project that installs none, or to add linker flags, write a small CMake project around it and use `target_link_libraries` and `target_link_options` there. A plain C library takes linker flags in `flags`; paths there are relative to its `src`, but as they are after `-Wl,`.
+
+`-release -target x86_64-linux` cross-compiles Bober and C sources with nothing else installed. For a CMake project, Bober tells CMake the target's system, CPU, triple and sysroot, and your `toolchain` file supplies the compiler and, for C++, a C++ standard library built for musl. Bober ships none.
+
 When targeting JavaScript (`-js`, highly experimental), imports tagged `@TypeScript` read `.d.ts` typings directly ([src/dts.bob](src/dts.bob)) and automatically await `Promise`-returning functions:
 
 ```bober
