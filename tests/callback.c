@@ -11,6 +11,10 @@ double cb_length(edge *e);
 point cb_mid(edge *e);
 const char *cb_unit(int n);
 int cb_scale(const char *unit);
+int cb_reenter(int depth);
+
+/// Keep a C frame between each pair of Bober calls.
+int bridge(int depth) { return cb_reenter(depth) + 1; }
 
 /// What bober's functions give, called from C.
 long numbers(void) { return cb_sum(-2, 5000000000, 200) + (cb_odd(3) && !cb_odd(4)); }
