@@ -379,7 +379,7 @@ export class Access implements Ref {
 }
 
 /// A member of a Type that reflection gives and no static shadows ([Reflection]): `_`, or a member after it, as of
-/// `T._.fields`, its member null; or as `C.m` the Field of class, interface or object type C's member m, its Member.
+/// `T._.fields`, its member null; or as `C::m` the Field of class, interface or object type C's member m, its Member.
 export class Selection implements Ref {
 	key: string
 	member: Member | null
@@ -2799,9 +2799,9 @@ class Checker {
 	/// class body. Instance `readonly` fields are assigned only by their initializer or on `this` in the class's
 	/// `constructor`, not in its closures. Methods see the instance as `this`; static methods have no `this`. Methods
 	/// cannot capture locals of an enclosing function. A generic's static members are reached outside its body as
-	/// `C[T].m`. No static member shares a name with an instance member. An instance field without an initializer,
-	/// neither embedded nor set so, holds its type's zero value, new as a variable's is, from before the constructor
-	/// runs.
+	/// `C[T].m`. A static cannot be named `_` or share a name with an instance member. An instance field without an
+	/// initializer, neither embedded nor set so, holds its type's zero value, new as a variable's is, from before the
+	/// constructor runs.
 	///
 	/// An interface may declare static methods. A type fits such an interface when it has each static method with a
 	/// fitting function type; a value never does. A type parameter constrained by it reaches those statics through its
@@ -3115,6 +3115,9 @@ class Checker {
 	/// Types member m of class or interface t as field f, but where its initializer is to give it its type: then it is
 	/// pending. Its class's constructor sets the fields named.
 	private declareMember(m: Node, f: Field, t: Type, sets: string[]): "typed" | "pending" {
+		if (f.static && f.name == "_") {
+			this.report(m.t.loc, "`_` is reserved for reflection and cannot be a static member")
+		}
 		const ann = after(m, ":")
 		if (m.kind == "unary") {
 			f.type = this.typeExpr(m.parts![0])
@@ -5386,7 +5389,8 @@ class Checker {
 		if (space != null) {
 			return this.exported(n, space, assigned)
 		}
-		const checked = if (isLink(a)) this.link(a, false, null, n.kind == "member") else this.linked(a, null)
+		const checked = if (isLink(a)) this.link(a, false, null, n.kind == "member" && n.t.kind != "::")
+			else this.linked(a, null)
 		let o = if (n.kind == "member") this.own(a, checked) else checked // a subscript's converts with its result
 		if (n.t.kind == "?." && o == Null) {
 			throw this.error(n.t.loc,
@@ -5403,7 +5407,7 @@ class Checker {
 		}
 		const t = switch (n.kind) {
 			case "postfix": this.concrete(a, o.nonNull())
-			case "member": this.field(o, n.parts![1], assigned, isTok(a, "this"), reflectionView(a), selected)
+			case "member": this.field(o, n, assigned, selected)
 			case "index": this.index(o, n, assigned)
 			default: this.call(o.called() ?? o, n, want)
 		}
@@ -5470,7 +5474,8 @@ class Checker {
 
 	/// The namespace import whose member member link n reads, if it is one.
 	private namespace(n: Node): Binding | null {
-		const b = if (n.kind == "member" && isTok(n.parts![0], "ident")) this.find(this.text(n.parts![0].t)) else null
+		if (n.kind != "member" || n.t.kind == "::" || !isTok(n.parts![0], "ident")) { return null }
+		const b = this.find(this.text(n.parts![0].t))
 		return if (b?.exports == null) null else b
 	}
 
@@ -5490,12 +5495,12 @@ class Checker {
 		return n.type!
 	}
 
-	/// The type of member name of o, or for an embedded field assigned, of the object literal it takes
-	/// ([Classes and interfaces]); own: whether o is this; view: whether o is read as `T._`; selected: whether a member of
-	/// it is selected, as `T._` shall be.
-	private field(o: Type, name: Node, assigned: bool, own: bool, view = false, selected = false): Type {
+	/// The type of selection n on o, or the object literal type an embedded field takes when assigned.
+	private field(o: Type, n: Node, assigned: bool, selected: bool): Type {
+		const [a, name] = n.parts!
+		const mode: "." | "_." | "::" = if (n.t.kind == "::") "::" else if (reflectionView(a)) "_." else "."
 		const f = if (assigned) fieldOf(o, this.text(name.t)) else null
-		const m = this.member(o, name, assigned, own, view, selected)
+		const m = this.member(o, name, assigned, isTok(a, "this"), mode, selected)
 		const t = if (f != null && f.embedded) embedding(f.type) else m
 		name.type = t
 		return t
@@ -5522,8 +5527,8 @@ class Checker {
 		return null
 	}
 
-	private member(o: Type, n: Node, assigned = false, own = false, view = false, selected = false,
-		key: string | null = null): Type {
+	private member(o: Type, n: Node, assigned = false, own = false, mode: "." | "_." | "::" = ".",
+		selected = false, key: string | null = null): Type {
 		const name = n.t
 		const k = key ?? this.key(name)
 		if (o.kind == "array" && holdsType(o) && k != "length") {
@@ -5534,14 +5539,18 @@ class Checker {
 		}
 		const s = standsFor(o)
 		const r = if (s?.kind == "param") this.refine(s!) else s
-		const static = if (view || r == null) null else r.member(k, true)
-		// After statics and Type's own fields, C.m looks up the same instance member as c.m.
-		const describe = isTypeValue(o) && static == null
+		const describe = mode == "::"
 		if (describe) {
-			const metadata = this.reflection(o, r, n, assigned, view, selected)
-			if (metadata != null) {
-				return metadata
+			if (s == null || !describesMembers(s) || k == "constructor") {
+				throw this.error(name.loc, "`::` selects an instance member of a class, interface or object type")
 			}
+			if (assigned) {
+				throw this.error(name.loc, "cannot assign to a member descriptor")
+			}
+		}
+		const static = if (mode == "." && r != null) r.member(k, true) else null
+		if (!describe && isTypeValue(o) && static == null) {
+			return this.reflection(o, r, n, assigned, mode == "_.", selected)
 		}
 		const t = static ?? (if (describe) s! else o).member(k)
 		if (t == null) {
@@ -5549,7 +5558,8 @@ class Checker {
 				if (s == null && name.kind == "string") accessor(o, assigned) else ""}`)
 		}
 		if (s != null && s.generic == null && s.params != null && (describe || s != this.host)) {
-			throw this.error(name.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...].${k}\``)
+			const op = if (describe) "::" else "."
+			throw this.error(name.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...]${op}${k}\``)
 		}
 		const c = s ?? methodsOf(o) ?? o
 		const w = declarer(c, k, static != null) ?? c
@@ -5565,7 +5575,7 @@ class Checker {
 					`\`${k}\` is a ${if (generic) "generic" else "private"} method of \`${
 						show(c)}\`, which reflection cannot access`)
 			}
-			n.ref = new Selection(k, a)
+			n.ref = new Selection(`::${k}`, a)
 			const record = elementOf(Meta.member("fields")!)!
 			const method = fieldOf(w, k)?.method ?? false
 			return reflectedField(record, meta(t), c, if (method) "method" else "field", readonlyMember(w, k, false))
@@ -5592,8 +5602,8 @@ class Checker {
 		return t
 	}
 
-	/// A field of Type, or null where C.m may describe an instance member of C ([Reflection]).
-	private reflection(o: Type, r: Type | null, n: Node, assigned: bool, view: bool, selected: bool): Type | null {
+	/// A field of Type, selected directly or through `_` ([Reflection]).
+	private reflection(o: Type, r: Type | null, n: Node, assigned: bool, view: bool, selected: bool): Type {
 		const k = this.key(n.t)
 		if (assigned) {
 			throw this.error(n.t.loc, `cannot assign to \`${k}\` of a type`)
@@ -5603,8 +5613,8 @@ class Checker {
 		const qualified = view || r == null || standsFor(o)?.kind == "param"
 		const t = if (k == "_") o else (if (r == null) null else this.reflected(r, n.t)) ?? o.member(k)
 		if (t == null) {
-			if (!qualified && ["class", "interface", "object"].includes(r!.kind) && k != "constructor") {
-				return null
+			if (!qualified && describesMembers(r!) && k != "constructor" && r!.member(k) != null) {
+				throw this.error(n.t.loc, `\`${k}\` is not static; use \`${show(r!)}::${k}\` for its descriptor`)
 			}
 			throw this.error(n.t.loc, `\`${if (view) "Type" else show(r ?? o)}\` has no member \`${k}\``)
 		}
@@ -5646,7 +5656,7 @@ class Checker {
 		}
 		const t = this.value(i)
 		if (isTok(i, "ident") && t.kind == "literal" && t.base == String) {
-			return this.member(o, i, assigned, isTok(n.parts![0], "this"), false, false, unquoted(t.text))
+			return this.member(o, i, assigned, isTok(n.parts![0], "this"), ".", false, unquoted(t.text))
 		}
 		const r = this.byName(o, n, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
 		if (r != null) {
@@ -5770,7 +5780,7 @@ class Checker {
 				else ""}`
 		}
 		// A method read of its class is the Field reflection has for it.
-		const c = if (f.kind == "object" && callee.kind == "member") standsFor(callee.parts![0].type!) else null
+		const c = if (callee.t.kind == "::") standsFor(callee.parts![0].type!) else null
 		const k = if (c == null) "" else this.key(callee.parts![1].t)
 		return if (c?.member(k)?.kind == "function") `\`${k}\` is not static; call it on an instance of \`${show(c!)}\``
 			else `cannot call ${name}, which ${if (f.isUntyped()) "is" else "has type"} ${phrase(f)}`
@@ -7262,40 +7272,36 @@ export function methodsOf(t: Type): Type | null {
 	return (if (t.kind == "union" && t.isString()) String else t).methods()
 }
 
-/// The members `o.k` reaches in the body of class host, as completion offers them after `o.`. A type offers its
-/// static members and references to its instance members, and `_` for reflection.
-export function reached(o: Type, host: Type | null = null, view = false): [string, Type][] {
+/// Types on which `::` can select a descriptor.
+function describesMembers(t: Type): bool {
+	return t.kind == "class" || t.kind == "interface" || t.kind == "object"
+}
+
+/// The names offered after `.`, `._.` or `::` in the body of class host.
+export function reached(o: Type, host: Type | null = null, view = false, describe = false): [string, Type][] {
 	if (view) {
-		return reached(Meta)
+		return if (describe) [] else reached(Meta)
 	}
 	const s = standsFor(o)
+	if (describe && (s == null || !describesMembers(s) || s.generic == null && s.params != null)) {
+		return []
+	}
+	const static = s != null && !describe
 	const t = s ?? o.nonNull()
 	const c = s ?? t.methods() ?? t
 	const out: [string, Type][] = []
 	for (const k of named(t)) {
-		const m = t.member(k, s != null)
-		const w = declarer(c, k, s != null) ?? c
-		const hidden = about(w, k, s != null).hidden && (w.generic ?? w) != host
-		if (m != null && k != "constructor" && !hidden && !out.some(e => e[0] == k)) {
-			out.push([k, m])
+		const m = t.member(k, static)
+		if (m == null || k == "constructor" || out.some(e => e[0] == k)) { continue }
+		const w = declarer(c, k, static) ?? c
+		const a = about(w, k, static)
+		if (a.hidden && (w.generic ?? w) != host || describe && (a.hidden && a.method || isGeneric(m))) {
+			continue
 		}
+		out.push([k, m])
 	}
-	if (s != null) {
-		if (s.member("_", true) == null) {
-			out.push(["_", Meta])
-		}
-		if ((s.generic != null || s.params == null) && ["class", "interface", "object"].includes(s.kind)) {
-			for (const field of fields(s)) {
-				const name = field.name
-				const member = about(s, name)
-				if (name == "constructor" || member.hidden && (member.method || (s.generic ?? s) != host)
-					|| field.type.kind == "function" && field.type.params != null
-					|| Meta.member(name) != null || out.some(entry => entry[0] == name)) {
-					continue
-				}
-				out.push([name, field.type])
-			}
-		}
+	if (static) {
+		out.push(["_", Meta])
 	}
 	return out
 }
