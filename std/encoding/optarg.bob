@@ -1,12 +1,14 @@
 //! Values of a class as command-line arguments, as getopt and GNU take them: each field an option, `-n` for a
 //! one-letter name, else `--name`; an array field takes a value each time it is given, the first in place of its
-//! default. A field of bool, `bool | null` or `bool[]` is a flag: `-n` or `--name` is true, as is `-n=true`, and
-//! `-n=false` or `--name=false` is false. One of bool and other types, as `bool | "auto"`, takes a value only attached,
-//! as `-n=auto`, and is true without one, unless Optional. The arguments from the first operand or `--` go to the field
-//! tagged Rest; if it is a union of classes, they are a command, the member the first names by its Name tag, else its
-//! name in lower case. Decoding is strict as json's, and the msg of its ParseError is one to show the user, as "unknown
-//! option `-x`". A field of a class is a group of options.
+//! default, and one of `string | string[]` is an array only if given more than once. A field of bool, `bool | null` or
+//! `bool[]` is a flag: `-n` or `--name` is true, as is `-n=true`, and `-n=false` or `--name=false` is false. One of
+//! bool and other types, as `bool | "auto"`, takes a value only attached, as `-n=auto`, and without one is true or its
+//! Optional's V. The arguments from the first operand or `--` go to the field tagged Rest; if it is a union of classes,
+//! they are a command, the member the first names by its Name tag, else its name in lower case. Decoding is strict as
+//! json's, and the msg of its ParseError is one to show the user, as "unknown option `-x`". A field of a class is a
+//! group of options.
 
+import { equal } from "../../builtin/equal"
 import { unredacted } from "../../builtin/show"
 import { indexOf, sortBy } from "../algo"
 import { minus } from "../ascii"
@@ -17,8 +19,8 @@ import { Decodable, has, New, ParseError, tag } from "../types"
 
 /// Tags a class whose options are spelled as cc's: one dash before any name, never several options to an argument,
 /// a value attached, as -Ifoo, only to a name of one letter, but a flag's or an Optional's after `=` to any, as
-/// -name=foo, and operands among the options. The options it has not go to Rest with the operands, in order, for the
-/// options of cc whose order matters.
+/// -name=foo, those of its groups too, and operands among the options. The options it has not go to Rest with the
+/// operands, in order, for the options of cc whose order matters.
 export class Cc {}
 /// Tags a field to be the option named S, as `dryRun: bool @Name["dry-run"]`.
 export class Name[S extends string] {}
@@ -28,7 +30,7 @@ export class Skip {}
 export class OmitEmpty {}
 /// Tags a field to be the option -C too.
 export class Short[C extends string] {}
-/// Tags a field whose value comes only attached, as -O2 or --opt=2, else is V.
+/// Tags a field whose value comes only attached, as -O2 or --opt=2, else is V, or true if V is "" and it takes a bool.
 export class Optional[V = ""] {}
 /// Tags the field that takes the operands, a string[] or a command.
 export class Rest {}
@@ -40,8 +42,9 @@ export class Value[S extends string] {}
 /// Tags the first field of a group, which help sets apart by a blank line and, unless S is empty, S as its heading.
 export class Group[S = ""] {}
 
-/// A field whose value no arguments hold, by its option: of a type they have no form for, or none, as null or [], where
-/// the default, which decode leaves without the option, is not.
+/// A field whose value no arguments decode to, by its option: of a type they have no form for, null or [] where that is
+/// not the default, which decode leaves without the option, or one that reads as another, as ["a"] of
+/// `string | string[]`.
 export class EncodeError {
 	name: string
 
@@ -50,43 +53,81 @@ export class EncodeError {
 	toString(): string { return `arguments cannot hold the value of ${this.name}` }
 }
 
-/// The arguments decode makes v of.
-export function encode[T extends New](v: T): string[] throws EncodeError { return encoded(v, new T()) }
-
-/// The arguments decode makes v of, starting from d.
-function encoded[T](v: T, d: T): string[] throws EncodeError {
+/// The arguments decode makes v of, but for the fields Skip leaves out.
+export function encode[T extends New](v: T): string[] throws EncodeError {
+	const cc = has(T.tags, Cc)
+	const d = new T()
 	const out: string[] = []
-	let rest: string[] = []
-	for (const f of T.fields) {
-		const name = flag(encoding.key(f.tags, Name, f.name), has(T.tags, Cc))
-		if (has(f.tags, Rest) && f.type == string[]) {
-			rest = v[f.name]
-			if (rest.length == 0 && d[f.name].length > 0) {
-				throw new EncodeError(name)
-			}
-		} else if (encoding.omits(f.tags, Skip, OmitEmpty, v[f.name])) {
-			continue
-		} else if (f.type.kind == "class" && encoding.marshal(v[f.name]) == null) {
-			out.push(...encoded(v[f.name], d[f.name]))
-		} else if (f.type.kind != "bool" || v[f.name] || d[f.name]) {
-			const joined: "" | "=" | "+" = if (isFlag(f.type)) "" else if (holdsBool(f.type)) "="
-				else if (has(f.tags, Optional)) "+"
-				else ""
-			const n = out.length
-			option(out, name, v[f.name], joined)
-			if (out.length == n) {
-				const usual: string[] = []
-				option(usual, name, d[f.name], joined)
-				if (usual.length > 0) {
-					throw new EncodeError(name)
-				}
-			}
-		}
-	}
+	const by: string[] = [] // the option each of out is of
+	encoded(out, by, v, d, cc)
+	const rest = operands(v)
 	if (rest.some(a => a.length > 1 && a[0] == minus)) {
 		out.push("--")
 	}
-	return [...out, ...rest]
+	out.push(...rest)
+	let w = d
+	try {
+		w = decode[T](out)
+	} catch (e: ParseError) {
+		throw new EncodeError(if (e.at < by.length) by[e.at] else out[e.at])
+	}
+	const name = unlike(v, w, cc)
+	if (name != null) {
+		throw new EncodeError(name)
+	}
+	return out
+}
+
+/// The operands of v, of the field tagged Rest if it is a string[].
+function operands[T](v: T): string[] {
+	for (const f of T.fields) {
+		if (has(f.tags, Rest) && f.type == string[]) {
+			return v[f.name]
+		}
+	}
+	return []
+}
+
+/// Adds to out the options of v but the OmitEmpty ones as empty as in d, the default, and to by the name of each's.
+function encoded[T](out: string[], by: string[], v: T, d: T, cc: bool): void throws EncodeError {
+	for (const f of T.fields) {
+		const name = flag(encoding.key(f.tags, Name, f.name), cc)
+		if (has(f.tags, Rest) || encoding.skips(f.tags, Skip)) {
+			continue
+		} else if (isGroup(f.type)) {
+			encoded(out, by, v[f.name], d[f.name], cc)
+		} else if (!encoding.omits(f.tags, Skip, OmitEmpty, v[f.name]) && (f.type.kind != "bool" || v[f.name])
+			|| !same(v[f.name], d[f.name])) {
+			option(out, name, v[f.name],
+				if (isFlag(f.type)) "" else if (holdsBool(f.type)) "=" else if (has(f.tags, Optional)) "+" else "")
+			while (by.length < out.length) {
+				by.push(name)
+			}
+		}
+	}
+}
+
+/// The option of the first field, but for Skip's, that v and w differ in, or null.
+function unlike[T](v: T, w: T, cc: bool): string | null {
+	for (const f of T.fields) {
+		if (encoding.skips(f.tags, Skip)) {
+			continue
+		} else if (isGroup(f.type) && !has(f.tags, Rest)) {
+			const name = unlike(v[f.name], w[f.name], cc)
+			if (name != null) {
+				return name
+			}
+		} else if (!same(v[f.name], w[f.name])) {
+			return flag(encoding.key(f.tags, Name, f.name), cc)
+		}
+	}
+	return null
+}
+
+/// Whether v and w are equal, by their text if they have one.
+function same[T](v: T, w: T): bool {
+	const text = encoding.marshal(v)
+	return if (text != null) text == encoding.marshal(w) else equal(v, w)
 }
 
 /// The help of T's arguments, a line for each, its doc after it: if T is a union, for each class among its members but
@@ -101,7 +142,7 @@ export function help[T](verbose: bool = false): string {
 		}
 	}
 	sortBy(rows, (a, b) => a[0] < b[0])
-	described[T](rows, verbose, null)
+	described[T](rows, verbose, null, has(T.tags, Cc))
 	let width = 0
 	for (const [o] of rows) {
 		width = if (o.length > width) o.length else width
@@ -138,20 +179,21 @@ export function usage[T](): string {
 
 /// Adds to rows the help of T's options, the first with heading, that of the Group it is in, unless null. Returns the
 /// heading of a Group none of whose options is shown yet.
-function described[T](rows: [string, string, string | null][], verbose: bool, heading: string | null): string | null {
+function described[T](rows: [string, string, string | null][], verbose: bool, heading: string | null,
+	cc: bool): string | null {
 	for (const f of T.fields) {
 		if (has(f.tags, Group)) {
 			heading = tag(f.tags, Group, "")
 		}
 		if (has(f.tags, Rest) || encoding.skips(f.tags, Skip) || !verbose && has(f.tags, Verbose)) {
 			continue
-		} else if (f.type.kind == "class" && !encoding.unmarshals(f.type)) {
-			heading = described[f.type](rows, verbose, heading)
+		} else if (isGroup(f.type)) {
+			heading = described[f.type](rows, verbose, heading, cc)
 			continue
 		}
 		const short = tag(f.tags, Short, "")
-		let o = flag(encoding.key(f.tags, Name, f.name), has(T.tags, Cc))
-		const t = tag(f.tags, Value, if (f.type.kind == "array") f.type.elem.name else f.type.name)
+		let o = flag(encoding.key(f.tags, Name, f.name), cc)
+		const t = tag(f.tags, Value, taken(f.type))
 		o = if (isFlag(f.type)) o
 			else if (has(f.tags, Optional) || holdsBool(f.type)) attach(o, `[${t}]`, if (holdsBool(f.type)) "=" else "+")
 			else `${o} ${t}`
@@ -191,9 +233,9 @@ export function decode[T extends Decodable](argv: string[]): T throws ParseError
 				else `unknown ${if (argv[0].at(0) == "-") "option" else "command"} \`${argv[0]}\``)
 	}
 	const r = new T()
-	const given: string[] = [] // the options so far, by name
+	const given: [string, string][] = [] // the options so far, by name, and the text of its first value
 	const ops: i32[] = [] // the indices of the operands
-	let dash = -1 // of the --, which only a command keeps
+	let dash = -1 // of the --, which only a command it comes after keeps
 	let i = 0
 	while (i < argv.length) {
 		const a = argv[i]
@@ -219,6 +261,9 @@ export function decode[T extends Decodable](argv: string[]): T throws ParseError
 			throw new ParseError("syntax", i - 1, `unknown option \`${a}\``)
 		}
 	}
+	if (ops.length > 0 && ops[0] == dash) {
+		ops.remove(0)
+	}
 	if (ops.length == 0) {
 		return r
 	}
@@ -243,52 +288,60 @@ function named(C: Type): string { return encoding.key(C.tags, Name, lower(C.name
 
 /// Sets the fields of r that a, an argument of options given before argv[i], names. Returns the index of the argument
 /// after, or null if T has not the option.
-function options[T](r: T, argv: string[], i: i32, a: string, given: string[]): i32 | null throws ParseError {
+function options[T](r: T, argv: string[], i: i32, a: string, given: [string, string][]): i32 | null throws ParseError {
 	let next: i32 | null = null
-	if (has(T.tags, Cc)) {
-		next = take[T](r, argv, i, a.slice(1, a.length), null, given)
+	const cc = has(T.tags, Cc)
+	if (cc) {
+		next = take[T](r, argv, i, a.slice(1, a.length), null, given, cc)
 		const eq = indexOf(a, "=")
 		if (next == null && eq > 2) {
-			next = take[T](r, argv, i, a.slice(1, eq), a.slice(eq, a.length), given)
+			next = take[T](r, argv, i, a.slice(1, eq), a.slice(eq, a.length), given, cc)
 		}
 		if (next == null && a.length > 2) {
-			next = short[T](r, argv, i, a.slice(1, a.length), given)
+			next = short[T](r, argv, i, a.slice(1, a.length), given, cc)
 		}
 	} else if (a[1] == minus) {
 		const eq = if (indexOf(a, "=") < 0) a.length else indexOf(a, "=")
 		if (eq > 3) {
-			next = take[T](r, argv, i, a.slice(2, eq), if (eq < a.length) a.slice(eq + 1, a.length) else null, given)
+			next = take[T](r, argv, i, a.slice(2, eq), if (eq < a.length) a.slice(eq + 1, a.length) else null, given, cc)
 		}
 	} else {
-		next = short[T](r, argv, i, a.slice(1, a.length), given)
+		next = short[T](r, argv, i, a.slice(1, a.length), given, cc)
 	}
 	return next
 }
 
-/// Takes letters as a short option with the rest attached.
-function short[T](r: T, argv: string[], i: i32, letters: string, given: string[]): i32 | null throws ParseError {
-	return take[T](r, argv, i, letters.slice(0, 1), if (letters.length > 1) letters.slice(1, letters.length) else null,
-		given)
+/// Takes letters as short options: flags, the last of which may be an option with the rest attached.
+function short[T](r: T, argv: string[], i: i32, letters: string, given: [string, string][],
+	cc: bool): i32 | null throws ParseError {
+	let j = 0
+	while (true) {
+		const attached = if (letters.length > j + 1) letters.slice(j + 1, letters.length) else null
+		const next = take[T](r, argv, i, letters.slice(j, j + 1), attached, given, cc)
+		if (next != i - 1) {
+			return next
+		}
+		j++
+	}
 }
 
 /// Sets the field of r that is option o, given before argv[i], to the value attached to it, or else to argv[i]; a
-/// short flag's attached text is its value after `=`, else more options. Returns the index of the argument after, or null
-/// if T has not the option; one found is added to given.
+/// short flag's attached text is its value after `=`, else more options. Returns the index of the argument after, i - 1
+/// if attached is more options, or null if T has not the option; one found is added to given.
 function take[T](r: T, argv: string[], i: i32, o: string, attached: string | null,
-	given: string[]): i32 | null throws ParseError {
-	const cc = has(T.tags, Cc)
+	given: [string, string][], cc: bool): i32 | null throws ParseError {
 	const name = flag(o, cc)
 	for (const f of T.fields) {
 		if (has(f.tags, Rest) || encoding.skips(f.tags, Skip)) {
 			continue
-		} else if (f.type.kind == "class" && !encoding.unmarshals(f.type)) {
-			const next = take[f.type](r[f.name], argv, i, o, attached, given)
+		} else if (isGroup(f.type)) {
+			const next = take[f.type](r[f.name], argv, i, o, attached, given, cc)
 			if (next != null) {
 				return next
 			}
 		} else if (o == encoding.key(f.tags, Name, f.name) || o == tag(f.tags, Short, "")) {
 			const key = encoding.key(f.tags, Name, f.name)
-			const first = !given.includes(key)
+			const was = given.find(g => g[0] == key)?.[1]
 			if (isFlag(f.type)) {
 				const more = attached != null && (cc || o.length == 1) && attached.at(0) != "="
 				const s = if (attached == null || more) "true"
@@ -299,9 +352,9 @@ function take[T](r: T, argv: string[], i: i32, o: string, attached: string | nul
 				} else if (s != "true" && s != "false") {
 					throw new ParseError("syntax", i - 1, `\`${name}\` needs true or false, got \`${s}\``)
 				}
-				r[f.name] = add[f.type](if (first) null else r[f.name], s, i - 1)
-				given.push(key)
-				return if (attached != null && more) short[T](r, argv, i, attached, given) else i
+				r[f.name] = add[f.type](if (was == null) null else r[f.name], was, s, i - 1)
+				given.push([key, was ?? s])
+				return if (more) i - 1 else i
 			}
 			const joined = has(f.tags, Optional) || holdsBool(f.type)
 			if (attached != null && (cc && o.length > 1 || o.length == 1 && holdsBool(f.type) && attached.at(0) == "=")) {
@@ -320,8 +373,8 @@ function take[T](r: T, argv: string[], i: i32, o: string, attached: string | nul
 			const at = if (attached == null) i else i - 1
 			const s = attached ?? argv[i]
 			try {
-				r[f.name] = add[f.type](if (first) null else r[f.name], s, at)
-				given.push(key)
+				r[f.name] = add[f.type](if (was == null) null else r[f.name], was, s, at)
+				given.push([key, was ?? s])
 			} catch (e: ParseError) {
 				throw new ParseError(e.kind, e.at, e.msg
 					?? (if (e.kind == "range") `${s} is out of range for \`${name}\``
@@ -340,9 +393,12 @@ function attach(o: string, v: string, by: "=" | "+"): string {
 	return if (by == "=" || o.length > 2) `${o}=${v}` else o + v
 }
 
+/// Whether a field of type T is a group of options.
+function isGroup(T: Type): bool { return T.kind == "class" && !encoding.unmarshals(T) }
+
 /// Whether an option of type T is a flag: a bool, one or null, or an array of them.
 function isFlag(T: Type): bool {
-	return if (T.kind == "array") isFlag(T.elem)
+	return if (T.kind == "array") !isArray(T.elem) && isFlag(T.elem)
 		else if (T.kind == "union") holdsBool(T) && T.members.every(M => M.kind == "null" || isFlag(M))
 		else T.kind == "bool"
 }
@@ -354,7 +410,7 @@ function holdsBool(T: Type): bool {
 		else T.kind == "bool"
 }
 
-/// Adds v, given as option o, to out: joined to it if joined, by "=", or by "+" as attach does.
+/// Adds v, a value of option o, to out: joined to it if joined, by "=", or by "+" as attach does.
 function option[T](out: string[], o: string, v: T, joined: "" | "=" | "+"): void throws EncodeError {
 	const text = encoding.marshal(v)
 	if (text != null) {
@@ -373,7 +429,7 @@ function option[T](out: string[], o: string, v: T, joined: "" | "=" | "+"): void
 			const n = out.length
 			option(out, o, x, joined)
 			if (out.length == n) {
-				throw new EncodeError(o)
+				throw new EncodeError(o) // a null or [], of which nothing tells
 			}
 		}
 		case "literal": return option(out, o, `${v}`, joined)
@@ -391,16 +447,40 @@ function option[T](out: string[], o: string, v: T, joined: "" | "=" | "+"): void
 	}
 }
 
-/// What a value of T is, for a message.
+/// What an option of type T takes, for a message.
 function wanted[T](): string {
-	return if (T.kind == "array") wanted[T.elem]()
+	for (const M of T.members) {
+		if (M.kind != "null" && taken(M) == taken(T)) {
+			return wanted[M]()
+		}
+	}
+	return if (T.kind == "array" && !isArray(T.elem)) wanted[T.elem]()
 		else if (T.kind == "int") "a whole number"
 		else if (T.kind == "float") "a number"
-		else T.name
+		else taken(T)
 }
 
-/// The value s, argument at, or if T is an array, or one or null, v with it added, or if v is null an array of it.
-function add[T](v: T | null, s: string, at: i32): T throws ParseError {
+/// The type of a value given for an option of type T: an array's element's, and not null.
+function taken(T: Type): string {
+	if (T.kind == "array") {
+		return if (isArray(T.elem)) T.name else taken(T.elem)
+	}
+	if (!T.members.some(M => M.kind == "null" || isArray(M))) {
+		return T.name
+	}
+	const names: string[] = []
+	for (const M of T.members) {
+		const name = taken(M)
+		if (M.kind != "null" && !names.includes(name)) {
+			names.push(name)
+		}
+	}
+	return names.join(" | ")
+}
+
+/// The value s, argument at, or if T is an array, v with it added; v is null for the first, of which was is the text
+/// after. A union of an array and others is one of the others while one value is given, if it is one, else the array.
+function add[T](v: T | null, was: string | null, s: string, at: i32): T throws ParseError {
 	if (T.kind == "array") {
 		const xs: T = v ?? []
 		xs.push(value[T.elem](s, at))
@@ -408,10 +488,27 @@ function add[T](v: T | null, s: string, at: i32): T throws ParseError {
 	}
 	for (const M of T.members) {
 		if (isArray(M)) {
-			return add[M](if (v instanceof M) v else null, s, at)
+			if (v instanceof M) {
+				return add[M](v, was, s, at)
+			} else if (was != null) {
+				let xs: M | null = null
+				try {
+					xs = add[M](null, null, was, at)
+				} catch (e: ParseError) {} // no value of the array's: s takes its place
+				return add[M](xs, was, s, at)
+			}
 		}
 	}
-	return value[T](s, at)
+	try {
+		return value[T](s, at)
+	} catch (e: ParseError) {
+		for (const M of T.members) {
+			if (isArray(M)) {
+				return add[M](null, null, s, at)
+			}
+		}
+		throw e
+	}
 }
 
 function isArray(T: Type): bool { return T.kind == "array" }
