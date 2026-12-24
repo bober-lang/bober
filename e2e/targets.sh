@@ -1,8 +1,8 @@
-# A package compiles for each target whose files it has (targets.sh), its own too: a program of Bober alone, one of std/'s
+# A package compiles for each target whose C sources it has (targets.sh), its own too: a program of Bober alone, one of std/'s
 # C libraries and one of its own C on the target's headers, which run where the host or qemu can. The first build for each target but the
-# host's builds its C library, once.
+# host's builds its C library and what std/ links, once.
 pkg=$(dirname "$(dirname "$bober")")
-[ -d "$pkg/targets" ] || exit 77
+[ -d "$pkg/sysroot/asm/aarch64" ] && [ -d "$pkg/sysroot/asm/x86_64" ] || exit 77
 cat > hello.bob <<'E'
 import { arch, os } from "std/os"
 
@@ -27,7 +27,14 @@ cat > own.c <<'E'
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-int own(void) { struct stat s; return stat("/", &s) == 0 && S_ISDIR(s.st_mode) ? (int)strlen("own") : -1; }
+#ifdef __x86_64__
+typedef __float128 quad;
+#else
+typedef long double quad;
+#endif
+static volatile double nine = 9;
+static int third(void) { return (int)((quad)nine / 3) == 3 && (int)((_Float16)nine / 3) == 3; } // by the builtins
+int own(void) { struct stat s; return stat("/", &s) == 0 && S_ISDIR(s.st_mode) && third() ? (int)strlen("own") : -1; }
 E
 cat > own.bob <<'E'
 import { own } from "./own.c"

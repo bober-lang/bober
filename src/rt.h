@@ -4,20 +4,6 @@
 #pragma once
 #include <stdint.h>
 
-/// The operating system and CPU this is built for, as std/os names them: iOS's simulator is iOS.
-#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-#define BOBER_OS "ios"
-#elif defined(__APPLE__)
-#define BOBER_OS "macos"
-#else
-#define BOBER_OS "linux"
-#endif
-#if defined(__aarch64__)
-#define BOBER_ARCH "arm64"
-#else
-#define BOBER_ARCH "x86_64"
-#endif
-
 // Memory, which the collector (src/gc.c) frees and moves.
 
 /// Where the refs in a value are: its size, a multiple of 8, and a bit for each 8 bytes of it, set for a ref.

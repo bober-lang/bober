@@ -1,8 +1,7 @@
 #!/bin/sh
-# targets.sh <bober.tar.gz> <Linux's bober.tar.gz>...: adds to the first package, as dist.sh makes it, the files of each
-# of the others' targets, of the same commit, so that its bober compiles for them too (src/root.bob): its targets/<target>
-# holds what a program links and is checked against, lib/'s bundle, objects and archives, with NOTICES, and its sysroot/
-# the sources of the C library of each (src/sysroot.bob), whose own the host's package has built.
+# targets.sh <bober.tar.gz> <Linux's bober.tar.gz>...: adds to the first package, as dist.sh makes it, the sysroot/ of
+# each of the others, of the same commit: the sources its bober compiles the C of their targets from (src/sysroot.bob),
+# with NOTICES, their licences. The rest is of every target.
 set -e
 package=$1
 shift
@@ -16,13 +15,8 @@ for p in "$@"; do
 	mkdir "$d/from"
 	tar -xzf "$p" -C "$d/from"
 	from=$d/from/bober
+	cmp "$from/lib/version" "$to/lib/version"
 	mkdir -p "$to/sysroot"
 	cp -R "$from/sysroot/." "$to/sysroot/"
-	cmp "$from/lib/version" "$to/lib/version"
-	target=$(cat "$from/lib/target")
-	[ "$target" = "$(cat "$to/lib/target")" ] && continue
-	mkdir -p "$to/targets/$target/lib"
-	cp "$from"/lib/*.[ao] "$from/lib/std.bobc" "$from/lib/version" "$to/targets/$target/lib/"
-	cp "$from/NOTICES" "$to/targets/$target/"
 done
 tar -czf "$package" -C "$d/to" bober

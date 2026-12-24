@@ -1,11 +1,12 @@
 #!/bin/sh
 # dist.sh: makes build/dist/bober.tar.gz, bober to unpack anywhere: bin/bober, built -release; lib/, the bundle of
 # builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, version, the line
-# naming the commit (src/update.bob), and target, that of all these, others being targets.sh's to add; skills/;
+# naming the commit (src/update.bob), and target, that of all these but the bundle, which is of every target; skills/;
 # spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers and libraries, with libc.so, which
 # loads images; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
 # target's of: musl, mimalloc, and of LLVM (src/backend/llvm/Makefile) the builtins and libunwind, with the host's
-# headers of Linux, those of its CPU in asm/<CPU>, the other CPU's being targets.sh's to add. With LICENSE, and NOTICES,
+# headers of Linux, those of its CPU in asm/<CPU>, the other CPU's being targets.sh's to add, as macOS's package gets
+# all of sysroot/; and in bober/, laid out as the repo, the C that lib/ holds compiled. With LICENSE, and NOTICES,
 # the licences of the code of others it holds: each as it lies in vendor/, or in vendor/NOTICES if its code is fetched
 # (bober.pkg) or ported into std/, and on Linux the host's of the sysroot's Linux headers. Runs in the repo.
 set -e
@@ -49,10 +50,18 @@ if [ "$(uname)" != Darwin ]; then
 	cp -R vendor/mimalloc/include vendor/mimalloc/src $s/mimalloc/
 	cp -R build/musl/usr/include/linux build/musl/usr/include/asm-generic $s/include/
 	cp -R build/musl/usr/include/asm "$s/asm/$(uname -m)"
+	mkdir $s/bober
+	{
+		ls src/rt.c src/gc.c src/fiber.c src/io.c src/*.h src/os/*.[ch] std/bober.pkg std/tls/*.h \
+			vendor/monocypher/*.[ch] vendor/sqlite/sqlite3.[ch]
+		find vendor/mlkem-native vendor/mldsa-native vendor/mbedtls/include vendor/mbedtls/library \
+			vendor/mbedtls/tf-psa-crypto -name '*.[chS]' -o -name '*.inc'
+	} | tar -cf - -T - | tar -xf - -C $s/bober
 	{
 		notice "mimalloc, MIT" vendor/mimalloc/LICENSE
 		notice "Linux's headers, GPL-2.0 WITH Linux-syscall-note" /usr/share/doc/linux-libc-dev/copyright \
 			/usr/share/common-licenses/GPL-2
-	} >> build/dist/bober/NOTICES
+	} > $s/NOTICES
+	cat $s/NOTICES >> build/dist/bober/NOTICES
 fi
 tar -czf build/dist/bober.tar.gz -C build/dist bober
