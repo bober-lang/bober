@@ -28,6 +28,7 @@
 //! object, as one that a missed barrier hides would.
 
 #include "os/os.h"
+#include <errno.h>
 #include <libunwind.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -79,7 +80,7 @@ static const struct { uint32_t size, inv; } classes[3 * CLASSES] = { SIZE_CLASSE
 #undef SIZE_CLASSES
 #undef SZ
 static uint8_t classOf[SMALL / 16 + 1];
-static int64_t every = 32 << 20;  // how much allocated collects, BOBER_GC_EVERY
+static int64_t every = 32 << 20;  // how many bytes allocated collect, BOBER_GC_EVERY
 static bool verify;
 static int64_t allocs, allocated, collections, majors;  // in all, for BOBER_GC_STATS, allocs of an isolate once it ends
 
@@ -179,6 +180,18 @@ void bober_gc_isolate(void **at) {
   begin(id, at);
 }
 
+/// The bytes s says, a number and maybe kb, mb or gb, of 1024s, in either case and with or without the b; -1 if none.
+static int64_t bytes_in(const char *s) {
+  char *end;
+  errno = 0;
+  int64_t n = strtoll(s, &end, 10);
+  if (end == s || n < 0 || errno) return -1;
+  int c = *end | 32, shift = c == 'k' ? 10 : c == 'm' ? 20 : c == 'g' ? 30 : 0;
+  if (shift) end++;
+  if ((*end | 32) == 'b') end++;
+  return *end || n > INT64_MAX >> shift ? -1 : n << shift;
+}
+
 /// The 16 sizes up to 256 bytes, then 4 for each doubling, of up to SMALL; the heap's address space, its cards before,
 /// and its bits after: bober_start's first (src/rt.c), with the frame pointer of the program's entry.
 void bober_gc_start(void **at) {
@@ -198,7 +211,8 @@ void bober_gc_start(void **at) {
   for (const Let *l = bober_lets; l < bober_lets_end; l++)
     if (l->offset) *l->offset = lets_size, lets_size += (l->size + 15) & ~15;
   const char *e = getenv("BOBER_GC_EVERY");
-  if (e) every = atoll(e);
+  if (e && (every = bytes_in(e)) < 0)
+    fputs("gc: BOBER_GC_EVERY is not a size, as 65536, 64kb or 32mb\n", stderr), exit(1);
   begin(0, at);
   verify = getenv("BOBER_GC_VERIFY");
   if (getenv("BOBER_GC_STATS")) atexit(stats);

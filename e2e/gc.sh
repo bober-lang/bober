@@ -126,7 +126,8 @@ function main() {
 }
 X
 "$bober" build -release -o old old.bob
-BOBER_GC_EVERY=65536 ./old "$(uname)"
+BOBER_GC_EVERY=64kb ./old "$(uname)"
+BOBER_GC_EVERY=64q ./old "$(uname)" || echo "exit $?"
 # Each probe's note is of code that is there, not of a function the linker dropped, whose address was a small offset.
 if [ "$(uname)" = Linux ]; then
 	readelf -nW old > notes
@@ -145,5 +146,5 @@ function main() {
 	GC.collect("minor")
 }
 X
-BOBER_GC_EVERY=33554432 BOBER_GC_STATS=1 "$bober" run collect.bob 2> stats || { cat stats; exit 1; }
+BOBER_GC_EVERY=32MB BOBER_GC_STATS=1 "$bober" run collect.bob 2> stats || { cat stats; exit 1; }
 sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
