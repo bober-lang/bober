@@ -47,7 +47,7 @@ for t in arm64-linux x86_64-linux; do
 		echo "$t $n of ELF machine $(od -An -tu1 -j18 -N1 "$exe" | tr -d ' ')"
 		unset got
 	done
-	[ $t = "$host" ] || [ "$(cat err)" = "building the C library of $t, once" ] || cat err
+	[ $t = "$host" ] || [ "$(cat err)" = "compiling runtime for $t" ] || cat err
 	rm err
 done
 "$bober" run -release -target riscv-linux hello.bob || echo "exit $?"
