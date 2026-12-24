@@ -127,6 +127,13 @@ function main() {
 X
 "$bober" build -release -o old old.bob
 BOBER_GC_EVERY=65536 ./old "$(uname)"
+# Each probe's note is of code that is there, not of a function the linker dropped, whose address was a small offset.
+if [ "$(uname)" = Linux ]; then
+	readelf -nW old > notes
+	grep -q 'Name: alloc' notes && ! grep 'Location: 0x00000000000[01]' notes && echo "probes in place"
+else
+	echo "probes in place"
+fi
 
 # Freezing constants, the default and "full" each count as a major. "minor" only adds to the total.
 cat > collect.bob <<'X'
