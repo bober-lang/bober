@@ -2,13 +2,11 @@
 //! owners' type params; Copy copies a decl's code for one, substituting the env and folding what it knows.
 
 import { bits, fromBits } from "../builtin/math"
-import { endsWith, indexOf, lastIndexOf, startsWith } from "../std/algo"
+import { endsWith, startsWith } from "../std/algo"
 import { isDigit, minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { parseFloat } from "../std/float"
-import { combine, hash } from "../std/hash"
 import { min } from "../std/math"
-import { split } from "../std/string"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -35,13 +33,11 @@ class Op {
 }
 
 /// A value known when compiling ([Reflection]): a constant, as the op that makes it, a Type, or an array or record of
-/// them as reflection makes, or a closure taking or giving one, as its code.
+/// them as reflection makes, each local to the code being copied.
 export class Known {
 	op: Op | null
 	/// A Type's type, -1 for another value.
 	t: i32
-	/// A closure's decl, whose captures are its object's at run time, else -1.
-	fn = -1
 	/// An array's items or a record's values, null for a constant or Type.
 	items: Known[] | null
 	/// A record's field names.
@@ -54,9 +50,9 @@ export class Known {
 		this.names = names
 	}
 
-	/// A record's value of field name, the last of the name, as a spread's later one replaces it.
-	get(name: string, ins: Instances): Known throws CompileError {
-		const i = lastIndexOf(this.names, [name])
+	/// A record's value of field name.
+	get(name: string): Known throws CompileError {
+		const i = this.names.indexOf(name)
 		if (i < 0) {
 			throw bug(`a value known at compile time has no field ${name}`)
 		}
@@ -66,15 +62,7 @@ export class Known {
 
 function typeValue(t: i32): Known { return new Known(null, t) }
 
-function closureValue(k: i32): Known {
-	const v = new Known(null)
-	v.fn = k
-	return v
-}
-
 function array(items: Known[], names: string[] = []): Known { return new Known(null, -1, items, names) }
-/// What a param known when compiling gets where the call leaves it out: its default, which Copy.byDefault works out.
-function missing(): Known { return new Known(new Op(op.Missing)) }
 function truth(b: bool): Known { return new Known(new Op(if (b) op.True else op.False)) }
 
 /// Keep literal parameters and results, but omit throws lists even on callback parameters,
@@ -95,16 +83,6 @@ function record(name: i32, t: i32, ro: bool, doc: i32, tags: Known, owner: i32, 
 /// An instance's code once copied, and what writing it out needs.
 export class Inst {
 	code: Code | null = null
-	/// Of an instance for known values, per local of its decl's code what it holds on entry, else [].
-	values: (Known | null)[] = []
-	/// Whether it is for known values, if none, as a closure owned by one is.
-	special = false
-	/// Whether it is the object of a closure taking a Type, whose code is never run, but its specials' (see Known.fn).
-	idle = false
-	/// What each Return it may run returns, if the same known value, else null.
-	result: Known | null = null
-	/// Whether its code, copied, runs nothing a caller could tell, so that a call of a known result is left out.
-	inert = false
 	copied = false
 	/// The instance whose code made it and the source offset of the op there, for errors; -1 if none.
 	by = -1
@@ -127,7 +105,7 @@ export class Instances {
 	pos = -1
 	/// The instance being worked on, -1 if none.
 	cur = -1
-	/// Whether copy leaves the code of an instance uncopied, which only result copies then.
+	/// Whether to leave an instance to another compilation unit.
 	defer: ((k: i32) => bool) | null = null
 	/// The decls src/mono.bob lowered, and whether their code too, which copying no longer reads.
 	wrote = new HashMap[i32, bool]()
@@ -143,8 +121,6 @@ export class Instances {
 	/// Per member, as its owner and its decl and env or index, its record, and per Type and member of it holding records
 	/// or Types, its array: reflection gives each one object, as `==` compares them by identity ([Reflection]).
 	private reflected = new HashMap[string, Known]()
-	/// The instances for known values, by decl, env and values.
-	private specials = new HashMap[string, i32]()
 
 	constructor(p: Program) { this.p = p }
 
@@ -175,20 +151,14 @@ export class Instances {
 		return new CompileError(if (tail == "") `${at}${msg}` else `${at}${msg} (${tail})`)
 	}
 
-	/// Decl d as an error names it: a nameless function by the one it is in, an instance for known values without the
-	/// number Program.instance gives it.
+	/// In errors, name a function literal by its enclosing declaration.
 	private shown(d: i32): string {
 		const x = this.p.decls[d]
 		const name = this.p.strings[x.name]
 		if (x.owner >= 0 && name.length > 0 && isDigit(name[0])) {
 			return `a function in ${this.shown(x.owner)}`
 		}
-		let s = ""
-		for (const part of split(qualified(this.p, d), "{")) {
-			const numbered = s != "" && part.length > 0 && isDigit(part[0])
-			s += if (numbered) part.slice(indexOf(part, "}") + 1, part.length) else if (s == "") part else `{${part}`
-		}
-		return `\`${s}\``
+		return `\`${qualified(this.p, d)}\``
 	}
 
 	/// path:line:col of source offset pos in module m.
@@ -215,14 +185,13 @@ export class Instances {
 		if (p.lists[env].some(t => p.endless(t))) {
 			throw this.error(`the type arguments of \`${qualified(p, d)}\` nest deeper with every use, without end`)
 		}
-		const k = this.add(p.instance(d, env, owner), [], false)
+		const k = this.add(p.instance(d, env, owner))
 		const own = !builtin(p.modules[x.module].path)
 		if (x.kind == decl.Class || x.kind == decl.Interface && own) {
 			for (const m of p.rawMembersOf(d)) {
 				const y = p.decls[m]
 				if ((y.kind != decl.Function || own && p.strings[y.name] == "constructor")
-					&& y.params.length == 0
-					&& !takesType(p, m, env)) {
+					&& y.params.length == 0) {
 					this.instance(m, env)
 				}
 			}
@@ -230,32 +199,8 @@ export class Instances {
 		return k
 	}
 
-	/// The instance of decl d for the env and values, per local of its code what it holds on entry if known, made on
-	/// first use: a decl of its own, owned by owner, else as instance makes it.
-	special(d: i32, env: i32, values: (Known | null)[], owner = -1): i32 throws CompileError {
-		const key = `${d} ${env} ${owner} ${values.map(v => keyOf(v)).join(" ")}`
-		const found = this.specials.get(key)
-		if (found != null) {
-			return found
-		}
-		const p = this.p
-		const x = p.decls[d]
-		const o = if (owner >= 0 || x.owner < 0) owner
-			else this.instance(x.owner, this.prefix(env, p.identity(x.owner).length))
-		let h = combine(if (owner < 0) 0 else p.decls[owner].hash, values.length)
-		for (const v of values) {
-			h = combine(h, hashOf(p, v))
-		}
-		const k = this.add(p.instance(d, env, o, h), values, true)
-		this.specials.set(key, k)
-		return k
-	}
-
-	/// Notes instance k for values, its code to copy.
-	private add(k: i32, values: (Known | null)[], special: bool): i32 throws CompileError {
+	private add(k: i32): i32 throws CompileError {
 		const i = new Inst()
-		i.values = values
-		i.special = special
 		i.by = this.cur
 		i.at = if (this.cur < 0) -1 else this.pos
 		this.insts.set(k, i)
@@ -265,12 +210,6 @@ export class Instances {
 			this.todo.push(k)
 		}
 		return k
-	}
-
-	/// What instance k returns if known, copied first if not yet.
-	result(k: i32): Known | null throws CompileError {
-		this.make(k)
-		return this.insts.get(k)?.result ?? null
 	}
 
 	/// The env of decl d used with the type args, which lower gives in full, defaults filled in.
@@ -317,8 +256,9 @@ export class Instances {
 		if (this.wrote.get(source(this.p, k)) == true) {
 			throw bug(`${qualified(this.p, source(this.p, k))} is needed again after its code was dropped`)
 		}
-		const c = new Copy(this, k, i)
+		const c = new Copy(this, k)
 		c.run()
+		i.code = c.dst
 		this.made.push([k, c.info, c.facts])
 		this.mod = mod
 		this.pos = pos
@@ -829,53 +769,6 @@ export function fieldOf(p: Program, t: i32, name: i32): i32 {
 	return 0
 }
 
-/// Function type f as called at run time: without the params holding a Type, whose args are known, and of no result
-/// where it holds one, which is known.
-export function runtime(p: Program, f: i32): i32 {
-	const r = if (holdsType(p, p.b(f))) kind.None else p.b(f)
-	return p.type(kind.Func, p.list(p.items(f).filter(t => !holdsType(p, t))), r)
-}
-
-/// The key of a known value, the same for equal ones.
-function keyOf(v: Known | null): string {
-	if (v == null) {
-		return "_"
-	}
-	const o = v.op
-	return if (v.fn >= 0) `f${v.fn}`
-		else if (o != null) `${o.op as i32}.${o.a}.${o.b}.${o.c}`
-		else if (v.t >= 0) `t${v.t}`
-		else `[${v.items!.map(x => keyOf(x)).join(",")}]${v.names.join(",")}`
-}
-
-/// The hash of a known value, of what its ids stand for, the same in every program.
-function hashOf(p: Program, v: Known | null): u64 {
-	const o = v?.op
-	if (v == null || v.fn >= 0) {
-		return if (v == null) 0 else p.decls[v.fn].hash
-	} else if (o != null) {
-		// Of an Int or Float its type and number, of a Str its text.
-		const typed = o.op == op.Int || o.op == op.Float
-		const a = if (typed) p.hash(o.a) else if (o.op == op.Str) hash(p.strings[o.a]) else 0
-		const h = combine(combine(o.op as u64, a), if (typed) p.ints[o.b] as u64 else 0)
-		return if (o.c == 0) h else combine(h, p.strHash(o.c))
-	}
-	let h = if (v.t >= 0) p.hash(v.t) else v.items!.length as u64
-	for (const x of v.items ?? []) {
-		h = combine(h, hashOf(p, x))
-	}
-	for (const n of v.names) {
-		h = combine(h, hash(n))
-	}
-	return h
-}
-
-/// Whether a param of decl d holds a Type, so that d is instanced per what they get.
-export function takesType(p: Program, d: i32, env = 0): bool {
-	return p.decls[d].kind == decl.Function
-		&& p.items(p.subst(p.rawType(d), env)).some(t => holdsType(p, t) || coded(p, t))
-}
-
 /// Whether a value of t holds a Type, and so is never at run time.
 export function holdsType(p: Program, t: i32): bool { return p.holdsType(t) }
 
@@ -901,35 +794,6 @@ export function boundKey(p: Program, d: i32, key: (t: i32) => string): string | 
 		else `${name} ${key(c.locals[c.captures[0]].type)} ${key(x.type)}`
 }
 
-/// Whether t is a function type taking or giving a Type, so that a value of it is known as its code (see Known.fn).
-function coded(p: Program, t: i32): bool {
-	if (p.kind(t) == kind.Optional) {
-		return coded(p, p.a(t))
-	} else if (p.kind(t) != kind.Func) {
-		return false
-	}
-	const r = p.b(t)
-	if (holdsType(p, r) || coded(p, r)) {
-		return true
-	}
-	for (const x of p.items(t)) {
-		if (holdsType(p, x) || coded(p, x)) {
-			return true
-		}
-	}
-	return false
-}
-
-/// Type t, where it is a function type, as at run time (runtime), its params and result too, as mono lowers it.
-function called(p: Program, t: i32): i32 {
-	if (p.kind(t) != kind.Func) {
-		return t
-	}
-	const f = runtime(p, t)
-	const r = called(p, p.b(f))
-	return p.type(kind.Func, p.list(p.items(f).map(x => called(p, x))), r)
-}
-
 /// Whether decl x is a module's const of a number literal, which its uses take, as they do an untyped one's, rather
 /// than load the global that its module's init sets.
 function numeral(x: Decl): bool {
@@ -952,9 +816,6 @@ type Slot = { t: i32, v: Known | null, at: i32 }
 class Copy {
 	ins: Instances
 	p: Program
-	/// The instance made.
-	k: i32
-	inst: Inst
 	env: i32
 	src: Code
 	dst = new Code()
@@ -974,84 +835,40 @@ class Copy {
 	private dead: bool[] = []
 	/// Per local of src, what it holds if known.
 	private values: (Known | null)[] = []
+	/// Mutable booleans with a known last store on the current straight-line path. A closure
+	/// may change a captured local through a call, so skip this optimization in shared frames.
+	private flags: { local: i32, at: i32 }[] = []
+	private shared: bool
 	/// Per local of src, whether its type depends on what locals hold, so that it has a local of dst per type it takes.
 	private vary: bool[] = []
 	/// Per pair(local of src, type), its local of dst.
 	private variants: HashMap[i64, i32] | null = null
-	/// Per local of src, its local of dst, but of one that varies.
-	private slots: i32[] = []
 	/// The types depending on what locals hold resolved, while those keep their values.
 	private typed: HashMap[i32, i32] | null = null
-	/// Whether its result holds a Type, and whether it has one that is not null.
-	private returnsType: bool
-	private returns: bool
-	private hasReturn = false
-	private result: Known | null = null
-
-	/// Copies instance k, i its Inst, and writes its code and info to i. Its params come first among the locals of dst,
-	/// but those holding a Type, which take no arg; those and the other locals holding one have no type.
-	constructor(ins: Instances, k: i32, i: Inst) {
+	constructor(ins: Instances, k: i32) {
 		const p = ins.p
 		this.ins = ins
 		this.p = p
-		this.k = k
-		this.inst = i
 		this.env = p.decls[k].env
 		const d = source(p, k)
 		this.src = p.decls[d].code()!
-		this.values = if (i.values.length > 0) [...i.values] else this.src.locals.map(_ => null)
-		// A var's code inits it, of no params.
-		const f = if (p.decls[d].kind == decl.Var) -1 else p.rawType(k)
-		const n = if (f < 0) 0 else p.items(f).length + (if (p.method(d)) 1 else 0)
-		const fixed = this.src.locals.map(l => holdsType(p, p.subst(l.type, this.env)))
-		if (p.method(d) && fixed[0]) {
-			// Of a known this, it takes none, as a static.
-			p.decls[k].mods |= decl.Static
+		this.values = this.src.locals.map(_ => null)
+		this.shared = this.src.captures.length != 0 || this.src.ops.includes(op.Closure)
+		// Slots retain their indices. A reflected local has no run-time value, and a
+		// local whose type varies gets a separate slot per type during unrolling.
+		for (const x of this.src.locals) {
+			const fixed = holdsType(p, p.subst(x.type, this.env))
+			const varies = !fixed && p.reflected(x.type)
+			this.vary.push(varies)
+			this.dst.local(x.name, if (fixed || varies) kind.None else this.type(x.type), x.mods)
 		}
-		for (const l of 0 ... fixed.length - 1) {
-			this.vary.push(!fixed[l] && p.reflected(this.src.locals[l].type))
-			this.slots.push(-1)
-		}
-		for (const pass of [false, true]) {
-			for (const l of 0 ... n - 1) {
-				if (fixed[l] == pass) {
-					this.slots[l] = this.add(l, fixed[l], true)
-				}
-			}
-		}
-		for (const l of n ... fixed.length - 1) {
-			this.slots[l] = this.add(l, fixed[l], false)
-		}
-		this.dst.captures = this.src.captures.filter(l => !fixed[l]).map(l => this.slots[l])
-		const r = if (f < 0) kind.Null else p.b(f)
-		this.returnsType = holdsType(p, r)
-		this.returns = r != kind.Null
-	}
-
-	/// Adds local l of src to dst: of no type if fixed, as it holds a Type, or varies but as a param, whose type the
-	/// values the instance is for resolve.
-	private add(l: i32, fixed: bool, param: bool): i32 throws CompileError {
-		const x = this.src.locals[l]
-		const t = if (fixed || this.vary[l] && !param) kind.None else this.type(x.type)
-		const n = this.dst.local(x.name, t, x.mods)
-		if (this.vary[l] && param) {
-			if (this.variants == null) {
-				this.variants = new HashMap[i64, i32]()
-			}
-			this.variants.set(pair(l, t), n)
-		}
-		return n
+		this.dst.captures = this.src.captures
 	}
 
 	run() throws CompileError {
-		if (this.inst.idle) {
-			this.emit(op.Unreachable, 0)
-		} else {
-			// The End it ends with is copied though a Return before it ends the copy.
-			const n = this.src.ops.length - 1
-			this.block(0, n)
-			this.step(n)
-		}
+		const n = this.src.ops.length - 1
+		this.block(0, n)
+		this.step(n)
 		if (this.dead.includes(true)) {
 			const info: i32[] = []
 			this.dst.retain(i => {
@@ -1062,9 +879,6 @@ class Copy {
 			})
 			this.info = info
 		}
-		this.inst.code = this.dst
-		this.inst.result = this.result
-		this.inst.inert = inert(this.dst)
 	}
 
 	/// Copies the ops from start up to end, but none after a jump up to the End of a block a Br goes to, as none of them
@@ -1078,9 +892,6 @@ class Copy {
 			const v = if (!left && (o == op.If || o == op.Each)) this.top().v else null
 			const xs = if (o == op.Each) v?.items else null
 			if (left && o != op.End && !op.splits[o]) {
-				i = this.past(i)
-			} else if (!left && o == op.Default && this.values[s.a(i)] != null) {
-				left = this.byDefault(i)
 				i = this.past(i)
 			} else if (left) {
 				// The End of the block left, or another branch, which may run.
@@ -1117,28 +928,6 @@ class Copy {
 			j = this.src.next(j)
 		}
 		return j + 1
-	}
-
-	/// Copies the Default at i of src of a param known when compiling: nothing where the call gives it, else its value,
-	/// which the param then holds. Of a closure, which is at run time too, the Default stays. Returns, as block does,
-	/// whether none after runs.
-	private byDefault(i: i32): bool throws CompileError {
-		const s = this.src
-		const l = s.a(i)
-		const e = s.next(i)
-		const given = this.values[l]!.op?.op != op.Missing
-		const closure = coded(this.p, this.type(s.locals[l].type))
-		if (given && !closure) {
-			return false
-		}
-		this.dst.at = s.pos[i]
-		this.ins.pos = s.pos[i]
-		this.open(if (closure) op.Default else op.Block, kind.None, if (closure) this.local(l) else kind.None, !closure)
-		const left = this.block(i + 1, e)
-		if (!left && !given) {
-			this.hold(l, if (closure) this.which(this.top()) else this.take())
-		}
-		return this.close(e, left)
 	}
 
 	/// Copies the If or Each at i of src whose operand mono knows, v, xs its elements if an array, else a tuple's: of the
@@ -1225,6 +1014,9 @@ class Copy {
 		const b = s.b(i)
 		this.dst.at = s.pos[i]
 		this.ins.pos = s.pos[i]
+		// A run-time loop may re-enter with different values. Folded loops and branches
+		// are copied in execution order and do not pass through here.
+		if (o == op.Loop || o == op.Each) { this.forgetFlags(0) }
 		if (o == op.Br || o == op.BrIf || o == op.BrNull) {
 			// Its End may be reached by it.
 			this.frames[this.frames.length - 1 - a].reached = true
@@ -1243,6 +1035,7 @@ class Copy {
 				this.open(o, kind.None, this.local(a))
 			case op.Else, op.Catch, op.Finally:
 				const f = this.frames[this.frames.length - 1]
+				this.forgetFlags(f.at)
 				f.first = if (this.stack.length > f.base) this.top() else null
 				this.cut(f.base)
 				if (o == op.Catch) {
@@ -1253,6 +1046,7 @@ class Copy {
 			case op.End:
 				if (this.frames.length > 0) {
 					const f = this.frames.pop()
+					if (f.reached) { this.forgetFlags(f.at) }
 					const r = if (this.stack.length > f.base) this.top() else null
 					this.cut(f.base)
 					if (this.same(f.at, f.first, r)) {
@@ -1268,12 +1062,7 @@ class Copy {
 					}
 				}
 				this.emit(o)
-			case op.Return:
-				const v = if (this.returnsType) this.take() else if (this.returns) this.top().v else null
-				const same = !this.hasReturn || v != null && this.result != null && keyOf(v) == keyOf(this.result!)
-				this.result = if (same) v else null
-				this.hasReturn = true
-				this.emit(o)
+			case op.Return: this.emit(o)
 			case op.Br, op.Unreachable: this.emit(o, a)
 			case op.BrIf: this.plain(o, 1, kind.None, a)
 			case op.Throw: this.info[this.emit(o, ins.instance(a, ins.env(a, this.types(b))))] = this.pop().t
@@ -1282,26 +1071,21 @@ class Copy {
 				this.emit(o, a)
 				this.push(p.union(p.members(t).filter(m => m != kind.Null)))
 			case op.Call: this.callOf(a, this.types(b))
-			case op.Spawn: this.call(a, this.ins.env(a, this.types(b)), null, true)
+			case op.Spawn: this.call(a, this.ins.env(a, this.types(b)), true)
 			case op.CallMethod: this.callMethod(a, this.argc(b))
 			case op.CallRef:
 				const n = this.argc(a)
 				const f = this.stack[this.stack.length - 1 - n]
-				if (coded(p, f.t)) {
-					const v = this.which(f)
-					this.call(source(p, v.fn), p.decls[v.fn].env, v)
-				} else {
-					this.plain(o, n + 1, p.b(f.t), n)
-				}
+				this.plain(o, n + 1, p.b(f.t), n)
 			case op.Drop: this.unused()
 			case op.Local:
 				const v = this.values[a]
-				if (v != null && v.fn < 0) {
+				if (v != null) {
 					this.known(v, this.type(s.locals[a].type))
 				} else {
 					const l = this.local(a)
-					const at = this.emit(o, l)
-					this.push(this.dst.locals[l].type, v, if (v == null) -1 else at)
+					this.emit(o, l)
+					this.push(this.dst.locals[l].type)
 				}
 			case op.SetLocal: this.store(a, (s.locals[a].mods & decl.Readonly) != 0)
 			case op.Fresh: this.fresh(a)
@@ -1361,20 +1145,13 @@ class Copy {
 				const t = this.type(a)
 				const spreads = s.items(s.c(i))
 				if (holdsType(p, t)) {
-					// Its items are known, so it is; an object's props, before its spreads, are its first fields.
 					const base = this.stack.length - b
 					const items: Known[] = []
 					const names: string[] = []
 					for (const j of 0 ... b - 1) {
-						const v = this.taken(this.stack[base + j])
-						if (spreads.includes(j)) {
-							items.push(...v.items!)
-							names.push(...v.names)
-						} else {
-							if (o == op.Object) {
-								names.push(p.strings[p.names[p.b(t)][2 * j]])
-							}
-							items.push(v)
+						items.push(this.taken(this.stack[base + j]))
+						if (o == op.Object) {
+							names.push(p.strings[p.names[p.b(t)][2 * j]])
 						}
 					}
 					this.cut(base)
@@ -1429,9 +1206,7 @@ class Copy {
 			} else {
 				this.eq(o)
 			}
-			case op.Lt, op.Gt, op.Le, op.Ge: if (!this.arith(o)) {
-				this.plain(o, 2, kind.Bool)
-			}
+			case op.Lt, op.Gt, op.Le, op.Ge: this.compare(o)
 			case op.Same: this.plain(o, 2, kind.Bool)
 			case op.And, op.Or:
 				const y = this.bool(this.top())
@@ -1440,7 +1215,7 @@ class Copy {
 					this.take()
 					this.take()
 					this.known(truth(if (o == op.And) x + y == 2 else x + y > 0))
-				} else if (!this.arith(o)) {
+				} else {
 					this.plain(o, 2, this.stack[this.stack.length - 2].t)
 				}
 			case op.Pow:
@@ -1454,15 +1229,12 @@ class Copy {
 				const a = this.stack[this.stack.length - 2]
 				if (held(p, a.t) == kind.String) {
 					this.concat(a)
-				} else if (!this.arith(o)) {
+				} else {
 					this.plain(o, 2, a.t)
 				}
-			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr: if (!this.arith(o)) {
+			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr:
 				this.plain(o, 2, this.stack[this.stack.length - 2].t)
-			}
-			case op.Neg: if (!this.arith(o)) {
-				this.plain(o, 1, this.top().t)
-			}
+			case op.Neg: this.plain(o, 1, this.top().t)
 			default: trap(`op ${o} is one resolve makes, not reads`)
 		}
 	}
@@ -1491,7 +1263,7 @@ class Copy {
 	/// makes it.
 	private store(l: i32, readonly: bool) throws CompileError {
 		const v = this.top().v
-		if (readonly && v != null && v.fn < 0 && (v.op == null || holdsType(this.p, this.src.locals[l].type))) {
+		if (readonly && v != null && (v.op == null || holdsType(this.p, this.src.locals[l].type))) {
 			this.hold(l, this.take())
 			return
 		}
@@ -1499,6 +1271,17 @@ class Copy {
 		this.emit(op.SetLocal, this.local(l))
 		if (readonly) {
 			this.hold(l, v)
+		} else if (!this.shared && this.src.locals[l].type == kind.Bool) {
+			if (v != null) { this.flags.push({ local: l, at: this.dst.ops.length - 1 }) }
+			this.values[l] = v
+		}
+	}
+
+	/// Another path can reach this point without the stores since at. Forget only
+	/// those flags. Each store is recorded and discarded at most once.
+	private forgetFlags(at: i32) {
+		while (this.flags.length != 0 && this.flags[this.flags.length - 1].at >= at) {
+			this.values[this.flags.pop().local] = null
 		}
 	}
 
@@ -1533,135 +1316,32 @@ class Copy {
 			this.cast(args[0])
 			return
 		}
-		const xs = if (this.p.strings[this.p.decls[d].name] == "push"
-			&& this.p.method(d)) this.stack[this.stack.length - 2].v
-			else null
-		const l = if (xs?.items != null) this.values.indexOf(xs) else -1
-		if (l >= 0
-			&& (l >= this.inst.values.length || this.inst.values[l] == null)
-			&& lastIndexOf(this.values, [xs]) == l
-			&& !this.frames.some(f => f.reached)) {
-			// Onto a known array only a local holds, from no param or capture, in code run whenever this is: the local
-			// holds it grown.
-			const x = this.take()
-			this.take()
-			this.hold(l, array([...xs!.items!, x]))
-			this.known(new Known(new Op(op.Null)))
-			return
-		}
 		this.call(d, this.ins.env(d, args))
 	}
 
-	/// A Call of decl d with env: of d with the env if an intrinsic, a function of builtin/ without a body, which emit
-	/// writes out by its type args; else of its instance for what its params holding a Type get, known, which so leave
-	/// the stack, and if any did, known as what the instance returns where it knows that, and left out, its args unused,
-	/// where the instance runs nothing else (Inst.inert). With via, a CallRef of closure via.fn, d its source, of its
-	/// code for those values too, with the env of its object under the args.
-	private call(d: i32, env: i32, via: Known | null = null, spawning = false) throws CompileError {
+	private call(d: i32, env: i32, spawning = false) throws CompileError {
 		const p = this.p
-		const c = p.decls[d].code()
-		const n = p.items(p.rawType(d)).length + (if (p.method(d)) 1 else 0)
-		if (c == null && env != 0) {
-			const f = p.subst(p.rawType(d), env)
-			const r = if (spawning) p.type(kind.Func, 0, p.b(f)) else p.b(f)
-			this.plain(if (spawning) op.Spawn else op.Call, n, r, d, env)
+		const f = p.rawType(d)
+		const n = p.items(f).length + (if (p.method(d)) 1 else 0)
+		if (env != 0 && !p.decls[d].coded()) {
+			// A generic intrinsic is emitted with its type arguments.
+			const t = p.subst(f, env)
+			this.plain(if (spawning) op.Spawn else op.Call, n, if (spawning) p.type(kind.Func, 0, p.b(t)) else p.b(t), d, env)
 			return
 		}
-		const base = this.stack.length - n
-		const fixed = c != null && (via != null || takesType(p, d, env))
-		const held = if (via == null) [] else this.ins.insts.get(via.fn)?.values ?? []
-		const values: (Known | null)[] = if (held.length > 0) [...held] else if (fixed) c!.locals.map(_ => null) else []
-		if (fixed) {
-			const args = this.stack.slice(base, this.stack.length)
-			this.cut(base)
-			for (const l of 0 ... n - 1) {
-				const t = p.subst(c!.locals[l].type, env)
-				if (holdsType(p, t)) {
-					values[l] = this.taken(args[l])
-				} else {
-					if (coded(p, t)) {
-						values[l] = if (args[l].v?.op?.op == op.Missing) args[l].v else this.which(args[l])
-					}
-					this.stack.push(args[l])
-				}
-			}
-		}
-		const k = if (via != null) this.ins.special(d, env, values, p.decls[via.fn].owner)
-			else if (fixed) this.ins.special(d, env, values)
-			else this.ins.instance(d, env)
+		const k = this.ins.instance(d, env)
 		const r = p.b(p.rawType(k))
-		const returnsType = holdsType(p, r)
-		const given = this.stack.length - base
-		if (spawning) {
-			this.plain(op.Spawn, given, p.type(kind.Func, 0, if (returnsType) kind.None else r), k)
-			return
-		}
-		const v = if (returnsType || fixed) this.ins.result(k) else null
-		// A closure it returns is not known as which: only one made where it is called is.
-		const left = v != null && v.fn < 0 && (this.ins.insts.get(k)?.inert ?? false)
-		if (left) {
-			this.ins.took(k)
-			for (const _ of 1 ... given + (if (via != null) 1 else 0)) {
-				this.unused()
-			}
-		} else if (via != null) {
-			// Called from what may be another module.
-			p.decls[k].mods |= decl.Export
-			this.plain(op.CallRef, given + 1, if (returnsType) kind.None else r, given, k + 1)
-		} else {
-			this.plain(op.Call, given, if (returnsType) kind.None else r, k)
-		}
-		if (v != null && v.fn < 0) {
-			if (!returnsType && !left) {
-				this.plain(op.Drop, 1, kind.None)
-			}
-			this.known(v)
-		} else if (returnsType) {
-			throw this.ins.error(`the \`Type\` that \`${qualified(p, d)}\` returns is not known at compile time`)
-		}
+		this.plain(if (spawning) op.Spawn else op.Call, n, if (spawning) p.type(kind.Func, 0, r) else r, k)
 	}
 
-	/// A Closure of decl d with env capturing locals ls: of its instance for what those of them holding a Type hold,
-	/// known, which so are not captured, and owned by this instance where it is one for known values.
 	private closure(d: i32, env: i32, ls: i32[]) throws CompileError {
-		const p = this.p
-		const c = p.decls[d].code()!
-		const values: (Known | null)[] = c.locals.map(_ => null)
-		let special = this.inst.special
-		const kept: i32[] = []
-		for (const j of 0 ... ls.length - 1) {
-			const t = p.subst(c.locals[c.captures[j]].type, env)
-			if (!holdsType(p, t)) {
-				kept.push(this.local(ls[j]))
-				if (coded(p, t) && this.values[ls[j]] != null) {
-					values[c.captures[j]] = this.values[ls[j]]
-					special = true
-				}
-			} else if (this.values[ls[j]] == null) {
-				throw this.ins.error("this function uses a `Type` that is not known at compile time")
-			} else {
-				values[c.captures[j]] = this.values[ls[j]]
-				special = true
-			}
-		}
-		const k = if (special) this.ins.special(d, env, values, this.k) else this.ins.instance(d, env)
-		const i = this.ins.insts.get(k)
-		if (i != null) {
-			i.idle = takesType(p, d, env)
-		}
-		for (const l of kept) {
+		const k = this.ins.instance(d, env)
+		const captured = ls.map(l => this.local(l))
+		for (const l of captured) {
 			this.uses(this.dst.locals[l].type)
 		}
-		const t = p.rawType(k)
-		this.push(t, if (coded(p, t)) closureValue(k) else null, this.emit(op.Closure, k, 0, this.dst.list(kept)))
-	}
-
-	/// The closure a value of a coded type, s, is known as.
-	private which(s: Slot): Known throws CompileError {
-		if ((s.v?.fn ?? -1) < 0) {
-			throw this.ins.error("this function, which takes or returns a `Type`, must be known at compile time")
-		}
-		return s.v!
+		this.emit(op.Closure, k, 0, this.dst.list(captured))
+		this.push(this.p.rawType(k))
 	}
 
 	/// A CallMethod of name and n args: of a class's own method it becomes a Call of the method's instance; a toString
@@ -1728,7 +1408,7 @@ class Copy {
 			this.known(this.ins.reflect(v.t, if (startsWith(key, "_.")) key.slice(2, key.length) else key))
 		} else if (v.items != null) {
 			this.known(if (this.p.strings[name] == "length" && v.names.length == 0) this.ins.int(v.items.length)
-				else v.get(this.p.strings[name], this.ins))
+				else v.get(this.p.strings[name]))
 		} else {
 			this.known(this.ins.int(this.p.strings[this.name(v)].length))
 		}
@@ -1851,7 +1531,7 @@ class Copy {
 	private uses(t: i32) throws CompileError {
 		const p = this.p
 		if (p.compares) {
-			this.emit(op.Uses, this.ins.instance(p.lang("equal"), p.list([if (coded(p, t)) called(p, t) else t])))
+			this.emit(op.Uses, this.ins.instance(p.lang("equal"), p.list([t])))
 		}
 	}
 
@@ -1881,50 +1561,27 @@ class Copy {
 		}
 	}
 
-	/// Folds op o of the known integers on top, two or a Neg's one, wrapping as they run ([Binary operators]); returns
-	/// whether it did, not of a division by 0, which traps.
-	private arith(o: Opcode): bool throws CompileError {
+	/// Compare known integers, e.g. a reflected length against a literal.
+	private compare(o: Opcode) throws CompileError {
 		const p = this.p
 		const y = this.top().v?.op
-		const x = if (o == op.Neg) y else this.stack[this.stack.length - 2].v?.op
-		const t = if (x?.op == op.Int) held(p, x!.a) else kind.None
-		const b = if (y?.op == op.Int) p.ints[y!.b] else 0
-		if (y?.op != op.Int || !kind.isInt(t) || (o == op.Div || o == op.Rem) && b == 0) {
-			return false
+		const x = this.stack[this.stack.length - 2].v?.op
+		if (x?.op != op.Int || y?.op != op.Int || !kind.isInt(held(p, x!.a))) {
+			this.plain(o, 2, kind.Bool)
+			return
 		}
 		const a = p.ints[x!.b]
+		const b = p.ints[y!.b]
 		this.take()
-		if (o != op.Neg) {
-			this.take()
-		}
-		const signed = kind.isSigned(t)
+		this.take()
+		const signed = kind.isSigned(held(p, x!.a))
 		const less = (l: i64, r: i64) => if (signed) l < r else (l as u64) < (r as u64)
-		if (o == op.Lt || o == op.Gt || o == op.Le || o == op.Ge) {
-			this.known(truth(switch (o) {
-				case op.Lt: less(a, b)
-				case op.Gt: less(b, a)
-				case op.Le: !less(b, a)
-				default: !less(a, b)
-			}))
-			return true
-		}
-		// The count of a shift modulo the width.
-		const n = b & ((kind.width(t) - 1) as i64)
-		const r = switch (o) {
-			case op.Add: a + b
-			case op.Sub: a - b
-			case op.Mul: a * b
-			case op.Div: if (signed) a / b else ((a as u64) / (b as u64)) as i64
-			case op.Rem: if (signed) a % b else ((a as u64) % (b as u64)) as i64
-			case op.And: a & b
-			case op.Or: a | b
-			case op.Xor: a ^ b
-			case op.Shl: a << n
-			case op.Shr: if (signed) a >> n else ((a as u64) >> (n as u64)) as i64
-			default: -a
-		}
-		this.known(new Known(new Op(op.Int, x!.a, p.int(wrap(t, r)))))
-		return true
+		this.known(truth(switch (o) {
+			case op.Lt: less(a, b)
+			case op.Gt: less(b, a)
+			case op.Le: !less(b, a)
+			default: !less(a, b)
+		}))
 	}
 
 	/// The string a known value is, a Str.
@@ -1971,7 +1628,7 @@ class Copy {
 		switch (p.kind(t)) {
 			case kind.Of:
 				const held = this.values[p.a(t)]
-				const v = if (held == null || p.b(t) == 0) held else held.get(p.strings[p.b(t)], this.ins)
+				const v = if (held == null || p.b(t) == 0) held else held.get(p.strings[p.b(t)])
 				if (v == null || v.t < 0) {
 					throw this.ins.error("a `Type` used here is not known at compile time")
 				}
@@ -1994,7 +1651,7 @@ class Copy {
 	/// The local of dst for local l of src.
 	private local(l: i32): i32 throws CompileError {
 		if (!this.vary[l]) {
-			return this.slots[l]
+			return l
 		}
 		const t = this.type(this.src.locals[l].type)
 		if (this.variants == null) {
@@ -2089,14 +1746,8 @@ class Copy {
 		}
 	}
 
-	/// Pushes the arg of a param of type t that a call leaves out: known as such if the param is known when compiling.
 	private missing(t: i32) throws CompileError {
-		const p = this.p
-		if (holdsType(p, t)) {
-			this.push(t, missing())
-		} else {
-			this.push(t, if (coded(p, t)) missing() else null, this.emit(op.Missing, t))
-		}
+		this.plain(op.Missing, 0, t, t)
 	}
 
 	/// A string Add: of two known strings, the one they make; else into one Concat with the Adds or Concats that made
@@ -2188,21 +1839,6 @@ class Copy {
 			this.stack.pop()
 		}
 	}
-}
-
-/// Whether c runs nothing a caller could tell: up to its first Return, only ops that move constants and locals, none
-/// set if it captures any, as that may be one of its caller's.
-function inert(c: Code): bool {
-	for (const o of c.ops) {
-		if (o == op.Return) {
-			return true
-		}
-		const moves = o == op.Block || o == op.End || o == op.Drop || o == op.Local || o >= op.False && o <= op.Null
-		if (!moves && (o != op.SetLocal || c.captures.length > 0)) {
-			return false
-		}
-	}
-	return false
 }
 
 /// The Float of type t of bits b, or, if t holds an f32, of the one the digits of Str written round to once if not 0;

@@ -8,7 +8,7 @@ import { bits, fromBits } from "../../builtin/math"
 import * as encoding from "../encoding"
 import { maxOf, minOf } from "../limits"
 import { max } from "../math"
-import { Decodable, has, Integral, ParseError } from "../types"
+import { Decodable, Integral, ParseError } from "../types"
 import { Reader, Writer } from "./binary"
 
 /// Tags a field to be number N, from 1 to 536870911 and above the field before; the fields after it are numbered on
@@ -54,61 +54,56 @@ export function encode[T](v: T): string {
 	return w.bytes
 }
 
-/// The number of a field of tags after the field numbered prev: its Field's, else its largest Case's, else prev + 1.
-function number(tags: Type[], prev: u64): u64 {
-	let n: u64 = 0
-	for (const t of tags) {
-		if (t.base == Field) {
-			return valid(t.args[0], prev)
-		}
-		if (t.base == Case) {
-			n = max(n, valid(t.args[1], prev))
-		}
+/// Field's number, else the largest Case's, else prev + 1.
+function number(prev: u64, explicit: i64 | null, low: i64 | null, high: i64): u64 {
+	if (explicit != null) { return valid(explicit, prev) }
+	if (low != null) {
+		assert low > (prev as i64)
+		return valid(high, prev)
 	}
-	if (n == 0) {
-		assert prev < maxField
-		return prev + 1
-	}
-	return n
+	assert prev < maxField
+	return prev + 1
 }
 
-/// The number of member M of union T, a field of tags numbered n: its Case's, else n, if T is an enum or M | null.
-function numberOf(T: Type, tags: Type[], M: Type, n: u64): u64 {
-	for (const t of tags) {
-		if (t.base == Case && t.args[0] == M) {
-			return valid(t.args[1], 0)
-		}
-	}
-	assert enum(T) != "" || T.members.length == 2 && has(T.members, typeof null)
-	return n
-}
-
-/// N of tag Field[N] or Case[T, N], from 1 to 536870911 and above prev.
-function valid(N: Type, prev: u64): u64 {
-	const n = N.value as i64
+function valid(n: i64, prev: u64): u64 {
 	assert n > (prev as i64) && n <= (maxField as i64)
 	return n as u64
 }
 
+/// The first Case for M wins. Compare types directly, including distinct types with the same name.
+function caseNumber[A, M](found: u64): u64 {
+	if (found == 0 && A.base == Case && A.args[0] == M) {
+		return valid(A.args[1].value as i64, 0)
+	}
+	return found
+}
+
+function nullable[T](): bool {
+	for (const M of T.members) {
+		if (M.kind == "null") { return true }
+	}
+	return false
+}
+
+function numberOf[T](found: u64, n: u64): u64 {
+	if (found != 0) { return found }
+	assert enum[T]() != "" || T.members.length == 2 && nullable[T]()
+	return n
+}
+
 /// What T is an enum of, "int" or "string", if a union of such constants and maybe null, else "".
-function enum(T: Type): string {
+function enum[T](): string {
 	let numbers = T.kind == "union"
 	let strings = numbers
 	for (const M of T.members) {
 		if (M.kind == "literal") {
-			numbers = numbers && M.value instanceof i64
-			strings = strings && M.value instanceof string
+			numbers = numbers && (M as Type).value instanceof i64
+			strings = strings && (M as Type).value instanceof string
 		} else if (M.kind != "null") {
 			return ""
 		}
 	}
 	return if (numbers) "int" else if (strings) "string" else ""
-}
-
-/// How a field of tags encodes integers.
-function ints(tags: Type[]): Int {
-	assert !has(tags, ZigZag) || !has(tags, Fixed)
-	return if (has(tags, ZigZag)) "zigzag" else if (has(tags, Fixed)) "fixed" else "varint"
 }
 
 /// T's wire type, encoded as how; a union must be an enum without null.
@@ -121,8 +116,8 @@ function wireOf[T](how: Int): u64 {
 		case "bool": return varint
 		case "literal": return if (T.value instanceof string) len else varint
 		case "union":
-			assert enum(T) != "" && !has(T.members, typeof null)
-			return if (enum(T) == "int") varint else len
+			assert enum[T]() != "" && !nullable[T]()
+			return if (enum[T]() == "int") varint else len
 		default: return len
 	}
 }
@@ -131,15 +126,46 @@ function wireOf[T](how: Int): u64 {
 function fields[T](w: Writer, v: T): void {
 	let n: u64 = 0
 	for (const f of T.fields) {
-		if (has(f.tags, Rest)) {
+		let rest = false
+		let skip = false
+		let how: Int = "varint"
+		let explicit: i64 | null = null
+		let low: i64 | null = null
+		let high: i64 = 0
+		for (const A of f.tags) {
+			if (A == Rest) { rest = true }
+			if (A == Skip || A == encoding.Skip) { skip = true }
+			if (A == ZigZag || A == Fixed) {
+				const mode: Int = if (A == ZigZag) "zigzag" else "fixed"
+				assert how == "varint" || how == mode
+				how = mode
+			}
+			if (A.base == Field && explicit == null) { explicit = A.args[0].value as i64 }
+			if (A.base == Case) {
+				const id = A.args[1].value as i64
+				if (low == null || id < low) { low = id }
+				high = max(high, id)
+			}
+		}
+		if (rest) {
 			if (f.type == string) {
 				w.raw(v[f.name])
 			}
-		} else if (!encoding.skips(f.tags, Skip)) {
-			n = number(f.tags, n)
+		} else if (!skip) {
+			n = number(n, explicit, low, high)
 			const x = v[f.name]
 			if (!empty(x)) {
-				field(w, n, x, f.tags)
+				if (f.type.kind == "union") {
+					for (const M of f.type.members) {
+						if (M.kind != "null" && x instanceof M) {
+							let found: u64 = 0
+							for (const A of f.tags) { found = caseNumber[A, M](found) }
+							field(w, numberOf[f.type](found, n), x, how)
+						}
+					}
+				} else {
+					field(w, n, x, how)
+				}
 			}
 		}
 	}
@@ -156,14 +182,11 @@ function empty[T](v: T): bool {
 	}
 }
 
-/// Writes field n, of tags, holding v.
-function field[T](w: Writer, n: u64, v: T, tags: Type[]): void {
-	const how = ints(tags)
+/// Writes field n, holding v. Unions here are repeated enums.
+function field[T](w: Writer, n: u64, v: T, how: Int): void {
 	switch (T.kind) {
 		case "union": for (const M of T.members) {
-			if (M.kind != "null" && v instanceof M) {
-				field(w, numberOf(T, tags, M, n), v, tags)
-			}
+			if (M.kind != "null" && v instanceof M) { field(w, n, v, how) }
 		}
 		case "array": if (wireOf[T.elem](how) != len) {
 			if (v.length == 0) {
@@ -177,7 +200,7 @@ function field[T](w: Writer, n: u64, v: T, tags: Type[]): void {
 			delimited(w, packed.bytes)
 		} else {
 			for (const x of v) {
-				field(w, n, x, tags)
+				field(w, n, x, how)
 			}
 		}
 		case "bool", "int", "float", "literal", "string", "class", "object", "interface", "tuple":
@@ -260,11 +283,32 @@ class Decoder {
 			let k: u64 = 0
 			let known = false
 			for (const f of T.fields) {
-				if (!has(f.tags, Rest) && !encoding.skips(f.tags, Skip)) {
-					k = number(f.tags, k)
-					const how = ints(f.tags)
+				let skip = false
+				let how: Int = "varint"
+				let explicit: i64 | null = null
+				let low: i64 | null = null
+				let high: i64 = 0
+				for (const A of f.tags) {
+					if (A == Skip || A == encoding.Skip || A == Rest) { skip = true }
+					if (A == ZigZag || A == Fixed) {
+						const mode: Int = if (A == ZigZag) "zigzag" else "fixed"
+						assert how == "varint" || how == mode
+						how = mode
+					}
+					if (A.base == Field && explicit == null) { explicit = A.args[0].value as i64 }
+					if (A.base == Case) {
+						const id = A.args[1].value as i64
+						if (low == null || id < low) { low = id }
+						high = max(high, id)
+					}
+				}
+				if (!skip) {
+					k = number(k, explicit, low, high)
 					for (const M of f.type.members) {
-						if (M.kind != "null" && enum(f.type) == "" && !known && numberOf(f.type, f.tags, M, k) == n) {
+						if (M.kind == "null" || enum[f.type]() != "" || known) { continue }
+						let found: u64 = 0
+						for (const A of f.tags) { found = caseNumber[A, M](found) }
+						if (numberOf[f.type](found, k) == n) {
 							const x = r[f.name]
 							r[f.name] = if (x instanceof M) this.field[M](x, wire, how) else this.value[M](wire, how)
 							known = true
@@ -279,7 +323,9 @@ class Decoder {
 			if (!known) {
 				this.skip(n, wire)
 				for (const f of T.fields) {
-					if (f.type == string && has(f.tags, Rest)) {
+					let restField = false
+					for (const A of f.tags) { if (A == Rest) { restField = true } }
+					if (f.type == string && restField) {
 						const rest: string = r[f.name]
 						const piece = this.bytes.slice(at, this.pos)
 						r[f.name] = if (rest.length == 0) piece.copy() else rest + piece // not keeping all of s alive
@@ -331,7 +377,7 @@ class Decoder {
 			case "class", "tuple": return this.merge(new T(), wire)
 			case "union":
 				const at = this.pos
-				const numeric = enum(T) == "int"
+				const numeric = enum[T]() == "int"
 				const x: i64 | string = if (numeric) this.value[i64](wire, "varint") else this.value[string](wire, how)
 				for (const M of T.members) {
 					if (M.kind == "literal" && x == (M as Type).value) {
@@ -346,7 +392,7 @@ class Decoder {
 	/// Message r with the message of wire type wire here merged into it, unless maxDepth are open; if T has an
 	/// Unmarshal static, a T of the string here.
 	merge[T extends Decodable](r: T, wire: u64): T throws ParseError {
-		if (encoding.unmarshals(T)) {
+		if (encoding.unmarshals[T]()) {
 			return encoding.unmarshal[T](this.value[string](wire, "varint"), this.key)
 		}
 		this.want(wire, len)

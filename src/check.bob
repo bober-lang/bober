@@ -116,11 +116,6 @@ function nameOf(t: Type): string | null {
 let names = new HashMap[Type, string, ById]()
 /// What is known of each member of a class, interface or namespace beyond its type, by its id and about's key.
 let info = new HashMap[i32, HashMap[string, Member]]()
-/// The type params of the generics of the modules trusts names, the only ones whose type args hold a Type
-/// ([Reflection]).
-let trusting = new HashMap[Type, bool, ById]()
-/// Whether the module at path is builtin/array.bob.
-function trusts(path: string): bool { return path == builtinPath("array") }
 /// How to fill in each class and interface declared that is not yet, by its id, how many are being filled in, and the
 /// checks put off until the declaration being checked is done, as they ask for members not declared yet (satisfying).
 let fills = new HashMap[i32, () => void]()
@@ -1086,9 +1081,6 @@ class Linked {
 			for (const i of 0 ... ids.length - 1) {
 				const t = if (i < made.length) made[i] else new Type("param")
 				names.set(t, this.p.strings[x.params[i].name])
-				if (trusts(this.p.modules[x.module].path)) {
-					trusting.set(t, true)
-				}
 				this.types.set(ids[i], t)
 				this.lift.params.set(t.id, ids[i])
 			}
@@ -1404,17 +1396,8 @@ class Fn {
 	errors: Errors | null = null
 	/// The class this is the constructor of, which assigns its readonly fields on this.
 	builds: Type | null = null
-	/// Whether the code being checked runs or not by a value not static; whether a break or continue so run left an
-	/// unrolled loop (jumped), after which all code is so run; whether the innermost loop is so run; and the first return
-	/// so run, an error where the result holds a Type ([Reflection]).
-	dynamic = false
-	jumped = false
-	loopDynamic = false
-	unsure: Node | null = null
 
 	constructor(result: Type | null) { this.result = result }
-	/// Whether its result may hold a Type, as inferred or declared.
-	typing(): bool { return this.result == null || holdsType(this.result) }
 }
 
 class Checker {
@@ -1452,7 +1435,7 @@ class Checker {
 	private testing = false
 	private fn: Fn | null = null
 	private depth = 0
-	/// Fresh types introduced by reflection inside the current function, including its parameters.
+	/// Fresh types introduced by local descriptors and unrolled loops.
 	private localTypes: Type[] = []
 	/// In a local class's body, the function depth it is declared at, whose locals but types it cannot capture
 	/// ([Classes and interfaces]); else -1.
@@ -2359,7 +2342,9 @@ class Checker {
 			throw this.error(start(pattern), "a variable needs a type or an initial value, as in `let x: i32 = 0`")
 		}
 		n.type = t
-		if (n.t.kind == "let" && !this.trusted && holdsType(t)) {
+		if (this.locals.level == 0 && holdsType(t)) {
+			this.report(start(pattern), "a value holding a `Type` must be local to a function")
+		} else if (n.t.kind == "let" && holdsType(t)) {
 			this.report(start(pattern),
 				`\`${this.source(pattern)}\` holds a \`Type\`, which exists only at compile time, so it cannot be a \`let\`; use \`const\``)
 		}
@@ -2614,9 +2599,6 @@ class Checker {
 			types.push(pt)
 			if (typed) {
 				this.bind(name, pt, true)
-				if (name.kind == "token" && pt.kind == "object") {
-					this.bindMember(name, name.ref as Binding)
-				}
 			} else {
 				this.failNames(name)
 			}
@@ -2702,9 +2684,6 @@ class Checker {
 		for (const p of if (tp == null) [] else tp.parts!) {
 			const t = new Type("param")
 			names.set(t, this.text(p.t).copy())
-			if (trusts(this.m.path)) {
-				trusting.set(t, true)
-			}
 			ps.push(t)
 		}
 		return ps
@@ -2773,10 +2752,6 @@ class Checker {
 			for (const value of f.returns) {
 				t = this.joined(t, value?.type ?? Null, null, n.t.loc)
 			}
-		}
-		if (f.unsure != null && holdsType(t)) {
-			this.report(f.unsure!.t.loc,
-				"a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time")
 		}
 		return t
 	}
@@ -3431,12 +3406,15 @@ class Checker {
 				const xs = p.parts![2]
 				const mutable = isTok(p.parts![0], "let")
 				const bound = this.bindBy(p.parts![1], () => this.iterated(xs, p), mutable)
-				const unrolled = bound && (xs.type!.kind == "array" || xs.type!.kind == "tuple") && this.isStatic(xs)
+				const unrolled = bound && holding(xs)
+				if (unrolled && (mutable || p.parts![1].kind != "token")) {
+					this.report(start(p.parts![1]), "use a single `const` binding to iterate over compile-time data")
+				}
 				if (bound) {
 					this.generic(p.parts![1], xs, unrolled && !mutable)
 				}
 				this.forget(p.parts![3])
-				this.loop(p.parts![3], [], unrolled)
+				this.loop(p.parts![3], [])
 				this.locals.leave()
 			case "switch":
 				const mark = this.undo.length
@@ -3445,7 +3423,7 @@ class Checker {
 					const f = this.fn!
 					const cased = f.cased
 					f.cased = true
-					if (this.decided(p.parts![0], () => this.block(b))) {
+					if (this.block(b)) {
 						ends.push(this.since(mark))
 					}
 					f.cased = cased
@@ -3456,7 +3434,7 @@ class Checker {
 				this.unhandled(p.t.loc, left)
 				this.merge(ends)
 				return ends.length > 0
-			case "try": return this.decided(null, () => this.tryStmt(p))
+			case "try": return this.tryStmt(p)
 			case "jump": return this.jump(p)
 			case "test":
 				const f = this.fn!
@@ -3484,13 +3462,13 @@ class Checker {
 		const mark = this.undo.length
 		const ends: Narrowing[][] = []
 		this.narrow(f.yes)
-		if (this.decided(n.parts![0], () => this.block(n.parts![1]))) {
+		if (this.block(n.parts![1])) {
 			ends.push(this.since(mark))
 		}
 		this.restore(mark)
 		this.narrow(f.no)
 		const e = after(n, "else")
-		if (e == null || this.decided(n.parts![0], () => this.stmt(e))) {
+		if (e == null || this.stmt(e)) {
 			ends.push(this.since(mark))
 		}
 		this.restore(mark)
@@ -3556,47 +3534,23 @@ class Checker {
 
 	/// Checks a loop's body narrowed by ns, unrolled or not, and returns whether a break leaves it. What the body narrows
 	/// holds only in it, as it may run again or not at all.
-	private loop(n: Node, ns: Narrowing[], unrolled = false): bool {
+	private loop(n: Node, ns: Narrowing[]): bool {
 		const f = this.fn!
 		const inLoop = f.inLoop
 		const cased = f.cased
 		const broke = f.broke
-		const loopDynamic = f.loopDynamic
 		f.inLoop = true
 		f.cased = false
 		f.broke = false
-		f.loopDynamic = f.dynamic || !unrolled
 		const mark = this.undo.length
 		this.narrow(ns)
-		if (unrolled) {
-			this.block(n)
-		} else {
-			this.decided(null, () => this.block(n))
-		}
+		this.block(n)
 		this.restore(mark)
 		const left = f.broke
 		f.inLoop = inLoop
 		f.cased = cased
 		f.broke = broke
-		f.loopDynamic = loopDynamic
 		return left
-	}
-
-	/// Checks f(), code run or not by the value of p, null for one not static, which a return of a Type shall not be
-	/// in ([Reflection]).
-	private decided[T, E](p: Node | null, f: () => T throws E): T throws E {
-		const fn = this.fn
-		const dynamic = fn?.dynamic ?? false
-		if (fn != null && !this.trusted && fn.typing() && (p == null || !this.isStatic(p))) {
-			fn.dynamic = true
-		}
-		try {
-			return f()
-		} finally {
-			if (fn != null) {
-				fn.dynamic = dynamic
-			}
-		}
 	}
 
 	/// Checks `for (init; cond; step) body`, init's names scoped to it. The step runs where cond held and the body ran,
@@ -3814,40 +3768,30 @@ class Checker {
 	}
 
 	/// Whether p's value, checked, is known when compiling ([Reflection]), that of each part holding a Type taken as
-	/// known, as it is checked itself. Unless scoped, as in a function literal checked, a name is known only by its type.
-	private isStatic(p: Node, scoped = true): bool {
-		if (p.type?.kind == "literal") {
+	/// known, as it is checked itself. Calls never supply compile-time data.
+	private isStatic(p: Node): bool {
+		if (p.type != null && standsFor(p.type) != null) {
 			return true
+		}
+		if (p.type?.kind == "function") {
+			return false
 		}
 		if (["token", "member", "index", "prop"].includes(p.kind) && p.type != null && !unaliased(p.type)) {
 			return false
 		}
 		const ps = p.parts ?? []
-		const part = (q: Node) => holding(q) || this.isStatic(q, scoped)
+		const part = (q: Node) => holding(q) || this.isStatic(q)
 		switch (p.kind) {
-			case "token": return if (p.t.kind == "ident") this.known(p, scoped) else p.t.kind != "this"
-			case "unary": return p.t.kind == "typeof" || ["!", "-", "~", "..."].includes(p.t.kind) && part(ps[0])
-			case "binary": return if (p.t.kind == "as" || p.t.kind == "instanceof") part(ps[0]) else ps.every(part)
-			case "index": return if (ps[0].type?.kind == "function") part(ps[0]) else ps.every(part)
-			case "paren", "postfix", "array", "ifExpr": return ps.every(part)
+			case "token": return if (p.t.kind == "ident") this.known(p) else p.t.kind != "this"
+			case "unary": return p.t.kind == "typeof" || p.t.kind == "!" && part(ps[0])
+			case "binary": return if (p.t.kind == "as" || p.t.kind == "instanceof") part(ps[0])
+				else ["==", "!=", "&&", "||", "<", ">", "<=", ">="].includes(p.t.kind) && ps.every(part)
+			case "index", "paren", "postfix", "array", "ifExpr": return ps.every(part)
 			case "member": return !this.changing(p) && (part(ps[0]) || holding(p) && ps[0].type?.kind == "class")
 			case "switchExpr": return part(ps[0]) && ps.slice(1, ps.length).every(c => c.parts!.every(part))
 			case "object":
-				// a prop's value, or the name it is short for, a spread's operand, or a method
-				return ps.every(q => q.kind == "method"
-					|| part(after(q, ":") ?? (if (q.kind == "unary") q.parts![0] else q)))
-			case "arrow": return true
-			case "prop": return this.known(p, scoped)
-			case "call":
-				const f = ps[0]
-				const of = if (f.kind == "member") f.parts![0].type?.nonNull().kind else null
-				if (of != "string" && of != "array") {
-					return holding(p) && part(f) && (this.checked(f) || ps.every(part))
-				}
-				// a builtin method, a function passed it static by its result, or a function literal by its body
-				return part(f) && ps.slice(1, ps.length).every(q => if (q.kind == "arrow") arrowBody(q).kind != "block"
-					&& this.isStatic(arrowBody(q), false)
-					else part(q) && (q.type!.kind != "function" || holdsType(q.type!.base!)))
+				return ps.every(q => q.kind == "prop" && part(after(q, ":") ?? q))
+			case "prop": return this.known(p)
 			default: {}
 		}
 		return false
@@ -3865,17 +3809,9 @@ class Checker {
 		return [new Narrowing(this.holder(p!, true)!, to)]
 	}
 
-	/// Whether callee f names a function declared outside builtin/, whose result holding a Type its body decides
-	/// whatever the args ([Reflection]).
-	private checked(f: Node): bool {
-		const b = f.ref
-		return isTok(f, "ident") && b instanceof Binding && !builtin(b.symbol) && b.decl?.kind == "function"
-	}
-
-	/// Whether name p, checked, is known when compiling ([Reflection]); unless scoped, only by its type.
-	private known(p: Node, scoped: bool): bool {
-		const b = if (scoped) this.find(this.text(p.t)) else null
-		return holding(p) || b != null && (b.isType || b.static || b.literal != null || b.exports != null)
+	private known(p: Node): bool {
+		const b = this.find(this.text(p.t))
+		return holding(p) || b != null && (b.isType || b.static || b.exports != null)
 	}
 
 	/// Whether member p is a variable: a static field not readonly, reached through its class, or a let through its
@@ -3894,7 +3830,11 @@ class Checker {
 
 	/// Reports p, checked, where it holds a Type but is not static ([Reflection]).
 	private checkStatic(p: Node) {
-		if (!this.trusted && holding(p) && !this.isStatic(p)) {
+		if (!holding(p)) { return }
+		// A repeated spread could double the work at each binding even if only length is read.
+		if ((p.kind == "array" || p.kind == "object") && p.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
+			this.report(start(p), "cannot spread into compile-time data; iterate over the inputs directly")
+		} else if (!this.isStatic(p)) {
 			this.report(start(p),
 				`\`${this.source(p)}\` holds a \`Type\`, which exists only at compile time, so it cannot depend on run-time values`)
 		}
@@ -3913,17 +3853,18 @@ class Checker {
 		}
 		if (b.type != Meta) {
 			this.bindMember(pattern, b)
-		} else if (p.kind == "member" && p.parts![1].ref instanceof Selection) {
-			const of = standsFor(p.parts![0].type!)
-			if (of != null) {
-				b.generic = true
-				b.type = meta(this.freshMember(pattern, of, this.text(p.parts![1].t)))
-				pattern.type = b.type
-			}
+		} else {
+			// Any static Type[] binds a type. Only a direct selection can supply
+			// additional constraints (e.g. the alternatives of a union).
+			const selected = p.kind == "member" && p.parts![1].ref instanceof Selection
+			const of = if (selected) standsFor(p.parts![0].type!) else null
+			b.generic = true
+			b.type = meta(this.freshMember(pattern, of, if (of == null) "" else this.text(p.parts![1].t)))
+			pattern.type = b.type
 		}
 	}
 
-	/// A descriptor's owner and kind are part of its type, including in an array returned by a call.
+	/// A descriptor's owner and kind are part of its type, including through a local alias.
 	private bindMember(pattern: Node, b: Binding) {
 		const t = b.type!
 		const m = descriptor(t)
@@ -3938,24 +3879,26 @@ class Checker {
 	}
 
 	/// Two bindings may select different members of the same owner.
-	private freshMember(pattern: Node, of: Type, member: string): Type {
+	private freshMember(pattern: Node, of: Type | null, member: string): Type {
 		const d: Type = {
 			...new Type("param"),
 			text: member,
-			params: [of],
-			base: if (member == "members" && of.kind != "param") of else partOf(of, member)
+			params: if (of == null) null else [of],
+			base: if (of == null) null else if (member == "members" && of.kind != "param") of else partOf(of, member)
 		}
 		this.localTypes.push(d)
 		names.set(d, this.text(pattern.t))
 		if (member == "methods") {
-			d.base = methodSignature(d, of.underlying())
+			d.base = methodSignature(d, of!.underlying())
 		}
 		return d
 	}
 
-	/// A caller cannot name a type bound by the body or a descriptor parameter. An inner
-	/// function can still use a type bound by its enclosing function.
+	/// Only ordinary values cross a call boundary. Types bound in the body cannot escape it.
 	private checkLocalTypes(n: Node, signature: Type, first: i32) {
+		if (holdsType(signature)) {
+			this.report(start(n), "function parameters and results cannot hold a `Type`; use a generic type parameter")
+		}
 		if (first == this.localTypes.length) {
 			return
 		}
@@ -4158,7 +4101,6 @@ class Checker {
 			case "return":
 				const result = f.result
 				const t = if (x == null) Null else this.expr(x, result)
-				f.unsure = f.unsure ?? (if (f.dynamic || f.jumped) n else null)
 				f.c = if (this.c != "") this.c else f.c
 				if (result != null) {
 					this.fit(t, result, x ?? n)
@@ -4202,7 +4144,6 @@ class Checker {
 			}
 			default: {}
 		}
-		f.jumped = f.jumped || (n.t.kind == "break" || n.t.kind == "continue") && f.dynamic && !f.loopDynamic
 		return false
 	}
 
@@ -4542,6 +4483,9 @@ class Checker {
 					// Each piece converts by its toString, which every type has.
 					const t = if (isTok(q, "templateMid") || isTok(q, "templateTail")) null else this.value(q)
 					if (t != null) {
+						if (holdsType(t) && !isTypeValue(t)) {
+							throw this.error(start(q), "use individual fields or elements to format compile-time data")
+						}
 						this.runs(t, "toString", false)
 						this.calls()
 					}
@@ -4673,6 +4617,10 @@ class Checker {
 			throw this.error(t.loc, `\`${name}\` is not supported yet; use \`string\``)
 		}
 		const d = b.decl
+		if (d == null && !b.isType && b.depth < this.depth && b.type != null
+			&& (holdsType(b.type) || b.type!.mentions(this.localTypes))) {
+			throw this.error(t.loc, `a closure cannot capture reflection data \`${name}\`; pass a type argument instead`)
+		}
 		if (d == null && !b.isType && b.depth <= this.wall && this.locals.get(name) == b) {
 			throw this.error(t.loc, `a class inside a function cannot use the function's \`${name}\``)
 		}
@@ -5449,13 +5397,6 @@ class Checker {
 			this.wrote(if (assigned) a else n.parts![1], start(n))
 		} else if (n.kind == "call" && a.kind == "member") {
 			this.wrote(a.parts![0], a.parts![1].t.loc, this.text(a.parts![1].t))
-			const k = this.text(a.parts![1].t)
-			const r = a.parts![0].type!.nonNull()
-			if (!this.trusted && r.kind == "array" && holdsType(r) && mutators.includes(k)) {
-				const x = this.source(a.parts![0])
-				this.report(start(a),
-					`\`${x}\` holds a \`Type\`, which exists only at compile time, so it cannot be changed by \`${k}\``)
-			}
 		}
 		const b = if (n.kind == "member" && !assigned) this.place(n, t) else null
 		n.type = if (b == null) t else b.narrowed ?? t
@@ -5567,6 +5508,9 @@ class Checker {
 		key: string | null = null): Type {
 		const name = n.t
 		const k = key ?? this.key(name)
+		if (o.kind == "array" && holdsType(o) && k != "length") {
+			throw this.error(name.loc, `a compile-time array has no \`${k}\` method; use a \`for\` loop`)
+		}
 		if (assigned && readonlyOf(o) != null) {
 			throw this.error(name.loc, `cannot assign to \`${k}\` of \`${show(o)}\`, which is readonly`)
 		}
@@ -5764,6 +5708,9 @@ class Checker {
 		}
 		if (!i.type!.isString()) {
 			return null
+		}
+		if (b!.depth != this.depth) {
+			throw this.error(n.t.loc, "a reflected subscript must be used within the function that binds its descriptor")
 		}
 		if (assigned && (m.collection != "fields" || b!.type!.member("readonly")?.text == "true")) {
 			throw this.error(n.t.loc, `cannot assign to \`${this.source(n)}\``)
@@ -6895,7 +6842,7 @@ class Checker {
 	/// length's is below 2^31. Of none, an integer constant is an i32, which shall hold it.
 	private satisfying(a: Type, ps: Type[], args: Type[], at: Loc, inferred = false): Type {
 		const p = ps[args.length]
-		if (!this.trusted && holdsType(a) && !trusting.has(unnarrowed(p)!)) {
+		if (holdsType(a)) {
 			throw this.error(at, `${typeOnly(a)} cannot be a type argument here`)
 		}
 		const k = p.base
@@ -7496,9 +7443,6 @@ function isLength(t: Type): bool {
 	return valueType(t)?.kind == "int"
 		&& !t.base!.alternatives().some(m => if (m.kind == "literal") m.text[0] == minus else m.signed)
 }
-
-/// The methods of an array that change it, which one holding a Type is not changed by ([Reflection]).
-const mutators = ["push", "append", "pop", "insert", "remove", "reverse"]
 
 /// Whether a value of type t is a Type.
 export function isTypeValue(t: Type): bool { return t == Meta || standsFor(t) != null }

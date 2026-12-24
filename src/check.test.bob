@@ -1040,7 +1040,7 @@ test "values once unknown have types" {
 		== ""
 	assert errors("type K = \"a\" | \"b\"\nfunction f(): K | null {\n\tfor (const k of K.members) {\n\t\treturn k.value\n\t}\n\treturn null\n}")
 		== ""
-	assert errors("const ts: Type[] = (i32 | string).members\nconst us = ts") == ""
+	assert errors("function f() { const ts: Type[] = (i32 | string).members; const us = ts }") == ""
 }
 
 test "a variable is read in its own initializer only in a function literal that gives unrun, and only if it declares its type" {
@@ -2136,11 +2136,9 @@ test "an opaque member gains no signature from a caller, a predicate or a comput
 	const call = "function call[A, R](fn: (a: A) => R, a: A): R { return fn(a) }\n"
 	const end = " } }"
 	assert indexOf(errors(call + field + "call(v[x.name], 1)" + end), "cannot infer `R`") >= 0
-	const isInt = "function isInt(t: Type): bool { return t == i32 }\n"
-	const prefix = isInt + field + "if (isInt(x.type)) { const n: i32 = "
+	const isInt = "function isInt[T](): bool { return T == i32 }\n"
+	const prefix = isInt + field + "if (isInt[x.type]()) { const n: i32 = "
 	assert errors(prefix + "v[x.name] }" + end) == `${prefix.length}: expected i32, got x`
-	const computed = "function same(t: Type): Type { return t }\nfunction g() { const T = same(i32); let x: "
-	assert errors(computed + "T = 1 }") == `${computed.length}: ` + "`T` is not a type"
 	for (const part of ["params[1]", "result", "elem"]) {
 		assert indexOf(errors(field + `const xs: x.type.${part}[] = []` + end), "is not a type") >= 0
 	}
@@ -2157,8 +2155,8 @@ test "a reflected name belongs to one owner and retains the identity of its own 
 	assert errors(nested + "v[y.name] } }" + end) == `${nested.length}: expected i32, got y`
 }
 
-test "filtering preserves the owner and kind without proving a member type" {
-	const prefix = "function f[T, U](v: T, u: U) { const fs = T.fields.filter(x => x.type == i32); "
+test "aliasing preserves the owner and kind without proving a member type" {
+	const prefix = "function f[T, U](v: T, u: U) { const fs = T.fields; "
 		+ "for (const x of fs) { "
 	const end = " } }"
 	assert errors(prefix + "print(v[x.name])" + end) == ""
@@ -2170,7 +2168,7 @@ test "filtering preserves the owner and kind without proving a member type" {
 
 test "a structural descriptor can declare a signature and must name the right owner" {
 	const prefix = `type Slot[T] = { owner: typeof T, kind: "field", type: typeof i32, name: string }
-function get[T, U](v: T, u: U, f: Slot[T]): i32 { return `
+function get[T, U](v: T, u: U): i32 { const f: Slot[T] = { owner: T, kind: "field", name: "id", type: i32 }; return `
 	assert errors(prefix + "v[f.name] }") == ""
 	assert indexOf(errors(prefix + "u[f.name] }"), "cannot index") >= 0
 }
@@ -2188,120 +2186,64 @@ test "T._ reaches a Type's fields where a static shadows them, and C.m the Field
 			+ "231: `m` is not static; call it on an instance of `C`; "
 			+ "246: `B` needs type arguments here, as in `B[...].x`; 282: `Type` has no member `n`; 302: cannot assign to `m` of a type; "
 			+ "330: `_` must be followed by a member, e.g. `T._.fields`"
-	assert errors(c + "function q[T extends C](): string { return T.m.name }\nfunction v[T](): Type { return T._ }")
-		== "221: `T` has no member `m`; 263: `_` must be followed by a member, e.g. `T._.fields`"
+	assert errors(c + "function q[T extends C](): string { return T.m.name }\nfunction v[T](): void { const t = T._ }")
+		== "221: `T` has no member `m`; 266: `_` must be followed by a member, e.g. `T._.fields`"
 }
 
-test "the owner and kind restrict a reflected method independently of its signature, also from a bundle" {
-	const library = `type Method[Owner, Signature] = { type: typeof Signature, owner: typeof Owner, kind: "method" }
-export class Visitor[Owner] {
-	visit[Input, Output](method: Method[Owner, (arg: Input) => Output], input: Input): Output { trap("stub") }
-}
-export function forward[Owner, Input, Output](visitor: Visitor[Owner], method: Method[Owner, (arg: Input) => Output],
-	input: Input): Output {
-	return visitor.visit(method, input)
-}`
-	const files = ["lib.bob", library]
+test "descriptor aliases preserve owner and kind across modules and bundles" {
+	const lib = `type Get = () => string
+export type Method[Owner] = { type: typeof Get, owner: typeof Owner, kind: "method" }`
+	const files = ["lib.bob", lib]
 	const bundle = bundled(["lib.bob"], files)
-	const declarations = `import { Visitor, forward } from "./lib"
-interface Accounts { get(id: i32): string; callback: (id: i32) => string }
-interface Orders { get(id: i32): string; callback: (id: i32) => string }
-interface Extended extends Accounts {}
-const visitor = new Visitor[Accounts]()
-`
-	const valid = declarations + `const result = visitor.visit(Accounts.get, 1)
-const inherited: string = new Visitor[Extended]().visit(Extended.get, 1)`
+	const prefix = `import { Method } from "./lib"
+interface Accounts { get(): string; callback: () => string }
+interface Orders { get(): string }
+function check() { const m: Method[Accounts] = `
+	const valid = prefix + "Accounts.get }"
 	assert errors(valid, files) == ""
 	assert lowered(valid, [], bundle) == lowered(valid, files, new HashMap[string, string]())
-	for (const call of ["visitor.visit(", "visitor.visit[i32, string](", "forward(visitor, "]) {
-		const prefix = declarations + "const result = " + call
-		for (const owner of ["Orders", "Extended"]) {
-			const invalid = prefix + `${owner}.get, 1)`
-			const expected = `${prefix.length}: expected owner: typeof Accounts, got typeof ${owner}`
-			assert errors(invalid, files) == expected
-			assert startsWith(lowered(invalid, [], bundle), expected)
-		}
-		const callback = prefix + "Accounts.callback, 1)"
-		const error = `${prefix.length}: expected kind: "method", got "field"`
-		assert errors(callback, files) == error
-		assert startsWith(lowered(callback, [], bundle), error)
+	for (const [member, key] of [["Orders.get", "owner"], ["Accounts.callback", "kind"]]) {
+		const invalid = prefix + member + " }"
+		assert indexOf(errors(invalid, files), "expected " + key) >= 0
+		assert indexOf(lowered(invalid, [], bundle), "expected " + key) >= 0
 	}
 }
 
-test "a value holding a Type is static, so neither stored nor picked at run time" {
-	assert errors("export function a(): string { let t = i32; return t.name }\nclass H { t: Type = i32 }\n"
-		+ "interface I { f(t: Type): string }\nexport function b(ts: Type[]) { ts[0] = i32 }\n"
-		+ "export function c() { throw i32 }\nexport function d() { const ts: Type[] = []; ts.push(i32) }\n"
-		+ "function keep[T](x: T): T { return x }\nexport function e(): Type { return keep(i32) }")
-		== "34: `t` holds a `Type`, which exists only at compile time, so it cannot be a `let`; use `const`; 69: `t` holds a `Type`, which exists only at compile time, so it cannot be a field; "
-			+ "99: `f` holds a `Type`, which exists only at compile time, so it cannot be an interface method; 152: `ts` holds a `Type`, which exists only at compile time, so it cannot be changed; "
-			+ "188: warning: `Type` is not caught here; catch it or list it in the function's `throws`; 194: `i32` holds a `Type`, which exists only at compile time, so it cannot be thrown; "
-			+ "245: `ts` holds a `Type`, which exists only at compile time, so it cannot be changed by `push`; "
-			+ "338: a `Type` exists only at compile time, so it cannot be a type argument here"
-	assert errors("export function f(n: i32): Type { return [i32, string][n] }\n"
-		+ "export function g(n: i32): Type { return if (n > 0) i32 else string }\n"
-		+ "export function h(n: i32, ts: Type[]): Type[] { return ts.filter(t => n > 0) }")
-		== "41: `[i32, string][n]` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values; "
-			+ "101: `if (n > 0) i32 else string` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values; "
-			+ "185: `ts.filter(t => n > 0)` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values"
-	assert errors("export function f(n: i32): Type {\n\tif (n > 0) {\n\t\treturn i32\n\t}\n\treturn string\n}\n"
-		+ "export function g(n: i32): Type {\n\tswitch (n) {\n\t\tcase 1: return i32\n\t\tdefault: return string\n\t}\n}\n"
-		+ "export function h(n: i32): Type {\n\tfor (const t of [i32, string]) {\n\t\tif (n > 0) {\n\t\t\tcontinue\n\t\t}\n"
-		+ "\t\treturn t\n\t}\n\treturn bool\n}")
-		== "50: a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time; "
-			+ "139: a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time; "
-			+ "281: a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time"
+test "reflection stays local and cannot cross any function signature" {
+	for (const src of ["function f(t: Type) {}", "function f(t: Type = i32) {}", "function f(): Type { return i32 }",
+		"function f() { return [i32, string] }", "function f(x: { t: Type }) {}", "type F = (t: Type) => bool",
+		"class C { f(): Type { return i32 } }", "function f() { const g = () => i32 }",
+		"function grow(ts: Type[]): void { grow([...ts, i32]) }"]) {
+		assert indexOf(errors(src), "function parameters and results cannot hold") >= 0
+	}
+	assert indexOf(errors("const t = i32"), "must be local") >= 0
+	assert indexOf(errors("function f() { const x = i32; const g = () => x.name }"), "cannot capture") >= 0
+	assert indexOf(errors("function f() { let t = i32 }"), "cannot be a `let`") >= 0
+	assert indexOf(errors("class H { t: Type = i32 }"), "cannot be a field") >= 0
+	assert indexOf(errors("function f() { throw i32 }"), "cannot be thrown") >= 0
+	assert indexOf(errors("function id[T](x: T): T { return x }\nfunction f() { id(i32) }"), "cannot be a type argument") >= 0
+	assert indexOf(errors("interface Named { name: string }\nfunction f(): Named { return i32 }"), "cannot be used as") >= 0
 }
 
-test "a part of a value holding a Type is not changed, nor static where it may change" {
-	assert errors("function g(o: { t: Type, n: i32 }): Type {\n\tif (o.n > 0) {\n\t\treturn o.t\n\t}\n\treturn string\n}\n"
-		+ "export function b(n: i32): Type {\n\tconst o = { t: i32, n: 0 }\n\to.n = n\n\treturn g(o)\n}\n"
-		+ "export function c(o: { t: Type, xs: i32[] }): Type {\n\tif (o.xs.length > 1) {\n\t\treturn o.t\n\t}\n"
-		+ "\treturn string\n}")
-		== "155: `o` holds a `Type`, which exists only at compile time, so it cannot be changed; "
-			+ "257: a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time"
-}
-
-test "a value holding a Type is changed by no destructuring nor ++, and a static field not readonly is not static" {
-	assert errors("export function a(n: i32) {\n\tconst o = { t: i32, n: 0 }\n\tlet x = 0\n\t[o.n, x] = [n, 1]\n"
-		+ "\to.n++\n}\nclass C {\n\tstatic n = 0\n\tstatic readonly k = 1\n}\n"
-		+ "export function b(): Type {\n\tif (C.k > 0) {\n\t\treturn i32\n\t}\n\tif (C.n > 0) {\n\t\treturn i32\n\t}\n"
-		+ "\treturn string\n}")
-		== "69: `o` holds a `Type`, which exists only at compile time, so it cannot be changed; 87: `o` holds a `Type`, which exists only at compile time, so it cannot be changed; "
-			+ "222: a `Type` cannot be returned from an `if`, `switch`, loop or `try` decided at run time"
-}
-
-test "explicit type arguments of a function taking tags are static" {
-	assert errors("function read[T](tags: Type[]): string { return T.name }\n"
-		+ "export function forward[T](tags: Type[]): string { return read[T](tags) }\n"
-		+ "export function fields[T](): void { for (const f of T.fields) { read[f.type](f.tags) } }") == ""
-}
-
-test "a Type is static through a const, typeof, an unrolled for, a static if, a builtin method and a function call" {
-	assert errors("class Mark {}\nfunction has(tags: Type[], A: Type): bool {\n\tfor (const B of tags) {\n"
-		+ "\t\tif (B == A) {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n"
-		+ "export function key[T](): string {\n\tfor (const f of T.fields) {\n\t\tif (has(f.tags, Mark)) {\n"
-		+ "\t\t\treturn f.name\n\t\t}\n\t}\n\treturn \"\"\n}\n"
-		+ "export function a(x: i32 | string): string {\n\tconst t = typeof x\n\treturn t.name\n}\n"
-		+ "export function b(ts: Type[]): Type {\n\tfor (const t of ts) {\n\t\tif (t.kind == \"int\") {\n"
-		+ "\t\t\treturn t\n\t\t}\n\t}\n\treturn bool\n}\n"
-		+ "export function c[T](n: i32): Type throws string {\n\tif (n > 9) {\n\t\tthrow \"big\"\n\t}\n"
-		+ "\treturn if (T.kind == \"int\") i64 else string\n}\n"
-		+ "export function d(ts: Type[]): string[] { return ts.filter(t => t.bits > 8).map(t => t.name) }\n"
-		+ "export function e[T](): string[] { return T.fields.filter(f => f.tags.includes(Mark)).map(f => f.name) }\n"
-		+ "function once(n: i32): Type {\n\tlet i = 0\n\twhile (i < n) {\n\t\ti++\n\t}\n\treturn i32\n}\n"
-		+ "export function g(n: i32): string { return once(n).name }") == ""
-}
-
-test "a value holding a Type fits no type not holding one, and a function passed a builtin method is static" {
-	assert errors("interface Named { name: string }\nexport function a(): Named { return i32 }\n"
-		+ "export function b(n: i32, x: Named): Named { return if (n > 0) i32 else x }\n"
-		+ "export function c(n: i32, ts: Type[]): Type[] { const keep = (t: Type) => n > 0; return ts.filter(keep) }\n"
-		+ "export function d(n: i32, ts: Type[] | null): Type[] | null { return ts?.filter(t => n > 0) }\n"
-		+ "export function e(n: i32): Type | null {\n\tconst at = [i32, string].at\n\treturn at(n)\n}")
-		== "69: a `Type` exists only at compile time, so it cannot be used as `Named`; 127: a `Type` exists only at compile time, so it cannot be used as `Named`; "
-			+ "239: `ts.filter(keep)` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values; 326: `ts?.filter(t => n > 0)` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values; "
-			+ "429: `at(n)` holds a `Type`, which exists only at compile time, so it cannot depend on run-time values"
+test "reflection lists have no methods and require static indices and decisions" {
+	for (const method of ["map", "slice", "filter", "push", "at", "some"]) {
+		assert indexOf(errors(`function f[T]() { T.fields.${method}() }`), "a compile-time array has no") >= 0
+	}
+	for (const literal of ["[...ts, ...ts]", "{ ...o }"]) {
+		const src = "function f() { const ts = [i32]; const o = { t: i32 }; const more = " + literal + " }"
+		assert indexOf(errors(src), "cannot spread into compile-time data") >= 0
+	}
+	for (const index of ["n", "pick()", "T.bits + 1", "T.bits * 2", "T.bits << 1"]) {
+		const src = "function pick(): i32 { return 0 }\nfunction f[T](n: i32) { const t = [i32, string][" + index + "] }"
+		assert indexOf(errors(src), "cannot depend on run-time values") >= 0
+	}
+	assert indexOf(errors("function f(n: i32) { const t = if (n > 0) i32 else string }"), "cannot depend on") >= 0
+	assert indexOf(errors("function yes(): true { return true }\nfunction f() { const b = yes(); const t = if (b) i32 else bool }"),
+		"cannot depend on") >= 0
+	assert indexOf(errors("function f() { const d = { t: i32, run: () => 1 } }"), "cannot depend on") >= 0
+	for (const change of ["o.n = 1", "o.n++", "[o.n, x] = [1, 2]", "o.ts[0] = bool"]) {
+		assert indexOf(errors("function f() { const o = { ts: [i32], n: 0 }; let x = 0; " + change + " }"), "cannot be changed") >= 0
+	}
 }
 
 test "Cold is a function or method hint imported from std/compiler/hint, not in the prelude" {
@@ -2333,24 +2275,19 @@ test "a field's name subscripts only the known class it is of" {
 	assert indexOf(errors(c + "print(b[f.name]) } }"), "cannot index `B` with a computed name") >= 0
 }
 
-test "the type bound by a descriptor stays inside the function that binds it" {
-	const slot = "type Slot[T] = { owner: typeof T, kind: \"field\", name: string, type: Type }\n"
-	const alias = slot + "type Read[T] = (f: Slot[T]) => f.type"
-	assert indexOf(errors(alias), "a function signature cannot depend on a locally reflected type") >= 0
-	const head = slot + "function read[T](v: T, f: Slot[T])"
-	for (const body of [" { return v[f.name] }", ": f.type { return v[f.name] }", " { return [v[f.name]] }",
-		" { return () => v[f.name] }"]) {
-		assert indexOf(errors(head + body), "a function signature cannot depend on a locally reflected type") >= 0
-	}
-	assert errors(head + " { const get = () => v[f.name]; print(get()) }") == ""
+test "a descriptor or loop binding cannot escape its function" {
+	const head = "function f[T](v: T) { for (const x of T.fields) { "
+	assert indexOf(errors(head + "return v[x.name] } }"), "locally reflected type") >= 0
+	assert indexOf(errors(head + "const g = () => x.name } }"), "cannot capture") >= 0
+	assert indexOf(errors(head + "const k = x.name; const g = () => v[k] } }"), "within the function") >= 0
 }
 
 test "only fields inherit the constraint on the owner's fields" {
 	const head = "interface N extends i32 | [...i32[]] {}\nfunction f[T extends N]() { for (const M of T."
 	for (const list of ["tags", "args", "params"]) {
-		assert indexOf(errors(head + list + ") { const g = (v: M): i32 => v } }"), "expected i32, got M") >= 0
+		assert indexOf(errors(head + list + ") { const x: M = 1 } }"), "expected M") >= 0
 	}
-	assert errors(head + "fields) { const g = (v: M.type): i32 => v } }") == ""
+	assert errors(head + "fields) { const x: M.type = 1 } }") == ""
 }
 
 test "a selected readonly field stays readonly through its descriptor" {

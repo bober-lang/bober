@@ -309,10 +309,6 @@ class Emitter {
 	/// The capture counts of the module's closures' functions, by decl, and once learned which captures each one's env
 	/// holds by value.
 	private copied = new HashMap[i32, bool[]]()
-	/// Those by a closure's source and owner, for the code of another instance of it a CallRef names, which its env fits.
-	private siblings = new HashMap[i64, bool[]]()
-	/// The decls by source and owner: of a closure, its instances, sharing one env.
-	private kins = new HashMap[i64, i32[]]()
 	private callees: HashMap[i32, Callee] | null = null
 	/// With units, the key of each, the glue's first, the unit being emitted, the units by key, and those left of
 	/// what each holds of its own: its strings, C strings, thunks and callees.
@@ -495,22 +491,16 @@ class Emitter {
 		for (const d of this.src.roots.filter(d => this.keys.length > 0 || p.decls[d].code() != null)) {
 			this.base(d)
 		}
-		// which only frozen reads
-		for (const d of if (this.facts.phase == "learned") this.decls else []) {
-			const k = this.kin(d)
-			this.kins.set(k, [...this.kins.get(k) ?? [], d])
-		}
 		for (const d of this.decls) {
 			const c = p.decls[d].code()
 			if (c != null) {
 				// A closure no Closure makes, as none runs where lower or mono found it, has no env and copies nothing in.
-				const own = this.envOf(d) ?? c.captures.map(_ => false)
+				const own = this.copied.get(d) ?? c.captures.map(_ => false)
 				const frozen = if (this.facts.phase == "learned") this.frozen(c, own) else []
 				for (const i of 0 ... c.ops.length - 1) {
 					if (c.ops[i] == op.Closure) {
 						const held = c.items(c.c(i)).map(l => frozen.length > 0 && frozen[l])
 						this.copied.set(c.a(i), held)
-						this.siblings.set(this.kin(c.a(i)), held)
 					}
 				}
 			}
@@ -931,7 +921,7 @@ class Emitter {
 		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
 			capAt[caps[k]] = k
 		}
-		const copied = if (env) this.envOf(this.fnDecl)! else []
+		const copied = if (env) this.copied.get(this.fnDecl)! else []
 		const ts = if (this.p.compares) [this.ptr, this.ptr] else [this.ptr]
 		const envAt = ts.length
 		for (const k of 0 ... (if (env) caps.length else 0) - 1) {
@@ -1129,7 +1119,7 @@ class Emitter {
 			case op.Spawn: this.spawn(n)
 			case op.CallRef:
 				const xs = this.popN(n)
-				this.callRef(this.pop(), xs, c.b(i) - 1)
+				this.callRef(this.pop(), xs)
 			case op.Drop: this.stack.pop()
 			case op.Local:
 				const t = c.locals[n].type
@@ -1722,7 +1712,7 @@ class Emitter {
 		const ret = p.b(x.type)
 		const params = given ?? p.items(x.type)
 		const self = p.method(d)
-		const env = this.here.has(d) && this.envOf(d) != null
+		const env = this.here.has(d) && this.copied.get(d) != null
 		const first: IrType[] = if (env) [this.ref] else []
 		if (self) {
 			// A method takes this, as its code types it: a class instance's or array's ref, or a string; a constructor
@@ -2382,22 +2372,14 @@ class Emitter {
 		b.br(jstart)
 	}
 
-	/// Pushes the result of calling the function value f with xs: its code, or that of closure via, with its env.
-	private callRef(f: V, xs: V[], via = -1) {
+	/// Pushes the result of calling the function value f with xs.
+	private callRef(f: V, xs: V[]) {
 		const ps = this.p.items(f.t)
 		const res = this.p.b(f.t)
 		const ft = this.codeType(res, ps)
-		const code = if (via < 0) this.captured(f.v, 0, this.ptr) else this.function(via, ft)
+		const code = this.captured(f.v, 0, this.ptr)
 		const r = this.call(ft, code, [f.v, ...this.args(xs, ps)])
 		this.pushResult(this.returned(r, res), res)
-	}
-
-	/// What copied has of closure d, else of another instance of its source and owner.
-	private envOf(d: i32): bool[] | null { return this.copied.get(d) ?? this.siblings.get(this.kin(d)) }
-
-	private kin(d: i32): i64 {
-		const x = this.p.decls[d]
-		return pair(if (x.generic < 0) d else x.generic, x.owner)
 	}
 
 	/// The intrinsic name of builtin/, with the type args of env, in place; ret is its result type. An address, a u64,
@@ -4176,10 +4158,8 @@ class Emitter {
 					continue
 				}
 				for (const i of 0 ... c.ops.length - 1) {
-					// Or the code of one a CallRef names, for a closure taking or giving a Type.
-					const f = if (c.ops[i] == op.Closure) c.a(i) else if (c.ops[i] == op.CallRef) c.b(i) - 1 else -1
-					if (f >= 0) {
-						closures.set(f, true)
+					if (c.ops[i] == op.Closure) {
+						closures.set(c.a(i), true)
 					}
 				}
 				// A finally may collect after a return has stored its value where the caller's slot is, no root; nor one
@@ -4617,11 +4597,8 @@ class Emitter {
 		return if (o == op.SetLocal || o == op.Default || o == op.Each) c.a(k) else if (o == op.Catch) c.b(k) else -1
 	}
 
-	/// Whether closure decl d, or one it makes, sets its capture j: an instance of it of the same owner, so a CallRef of
-	/// it may name, too.
-	private writes(d: i32, j: i32): bool { return (this.kins.get(this.kin(d)) ?? [d]).some(e => this.wrote(e, j)) }
-
-	private wrote(d: i32, j: i32): bool {
+	/// Whether closure d or a closure it makes assigns its capture j.
+	private writes(d: i32, j: i32): bool {
 		const c = this.p.decls[d].code()!
 		const l = c.captures[j]
 		for (const k of 0 ... c.ops.length - 1) {
