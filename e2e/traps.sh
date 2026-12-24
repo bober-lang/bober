@@ -33,6 +33,6 @@ X
 if [ "$(uname)" = Linux ]; then
 	(ulimit -n 4 && ./isolate) || echo "exit $?"
 else
-	echo "isolate.bob: trap: cannot start an isolate: making the pipe that wakes its parent: No file descriptors available"
+	echo "isolate.bob: trap: cannot start an isolate: cannot create a pipe: No file descriptors available"
 	echo "exit 1"
 fi

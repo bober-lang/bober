@@ -1033,8 +1033,8 @@ static void ended(Spawn *s, int status) {
 static const char *launch(Spawn *s) {
   SpawnState *st = get_spawn_state();
   // Without one ended would treat the parent as gone. Tried again, as descriptors may have been closed since.
-  if (st->wake_fd < 0 && (st->wake_fd = bober_io_wake_fd()) < 0)
-    return "cannot start an isolate: making the pipe that wakes its parent";
+  if (st->wake_fd < 0 && bober_io_queue() < 0) return "cannot start an isolate: cannot create an event queue";
+  if (st->wake_fd < 0 && (st->wake_fd = bober_io_wake_fd()) < 0) return "cannot start an isolate: cannot create a pipe";
   pthread_mutex_lock(&st->mu);
   st->refs++, st->pending++;
   pthread_mutex_unlock(&st->mu);
@@ -1054,7 +1054,7 @@ static const char *launch(Spawn *s) {
     pthread_mutex_unlock(&st->mu);
     release_spawn_state(st);
     errno = rc;
-    return "cannot start an isolate: pthread_create";
+    return "cannot start an isolate: cannot create a thread";
   }
   return 0;
 }

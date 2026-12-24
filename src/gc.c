@@ -212,7 +212,7 @@ void bober_gc_start(void **at) {
     if (l->offset) *l->offset = lets_size, lets_size += (l->size + 15) & ~15;
   const char *e = getenv("BOBER_GC_EVERY");
   if (e && (every = bytes_in(e)) < 0)
-    fputs("gc: BOBER_GC_EVERY is not a size, as 65536, 64kb or 32mb\n", stderr), exit(1);
+    fprintf(stderr, "invalid BOBER_GC_EVERY \"%s\": use a size like 65536, 64kb or 32mb\n", e), exit(1);
   begin(0, at);
   verify = getenv("BOBER_GC_VERIFY");
   if (getenv("BOBER_GC_STATS")) atexit(stats);
