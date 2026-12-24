@@ -10,7 +10,8 @@
 //! macro expanding to string literals or to a constant expression of integer, floating or pointer type, is a `const`;
 //! an object-like macro expanding to a function's name is that function; a struct, by its tag or a typedef, is a class,
 //! and another typedef a type alias. A static function, inline in a header, is one too: the implementation gives it a
-//! symbol. A `.c` file imported from is compiled into the program.
+//! symbol. Imports from the same C file share each struct's class, including when a function signature is the only
+//! place an import uses it. A `.c` file imported from is compiled into the program.
 //!
 //! C types are bober types of fixed width: `_Bool` is `bool`, `char` and `signed char` `i8`, `short` `i16`, `int` and an
 //! enumeration `i32`, `long` and `long long` `i64`, their unsigned types the `u` ones, `float` `f32`, `double` and
@@ -61,9 +62,12 @@ import { isAlphanumeric, underscore } from "../../std/ascii"
 import { alignUp, isFinite, max } from "../../std/math"
 import { readFile } from "../../std/fs"
 import { dir, join } from "../../std/fs/path"
+import { hash } from "../../std/hash"
 import * as process from "../../std/process"
 import { sysroot } from "../target"
 import { CompileError } from "../error"
+import { Reserved, isIdentChar } from "../lex"
+import { basics } from "../type"
 import { load, nearest } from "../pkg"
 import { root, shown } from "../root"
 import { Val } from "./gen"
@@ -87,9 +91,10 @@ function readOpt(p: string): string | null {
 
 /// The declarations of names, as importer sees them with #include "header" and the include directories of
 /// includesOf, then system. A static function is declared as bober_inline_<name>, which glue defines. Throws a message for a name
-/// the header lacks or bober cannot declare.
+/// the header lacks or bober cannot declare. With structs, put each class in its own module, dependencies
+/// first, so different imports of this header share it. Boot takes a single self-contained module.
 export function bind(importer: string, header: string, names: string[], includes: string[],
-	read: (path: string) => string | null = readOpt): string {
+	read: (path: string) => string | null = readOpt, structs: [string, string][] | null = null): string {
 	const pp = new Preprocessor(importer, [], [...includesOf(importer, includes, read), system],
 		path => if (path == importer) `#include "${header}"\n` else read(path))
 	pp.fileName = shown
@@ -99,8 +104,8 @@ export function bind(importer: string, header: string, names: string[], includes
 	} catch (e: CError) {
 		throw new CompileError(e.toString())
 	}
-	const b = new Binder(p, pp)
-	for (const n of names) {
+	const b = new Binder(p, pp, structs)
+	for (const n of if (structs == null) names else []) {
 		b.name(n)
 	}
 	for (const n of names) {
@@ -110,7 +115,7 @@ export function bind(importer: string, header: string, names: string[], includes
 			throw new CompileError(`cannot import \`${n}\` from ${header}: ${e}`)
 		}
 	}
-	return b.out
+	return b.imports.join("") + b.out
 }
 
 /// Why bober cannot declare a name.
@@ -168,6 +173,8 @@ export function glue(path: string, syms: string[]): string {
 
 class Binder {
 	out = ""
+	imports: string[] = []
+	private structs: [string, string][] | null
 	private p: Parser
 	private pp: Preprocessor
 	/// The structs with a class, its name, and whether it is in out.
@@ -176,9 +183,10 @@ class Binder {
 	private done: bool[] = []
 	private funcs: string[] = []
 
-	constructor(p: Parser, pp: Preprocessor) {
+	constructor(p: Parser, pp: Preprocessor, structs: [string, string][] | null) {
 		this.p = p
 		this.pp = pp
+		this.structs = structs
 	}
 
 	/// Names the struct n declares after n.
@@ -342,7 +350,7 @@ export const ${n} = (() => {
 		this.out += `export const ${n}: ${t} = ${x}${if (float) "" else ".0"}\n`
 	}
 
-	private type(t: Type): string {
+	private type(t: Type, imports: string[] = this.imports): string {
 		if (part(t) != null) {
 			throw new Unbindable("a _Complex is not supported")
 		}
@@ -371,6 +379,9 @@ export const ${n} = (() => {
 			return `${this.type(e)}[${n}]`
 		}
 		if (t instanceof Record && t.kind == "struct" && t.fields != null) {
+			if (this.structs != null) {
+				return this.shared(t, imports, this.structs)
+			}
 			let i = this.find(t)
 			if (i < 0) {
 				this.records.push(t)
@@ -391,6 +402,33 @@ export const ${n} = (() => {
 			else `a ${t.kind}`} is not supported`)
 	}
 
+	/// Import t's class into the binding or the struct that embeds it. The parser numbers records
+	/// before any names are requested, so even two anonymous structs of identical layout stay distinct.
+	private shared(t: Record, imports: string[], structs: [string, string][]): string {
+		const prefix = `struct ${t.index} `
+		const tag = this.p.recordNames[t.index]
+		const name = if (className(tag)) tag else `C${t.index}`
+		let spec = structs.find(s => startsWith(s[0], prefix))?.[0]
+		if (spec == null) {
+			const deps: string[] = []
+			const text = this.record(t, name, deps)
+			// Different include contexts can give the same declaration different fields. Include
+			// the generated class and its embedded structs' identities in the module key.
+			const src = deps.join("") + text
+			spec = prefix + `${hash(src)}`
+			structs.push([spec, src])
+		}
+		let local = `$C${t.index}`
+		while (this.lookup(local) != null || this.pp.hasMacro(local)) {
+			local += "$"
+		}
+		const line = `import { ${name} as ${local} } from "${spec}"\n`
+		if (!imports.includes(line)) {
+			imports.push(line)
+		}
+		return local
+	}
+
 	private find(t: Record): i32 {
 		for (const i of 0 ... this.records.length - 1) {
 			if (this.records[i].fields == t.fields) {
@@ -401,7 +439,7 @@ export const ${n} = (() => {
 	}
 
 	/// A class laid out as the struct t is, which C's packing and alignment attributes may not allow.
-	private record(t: Record, name: string): string {
+	private record(t: Record, name: string, imports: string[] = this.imports): string {
 		let fields = ""
 		let off = 0
 		let align = 1
@@ -415,13 +453,27 @@ export const ${n} = (() => {
 			}
 			off += f.ty.size
 			align = max(align, f.ty.align)
-			fields += `${if (fields == "") "" else "; "}${f.name}: ${if (f.ty.kind == "struct" || f.ty.kind == "array") "..." else ""}${this.type(f.ty)}`
+			const embed = if (f.ty.kind == "struct" || f.ty.kind == "array") "..." else ""
+			fields += `${if (fields == "") "" else "; "}${f.name}: ${embed}${this.type(f.ty, imports)}`
 		}
 		if (t.size != alignUp(off, align)) {
 			throw new Unbindable("a struct with an alignment of its own is not supported")
 		}
 		return `export class ${name} { ${fields} }\n`
 	}
+}
+
+/// A C identifier that can name the class without shadowing a field's primitive type.
+function className(s: string): bool {
+	if (s == "" || s instanceof Reserved || basics.some(t => t.toString() == s)) {
+		return false
+	}
+	for (const c of s) {
+		if (!isIdentChar(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 /// s as a bober string literal.
