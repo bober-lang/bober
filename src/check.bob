@@ -3773,10 +3773,7 @@ class Checker {
 		if (p.type != null && standsFor(p.type) != null) {
 			return true
 		}
-		if (p.type?.kind == "function") {
-			return false
-		}
-		if (["token", "member", "index", "prop"].includes(p.kind) && p.type != null && !unaliased(p.type)) {
+		if (p.type != null && !staticData(p.type)) {
 			return false
 		}
 		const ps = p.parts ?? []
@@ -3785,7 +3782,8 @@ class Checker {
 			case "token": return if (p.t.kind == "ident") this.known(p) else p.t.kind != "this"
 			case "unary": return p.t.kind == "typeof" || p.t.kind == "!" && part(ps[0])
 			case "binary": return if (p.t.kind == "as" || p.t.kind == "instanceof") part(ps[0])
-				else ["==", "!=", "&&", "||", "<", ">", "<=", ">="].includes(p.t.kind) && ps.every(part)
+				else (["==", "!=", "&&", "||"].includes(p.t.kind)
+					|| ["<", ">", "<=", ">="].includes(p.t.kind) && ps[0].type!.isInt()) && ps.every(part)
 			case "index", "paren", "postfix", "array", "ifExpr": return ps.every(part)
 			case "member": return !this.changing(p) && (part(ps[0]) || holding(p) && ps[0].type?.kind == "class")
 			case "switchExpr": return part(ps[0]) && ps.slice(1, ps.length).every(c => c.parts!.every(part))
@@ -3831,6 +3829,12 @@ class Checker {
 	/// Reports p, checked, where it holds a Type but is not static ([Reflection]).
 	private checkStatic(p: Node) {
 		if (!holding(p)) { return }
+		// A type value can become a type argument through any unrolled list.
+		const of = standsFor(p.type!)
+		if (of != null && holdsType(of)) {
+			this.report(start(p), "a type holding a `Type` cannot itself be reflected")
+			return
+		}
 		// A repeated spread could double the work at each binding even if only length is read.
 		if ((p.kind == "array" || p.kind == "object") && p.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
 			this.report(start(p), "cannot spread into compile-time data; iterate over the inputs directly")
@@ -3906,13 +3910,7 @@ class Checker {
 		while (this.localTypes.length > first) {
 			this.localTypes.pop()
 		}
-		function escapes(t: Type): bool {
-			if (t.kind == "param") {
-				return local.includes(t) || (t.params ?? noTypes).some(escapes)
-			}
-			return t.parts().some(escapes)
-		}
-		if (escapes(signature)) {
+		if (dependsOnLocal(signature, local)) {
 			this.report(start(n), "a function signature cannot depend on a locally reflected type")
 		}
 	}
@@ -4618,7 +4616,7 @@ class Checker {
 		}
 		const d = b.decl
 		if (d == null && !b.isType && b.depth < this.depth && b.type != null
-			&& (holdsType(b.type) || b.type!.mentions(this.localTypes))) {
+			&& (holdsType(b.type) || dependsOnLocal(b.type!, this.localTypes))) {
 			throw this.error(t.loc, `a closure cannot capture reflection data \`${name}\`; pass a type argument instead`)
 		}
 		if (d == null && !b.isType && b.depth <= this.wall && this.locals.get(name) == b) {
@@ -4760,6 +4758,15 @@ class Checker {
 					const result = this.expr(x, null)
 					if (op == "spawn") {
 						this.crossing(x, result)
+					} else if (this.localTypes.length > 0) {
+						// The deferred call runs in a closure, even when its result hides the type arguments.
+						const callee = x.parts![0]
+						const f = if (callee.kind == "index") callee.parts![0] else callee
+						const local = (t: Type) => dependsOnLocal(t, this.localTypes)
+						if (local(callee.type!) || (f.targs ?? noTypes).some(local)
+							|| f.kind == "member" && f.parts![0].type != null && local(f.parts![0].type!)) {
+							throw this.error(start(callee), "an `async` call cannot capture a locally reflected type")
+						}
 					}
 					const errors = this.futureErrors(this.errorsOf(x.parts![0]), n.t.loc)
 					const trap = if (op == "spawn") this.prelude.get("Trap")?.type else null
@@ -4782,10 +4789,10 @@ class Checker {
 	///
 	/// ## Deferred computation
 	///
-	/// Any call may be deferred: `async f(args)` evaluates the callee and arguments, then runs the call on a new
-	/// *fiber* and yields a *future*, an `async T`, where `T` is the call's result type. `await x` suspends the current
-	/// fiber until `x` finishes, then yields its result or rethrows what it threw. Any function may suspend. A call
-	/// runs to completion whether or not its future is awaited.
+	/// An `async` call cannot capture a locally reflected type. `async f(args)` evaluates the callee and arguments,
+	/// then runs the call on a new *fiber* and yields a *future*, an `async T`, where `T` is the call's result type.
+	/// `await x` suspends the current fiber until `x` finishes, then yields its result or rethrows what it threw.
+	/// Any function may suspend. A call runs to completion whether or not its future is awaited.
 	///
 	/// The errors of evaluating the callee and arguments are the caller's at once. The call's own errors belong to
 	/// the future: `async (T throws E)` yields `T` or throws `E` at each `await`. A plain `async T` lists none.
@@ -7444,6 +7451,14 @@ function isLength(t: Type): bool {
 		&& !t.base!.alternatives().some(m => if (m.kind == "literal") m.text[0] == minus else m.signed)
 }
 
+/// A locally reflected type, including a selection such as a loop variable's element type.
+function dependsOnLocal(t: Type, local: Type[]): bool {
+	if (local.length == 0) { return false }
+	if (t.kind == "param" && local.includes(t)) { return true }
+	const parts = if (t.kind == "param") t.params ?? noTypes else t.parts()
+	return parts.some(p => dependsOnLocal(p, local))
+}
+
 /// Whether a value of type t is a Type.
 export function isTypeValue(t: Type): bool { return t == Meta || standsFor(t) != null }
 
@@ -7462,10 +7477,9 @@ function holdsType(t: Type): bool {
 	return false
 }
 
-/// Whether no alias changes a value of type t: one holding a Type, or a scalar's, a string's or a function's
-/// ([Reflection]).
-function unaliased(t: Type): bool {
-	const kinds = ["null", "bool", "int", "float", "string", "literal", "function"]
+/// Only scalars, strings and data holding a Type have a compile-time representation ([Reflection]).
+function staticData(t: Type): bool {
+	const kinds = ["null", "bool", "int", "float", "string", "literal"]
 	return holdsType(t) || t.alternatives().every(m => kinds.includes(m.kind))
 }
 
