@@ -157,8 +157,9 @@ void bober_fiber(uint64_t f) {
   if (fb.spare) n->stack = fb.spare, fb.spare = 0;
   else {
     n->stack = mmap(0, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (n->stack == MAP_FAILED) bober_trap_errno("cannot start a fiber: mmap of its stack", 0, -1);
     // The guard faults, so that a fiber that overflows its stack stops rather than writes over the one below.
-    if (n->stack == MAP_FAILED || mprotect(n->stack, GUARD, PROT_NONE)) bober_trap("out of memory", 0, -1);
+    if (mprotect(n->stack, GUARD, PROT_NONE)) bober_trap_errno("cannot start a fiber: mprotect of its stack's guard", 0, -1);
   }
   void **top = (void **)(n->stack + STACK);
 #if defined(__aarch64__)

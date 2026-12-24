@@ -145,12 +145,13 @@ _Noreturn void bober_trap(const char *what, const char *file, int32_t at) {
   exit(1);
 }
 
-/// Traps as a call of the system, which what says could not be done, failed.
-_Noreturn static void failed(const char *what) {
+_Noreturn void bober_trap_errno(const char *what, const char *file, int32_t at) {
   char s[256];
   snprintf(s, sizeof s, "%s: %s", what, strerror(errno));
-  bober_trap(s, 0, -1);
+  bober_trap(s, file, at);
 }
+
+_Noreturn static void failed(const char *what) { bober_trap_errno(what, 0, -1); }
 
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
 /// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
@@ -1028,10 +1029,12 @@ static void ended(Spawn *s, int status) {
   bober_io_isolates(-1);  // once it woke its parent
 }
 
-/// Starts an isolate on a thread of its own, counted as running till it calls ended: nonzero if it could not.
-static int launch(Spawn *s) {
+/// Starts an isolate on a thread of its own, counted as running till it calls ended: null, or what failed, by errno.
+static const char *launch(Spawn *s) {
   SpawnState *st = get_spawn_state();
-  if (st->wake_fd < 0) return -1;  // ended would treat the parent as gone
+  // Without one ended would treat the parent as gone. Tried again, as descriptors may have been closed since.
+  if (st->wake_fd < 0 && (st->wake_fd = bober_io_wake_fd()) < 0)
+    return "cannot start an isolate: making the pipe that wakes its parent";
   pthread_mutex_lock(&st->mu);
   st->refs++, st->pending++;
   pthread_mutex_unlock(&st->mu);
@@ -1050,8 +1053,10 @@ static int launch(Spawn *s) {
     st->pending--;
     pthread_mutex_unlock(&st->mu);
     release_spawn_state(st);
+    errno = rc;
+    return "cannot start an isolate: pthread_create";
   }
-  return rc;
+  return 0;
 }
 
 uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs, const char *file,
@@ -1073,7 +1078,12 @@ uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int
       s->args[i].u = v[i].u;
     }
   }
-  if (launch(s)) free_spawn(s), bober_trap("cannot start an isolate: too many threads or open files", file, at);
+  const char *what = launch(s);
+  if (what) {
+    int err = errno;
+    free_spawn(s);
+    errno = err, bober_trap_errno(what, file, at);
+  }
   return (uint64_t)(uintptr_t)s;
 }
 

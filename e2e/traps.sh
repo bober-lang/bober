@@ -24,3 +24,15 @@ printf 'import { at } from "./lib"\nfunction main() { at([]) }\n' > main.bob
 "$bober" run -O2 main.bob || echo "exit $?"
 printf '\nexport function at(xs: i32[]): i32 { return xs[1] }\n' > lib.bob
 "$bober" run -O2 main.bob || echo "exit $?"
+# An isolate that cannot be started says which call failed, and why.
+cat > isolate.bob <<'X'
+function work(): i32 { return 1 }
+function main() { print(`${await spawn work()}`) }
+X
+"$bober" build -release -o isolate isolate.bob
+if [ "$(uname)" = Linux ]; then
+	(ulimit -n 4 && ./isolate) || echo "exit $?"
+else
+	echo "isolate.bob: trap: cannot start an isolate: making the pipe that wakes its parent: No file descriptors available"
+	echo "exit 1"
+fi

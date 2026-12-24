@@ -77,6 +77,8 @@ typedef struct { uint64_t tag, bits; void *ref; } bober_union;
 
 /// Prints what and, given a file, where, and exits, or in a test fails just that test.
 _Noreturn void bober_trap(const char *what, const char *file, int32_t at);
+/// As bober_trap, of a call of the system that failed, by which what could not be done: errno says why.
+_Noreturn void bober_trap_errno(const char *what, const char *file, int32_t at);
 /// Traps as an assert that failed, with how, a string, saying how.
 _Noreturn void bober_fail(const uint8_t *how, const char *file, int32_t at);
 /// Whether this process runs the running test's next subtest, which it asks before evaluating its name: not if one of
