@@ -830,11 +830,11 @@ class Copy {
 	private stack: Slot[] = []
 	/// The args more than its immediate says that the call after takes, as a spread into a rest param gave them.
 	private spreads = 0
-	/// Per block being copied, the stack height it starts at, its result type, None for none, and whether its End may
-	/// be reached other than from the op before: if not run whenever what holds it is, as a branch taken, an element of
-	/// an unrolled for or a Block is, or by a Br copied; the op of dst opening it, and what its first branch leaves.
-	private frames: { base: i32, result: i32, reached: bool, at: i32, first: Slot | null }[] = []
-	/// Per op of dst, whether a fold took its value, so it is left out.
+	/// Per block, its initial stack height, result type, opening op and first branch's result.
+	/// A Block runs straight through unless a jump targets it. Other blocks always have an
+	/// alternate path to their End. Track a sole unconditional jump so it can fold away.
+	private frames: { base: i32, result: i32, at: i32, first: Slot | null, reached: bool, jump: i32 }[] = []
+	/// Per op of dst, whether folding removed it. A removed block still has a matching End.
 	private dead: bool[] = []
 	/// Only immutable bindings can supply types to resolve. Mutable flags can prune branches
 	/// while copying code, but never participate in type substitution.
@@ -874,11 +874,23 @@ class Copy {
 		this.block(0, n)
 		this.step(n)
 		if (this.dead.includes(true)) {
+			// Branch depths count enclosing blocks. As we discard untargeted blocks,
+			// remember the new depth of each old level, including the discarded ones.
 			const info: i32[] = []
-			this.dst.retain(i => {
-				if (!this.dead[i]) {
-					info.push(this.info[i])
+			const levels: i32[] = []
+			let depth = 0
+			const c = this.dst
+			c.retain(i => {
+				const o = c.ops[i]
+				if (op.opens[o]) {
+					levels.push(depth)
+					if (!this.dead[i]) { depth++ }
+				} else if (o == op.End && levels.length != 0) {
+					depth = levels.pop()
+				} else if (o == op.Br || o == op.BrIf || o == op.BrNull) {
+					c.setImm(i, 0, depth - 1 - levels[levels.length - 1 - c.a(i)])
 				}
+				if (!this.dead[i]) { info.push(this.info[i]) }
 				return !this.dead[i]
 			})
 			this.info = info
@@ -913,13 +925,13 @@ class Copy {
 		return left
 	}
 
-	/// Copies op i of src, which ends or splits the block being copied, none of whose ops after it runs if left: if
-	/// also no Br goes to its End, none after runs either, which an Unreachable after it tells the emitters, as they
-	/// take an End as reached; returns whether so.
+	/// Closes a branch or block. If no path reaches its End, nothing after it runs.
+	/// A retained End needs an explicit Unreachable, as emitters assume it is reached.
 	private close(i: i32, left: bool): bool throws CompileError {
-		const gone = left && !this.frames[this.frames.length - 1].reached
+		const f = this.frames[this.frames.length - 1]
+		const gone = left && !f.reached
 		this.step(i)
-		if (gone) {
+		if (gone && !this.dead[f.at]) {
 			this.emit(op.Unreachable, 0)
 		}
 		return gone
@@ -951,7 +963,7 @@ class Copy {
 			// A result holding a Type is known, none at run time.
 			const typed = holdsType(this.p, t)
 			const bt = if (typed) kind.None else t
-			this.open(op.Block, bt, bt, true)
+			this.open(op.Block, bt, bt)
 			const at = this.dst.ops.length - 1
 			if (v!.op?.op == op.True) {
 				left = this.block(i + 1, e)
@@ -963,10 +975,7 @@ class Copy {
 			// A known result stays known: one holding a Type after the Block, which runs what else the branch does;
 			// another without the Block, if nothing else in it runs.
 			const r = if (this.stack.length > this.frames[this.frames.length - 1].base) this.top() else null
-			let alone = bt != kind.None && r?.v != null
-			for (const j of at + 1 ... this.dst.ops.length - 1) {
-				alone = alone && (this.dead[j] || j == r!.at)
-			}
+			const alone = bt != kind.None && r?.v != null && this.empty(at + 1, r!.at)
 			left = this.close(last, left)
 			if (alone) {
 				this.dead[at] = true
@@ -997,7 +1006,7 @@ class Copy {
 				}
 				this.fresh(s.a(i))
 				this.store(s.a(i))
-				this.open(op.Block, kind.None, kind.None, true)
+				this.open(op.Block, kind.None)
 				left = this.close(last, this.block(i + 1, last))
 				if (left) {
 					// Out of the loop, so the elements after are not run.
@@ -1021,8 +1030,9 @@ class Copy {
 		// Unrolled loops are copied in execution order and never enter this stack.
 		if (o == op.Loop || o == op.Each) { this.loops.push(i) }
 		if (o == op.Br || o == op.BrIf || o == op.BrNull) {
-			// Its End may be reached by it.
-			this.frames[this.frames.length - 1 - a].reached = true
+			const f = this.frames[this.frames.length - 1 - a]
+			f.jump = if (!f.reached && o == op.Br && f.result == kind.None) this.dst.ops.length else -1
+			f.reached = true
 		}
 		switch (o) {
 			case op.Block, op.If:
@@ -1030,7 +1040,7 @@ class Copy {
 					this.pop()
 				}
 				const t = this.type(a)
-				this.open(o, t, t, o == op.Block)
+				this.open(o, t, t)
 			case op.Loop, op.Try: this.open(o, kind.None)
 			case op.Default: this.open(o, kind.None, this.local(a))
 			case op.Each:
@@ -1051,11 +1061,23 @@ class Copy {
 					const f = this.frames.pop()
 					const start = this.dst.ops[f.at]
 					if (start == op.Loop || start == op.Each) { this.loops.pop() }
+					// A folded break or continue may now jump to the very next instruction.
+					if (f.jump >= 0 && this.empty(f.jump + 1)) {
+						this.dead[f.jump] = true
+						f.reached = false
+					}
 					if (f.reached) { this.forgetFlags(f.at) }
 					const r = if (this.stack.length > f.base) this.top() else null
 					this.cut(f.base)
+					// A block with no result and no branch to its end is just its body.
+					if (!f.reached && f.result == kind.None) {
+						this.dead[f.at] = true
+						this.dead[this.emit(op.End)] = true
+						return
+					}
 					if (this.same(f.at, f.first, r)) {
-						for (const j of f.at ... this.dst.ops.length - 1) {
+						const end = this.emit(op.End)
+						for (const j of f.at ... end) {
 							this.dead[j] = true
 						}
 						this.emit(op.Drop)
@@ -1702,10 +1724,19 @@ class Copy {
 		return n
 	}
 
-	/// Opens a block of result type t, by op o of immediate a, taken if run whenever what holds it is.
-	private open(o: Opcode, t: i32, a: i32 = 0, taken = false) throws CompileError {
-		this.frames.push({ base: this.stack.length, result: t, reached: !taken, at: this.dst.ops.length, first: null })
+	/// Opens a block of result type t, by op o of immediate a.
+	private open(o: Opcode, t: i32, a: i32 = 0) throws CompileError {
+		this.frames.push({ base: this.stack.length, result: t, at: this.dst.ops.length, first: null,
+			reached: o != op.Block, jump: -1 })
 		this.emit(o, a)
+	}
+
+	/// Whether no op survives from start on, apart from the one at except.
+	private empty(start: i32, except = -1): bool {
+		for (const i of start ... this.dst.ops.length - 1) {
+			if (!this.dead[i] && i != except) { return false }
+		}
+		return true
 	}
 
 	/// Whether the If at op at of dst gives the same constant from both its branches, a from the first, b from the
