@@ -1262,8 +1262,6 @@ export class Binding implements Ref {
 	decl: Decl | null = null
 	/// How many functions deep it is declared, which tells a function that captures it from the one declaring it.
 	depth = 0
-	/// Whether it is a const or unrolled for's binding whose static value depends on a type param ([Reflection]).
-	generic = false
 	/// Whether it is a const or for's binding whose value is static ([Reflection]).
 	static = false
 	/// For a const of a param's kind, as `const k = T.kind`, the binding narrowing the param ([Reflection]).
@@ -2379,7 +2377,6 @@ class Checker {
 		}
 		if (init != null && b != null && n.t.kind == "const" && this.locals.level > 0) {
 			b.static = this.isStatic(init)
-			b.generic = this.dependent(init)
 			b.kindOf = this.kindOf(init)
 			if (t.isString()) {
 				b.reflected = this.memberOfBinding(init)
@@ -3297,38 +3294,15 @@ class Checker {
 		this.locals.enter()
 		let open = true
 		let reported = false
-		let i = 0
-		while (i < n.parts!.length) {
-			const p = n.parts![i]
+		for (const p of n.parts!) {
 			if (!open && !reported) {
 				this.report(start(p), "unreachable code", true)
 				reported = true
 			}
-			this.guard(n, i)
 			open = this.stmt(p) && open
-			i++
 		}
 		this.locals.leave()
 		return open
-	}
-
-	/// Makes the statements after the ith of block n its else where it is a static if ([Reflection]) without one whose
-	/// block ends in a jump, so that an instantiation taking the if compiles none of them.
-	private guard(n: Node, i: i32) {
-		const p = n.parts![i]
-		if (p.kind != "if" || i + 1 == n.parts!.length || after(p, "else") != null || !this.dependent(p.parts![0])) {
-			return
-		}
-		const body = p.parts![1].parts!
-		const last = if (body.length == 0) null else body[body.length - 1]
-		if (last == null || last.kind != "jump" || last.t.kind == "assert") {
-			return
-		}
-		const rest = new Node("block", n.parts![i + 1].t)
-		rest.parts = n.parts!.slice(i + 1, n.parts!.length)
-		p.parts!.push(new Node("token", new Tok("else", last.t.loc)))
-		p.parts!.push(rest)
-		n.parts = n.parts!.slice(0, i + 1)
 	}
 
 	/// Checks a statement, and returns whether its end is reachable. Where it fails, the names it declares fail where
@@ -3498,22 +3472,21 @@ class Checker {
 
 	/// What the bindings narrowed or assigned since mark are narrowed to now.
 	private since(mark: i32): Narrowing[] {
-		const ns: Narrowing[] = []
-		for (const u of this.undo.slice(mark, this.undo.length)) {
-			if (!u.b.isType) {
-				ns.push(new Narrowing(u.b, u.b.narrowed))
-			}
-		}
-		return ns
+		return this.undo.slice(mark, this.undo.length).map(u => new Narrowing(u.b, u.b.narrowed))
 	}
 
 	/// Narrows each binding in some of the ends of the flows that join here to what it may be at any of them.
 	private merge(ends: Narrowing[][]) {
+		// A single continuing path keeps all its facts. Only value bindings join by union.
+		if (ends.length == 1) {
+			this.narrow(ends[0])
+			return
+		}
 		const ns: Narrowing[] = []
 		for (const end of ends) {
 			for (const n of end) {
 				const d = n.b.type
-				if (d == null || ns.some(m => m.b == n.b)) {
+				if (n.b.isType || d == null || ns.some(m => m.b == n.b)) {
 					continue
 				}
 				const ts: Type[] = []
@@ -3763,30 +3736,6 @@ class Checker {
 		this.report(at, `this \`switch\` has no case for ${list}; add one, or \`default: {}\` if nothing is to be done`, true)
 	}
 
-	/// Whether p is static and its value depends on a type param ([Reflection]).
-	private dependent(p: Node): bool {
-		switch (p.kind) {
-			case "token":
-				const b = if (p.t.kind == "ident") this.find(this.text(p.t)) else null
-				return b != null && (b.generic || b.isType && b.type?.kind == "param")
-			case "unary":
-				if (p.t.kind != "typeof") {
-					return p.t.kind == "!" && this.dependent(p.parts![0])
-				}
-				// A binding's type, as guard asks before the operand is checked.
-				const x = p.parts![0]
-				const b = if (isTok(x, "ident")) this.find(this.text(x.t)) else null
-				return (b?.type ?? x.type)?.kind == "param"
-			case "member", "index", "paren": return this.dependent(p.parts![0])
-			case "binary":
-				const op = p.t.kind
-				return (op == "==" || op == "!=" || op == "&&" || op == "||")
-					&& (this.dependent(p.parts![0]) || this.dependent(p.parts![1]))
-			default: {}
-		}
-		return false
-	}
-
 	/// Whether p's value, checked, is known when compiling ([Reflection]), that of each part holding a Type taken as
 	/// known, as it is checked itself. Calls never supply compile-time data.
 	private isStatic(p: Node): bool {
@@ -3835,15 +3784,9 @@ class Checker {
 	/// Whether member p is a variable: a static field not readonly, reached through its class, or a let through its
 	/// module's namespace ([Reflection]).
 	private changing(p: Node): bool {
-		if (p.parts![1].ref instanceof Selection) {
-			return false
-		}
-		const k = this.text(p.parts![1].t)
-		const space = this.namespace(p)
-		const o = p.parts![0].type // null where its check failed
-		const s = if (o == null) null else standsFor(o)
-		return if (space != null) space.exports!.get(k)?.mutable ?? false
-			else s?.kind == "class" && (about(declarer(s!, k, true) ?? s!, k, true).decl?.mutable ?? false)
+		const ref = p.parts![1].ref
+		return if (ref instanceof Binding) ref.mutable
+			else ref instanceof Access && ref.owner != null && (ref.member.decl?.mutable ?? false)
 	}
 
 	/// Reports p, checked, where it holds a Type but is not static ([Reflection]).
@@ -3871,7 +3814,6 @@ class Checker {
 		}
 		const b = this.locals.get(this.text(pattern.t))!
 		b.static = static
-		b.generic = this.dependent(p)
 		if (!static) {
 			return
 		}
@@ -3882,7 +3824,6 @@ class Checker {
 			// additional constraints (e.g. the alternatives of a union).
 			const selected = p.kind == "member" && p.parts![1].ref instanceof Selection
 			const of = if (selected) standsFor(p.parts![0].type!) else null
-			b.generic = true
 			b.type = meta(this.freshMember(pattern, of, if (of == null) "" else this.text(p.parts![1].t)))
 			pattern.type = b.type
 		}
@@ -3896,7 +3837,6 @@ class Checker {
 			return
 		}
 		const d = this.freshMember(pattern, m.owner, m.collection)
-		b.generic = true
 		b.reflected = b
 		b.type = Type.object(members(t).map(f => if (f.name == "type") ({ ...f, type: meta(d) }) else f))
 		pattern.type = b.type
@@ -4434,7 +4374,10 @@ class Checker {
 		if (isTok(s, "ident")) {
 			return this.find(this.text(s.t))?.kindOf ?? null
 		}
-		const t = if (s.kind == "member" && this.text(s.parts![1].t) == "kind") s.parts![0].type else null
+		if (s.kind != "member" || !(s.parts![1].ref instanceof Selection) || this.text(s.parts![1].t) != "kind") {
+			return null
+		}
+		const t = s.parts![0].type
 		const p = if (t == null) null else standsFor(t)
 		return if (p?.kind == "param") this.holder(p!, true) else null
 	}
@@ -5591,25 +5534,43 @@ class Checker {
 		}
 		const s = standsFor(o)
 		const r = if (s?.kind == "param") this.refine(s!) else s
-		if (isTypeValue(o) && (view || r?.member(k, true) == null)) {
-			return this.reflection(o, r, n, assigned, view, selected)
+		const static = if (view || r == null) null else r.member(k, true)
+		// After statics and Type's own fields, C.m looks up the same instance member as c.m.
+		const describe = isTypeValue(o) && static == null
+		if (describe) {
+			const metadata = this.reflection(o, r, n, assigned, view, selected)
+			if (metadata != null) {
+				return metadata
+			}
 		}
-		const t = (if (r == null) null else r.member(k, true)) ?? o.member(k)
+		const t = static ?? (if (describe) s! else o).member(k)
 		if (t == null) {
 			throw this.error(name.loc, `\`${show(s ?? o)}\` has no member \`${k}\`${
 				if (s == null && name.kind == "string") accessor(o, assigned) else ""}`)
 		}
-		if (s != null && s.generic == null && s.params != null && s != this.host && s.member(k, true) != null) {
+		if (s != null && s.generic == null && s.params != null && (describe || s != this.host)) {
 			throw this.error(name.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...].${k}\``)
 		}
 		const c = s ?? methodsOf(o) ?? o
-		const w = declarer(c, k, s != null) ?? c
-		const a = about(w, k, s != null)
-		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
+		const w = declarer(c, k, static != null) ?? c
+		const a = about(w, k, static != null)
 		const g = w.generic ?? w
 		if (a.hidden && g != this.host && !this.testing) {
 			throw this.error(name.loc, `\`${k}\` is private to \`${show(g)}\``)
 		}
+		if (describe) {
+			const generic = isGeneric(t)
+			if (c.kind != "object" && (a.method && a.hidden || generic)) {
+				throw this.error(name.loc,
+					`\`${k}\` is a ${if (generic) "generic" else "private"} method of \`${
+						show(c)}\`, which reflection cannot access`)
+			}
+			n.ref = new Selection(k, a)
+			const record = elementOf(Meta.member("fields")!)!
+			const method = fieldOf(w, k)?.method ?? false
+			return reflectedField(record, meta(t), c, if (method) "method" else "field", readonlyMember(w, k, false))
+		}
+		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
 		if (assigned && readonlyMember(w, k, s != null) && !(own && this.fn?.builds == g)) {
 			throw this.error(name.loc, `cannot assign to \`${k}\`, which is \`readonly\``)
 		}
@@ -5631,10 +5592,8 @@ class Checker {
 		return t
 	}
 
-	/// The type of member n of o, a Type standing for r if known, where no static is known to shadow it, which the
-	/// member then is not at any instantiation either ([Reflection]): a field of Type; `T._`, the Type itself, which is
-	/// only selected from, after which only a field of Type; else the Field of r's member n.
-	private reflection(o: Type, r: Type | null, n: Node, assigned: bool, view: bool, selected: bool): Type {
+	/// A field of Type, or null where C.m may describe an instance member of C ([Reflection]).
+	private reflection(o: Type, r: Type | null, n: Node, assigned: bool, view: bool, selected: bool): Type | null {
 		const k = this.key(n.t)
 		if (assigned) {
 			throw this.error(n.t.loc, `cannot assign to \`${k}\` of a type`)
@@ -5642,41 +5601,15 @@ class Checker {
 			throw this.error(n.t.loc, "`_` must be followed by a member, e.g. `T._.fields`")
 		}
 		const qualified = view || r == null || standsFor(o)?.kind == "param"
-		n.ref = new Selection(if (qualified && k != "_") `_.${k}` else k)
 		const t = if (k == "_") o else (if (r == null) null else this.reflected(r, n.t)) ?? o.member(k)
-		const f = if (t != null || qualified) null else this.selected(r!, n)
-		if (t == null && f == null) {
+		if (t == null) {
+			if (!qualified && ["class", "interface", "object"].includes(r!.kind) && k != "constructor") {
+				return null
+			}
 			throw this.error(n.t.loc, `\`${if (view) "Type" else show(r ?? o)}\` has no member \`${k}\``)
 		}
-		return t ?? f!
-	}
-
-	/// The Field that reflection lists for member n of class, interface or object type s, not a static one, its type
-	/// and owner exactly the member's type and s, else null ([Reflection]). It is not assigned; a private one is reached
-	/// where visible, and a private or generic method, which reflection does not list, not at all.
-	private selected(s: Type, n: Node): Type | null {
-		const k = this.key(n.t)
-		const t = if (["class", "interface", "object"].includes(s.kind) && k != "constructor") s.member(k) else null
-		if (t == null) {
-			return null
-		} else if (s.generic == null && s.params != null) {
-			throw this.error(n.t.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...].${k}\``)
-		}
-		const w = declarer(s, k, false) ?? s
-		const a = about(w, k)
-		if (a.hidden && (w.generic ?? w) != this.host && !this.testing) {
-			throw this.error(n.t.loc, `\`${k}\` is private to \`${show(w.generic ?? w)}\``)
-		}
-		const generic = t.kind == "function" && t.params != null
-		if (s.kind != "object" && (a.method && a.hidden || generic)) {
-			throw this.error(n.t.loc,
-				`\`${k}\` is a ${if (generic) "generic" else "private"} method of \`${
-					show(s)}\`, which reflection cannot access`)
-		}
-		n.ref = new Selection(k, a)
-		const record = elementOf(Meta.member("fields")!)!
-		const method = fields(w).find(field => field.name == k)?.method ?? false
-		return reflectedField(record, meta(t), s, if (method) "method" else "field", readonlyMember(w, k, false))
+		n.ref = new Selection(if (qualified && k != "_") `_.${k}` else k)
+		return t
 	}
 
 	private index(o: Type, n: Node, assigned: bool): Type {
@@ -7375,7 +7308,7 @@ function named(t: Type | null): string[] {
 	}
 	switch (t.kind) {
 		case "literal", "string", "array": return named(t.methods())
-		case "param": return named(t.underlying())
+		case "param": return if (readonlyOf(t) != null) ["length"] else named(t.underlying())
 		case "union": return named(t.types?.at(0))
 		case "tuple", "fixed": return ["length"]
 		default: {}
