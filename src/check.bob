@@ -4304,16 +4304,63 @@ class Checker {
 	/// [xs[next()], ok] = parse()            // next, then parse
 	/// [i, xs[i]] = [1, 2]                   // sets xs at what i was before
 	/// ```
-	private expr(p: Node, want: Type | null): Type { return this.concrete(p, this.linked(p, want)) }
+	private expr(p: Node, want: Type | null): Type { return this.concrete(p, this.linked(p, want), want) }
 
-	/// t, the type of p, but a generic function's instantiated as one given no type args is, by the defaults of its type
-	/// params; one with a type param of no default is called or instantiated, not otherwise a value.
-	private concrete(p: Node, t: Type): Type {
-		if (t.kind == "function" && t.params != null) {
-			p.type = this.applied(t, t.params, [], p)
+	/// t, the type of p, but a generic function's instantiated by the function type it is wanted as, and for the type
+	/// params that leaves open by their defaults; one with a type param left without either is called or instantiated,
+	/// not otherwise a value.
+	private concrete(p: Node, t: Type, want: Type | null = null): Type {
+		if (isGeneric(t) && p.kind == "paren") {
+			p.type = this.concrete(p.parts![0], t, want)
+			return p.type
+		}
+		if (isGeneric(t)) {
+			p.type = this.applied(t, t.params!, [], p, this.wantedArgs(t, want))
 			return p.type
 		}
 		return t
+	}
+
+	/// Checks plain arg p as expr does, wanted as nothing, but one that is a generic function is not instantiated yet.
+	private plain(p: Node): Type {
+		if (p.kind != "paren") {
+			return this.linked(p, null)
+		}
+		const t = this.plain(p.parts![0])
+		p.type = t
+		return t
+	}
+
+	/// The type args of generic function t that the function type it is wanted as gives, null for each it leaves open:
+	/// by its params, which t's take exactly, and only for those they do not give by its result. One with a default is
+	/// given only by the params, and not where the result wants another.
+	private wantedArgs(t: Type, want: Type | null): (Type | null)[] {
+		const ps = t.params ?? noTypes
+		const fs = want?.alternatives().filter(m => m.kind == "function") ?? noTypes
+		// of several, the one t may be called as by its count of params, as unify picks a type set's
+		const count = t.types?.length ?? 0
+		const ms = if (fs.length < 2) fs
+			else fs.filter(m => t.n <= (m.types?.length ?? 0) && (m.types?.length ?? 0) <= count)
+		if (ms.length != 1) {
+			return []
+		}
+		const w = ms[0]
+		const byParams: (Type | null)[] = ps.map(_ => null)
+		const byResult: (Type | null)[] = ps.map(_ => null)
+		t.unify(returning(w, null, w.params ?? noTypes), ps, byParams)
+		if (w.base != null) {
+			t.base?.unify(w.base, ps, byResult)
+		}
+		// One still being inferred for the call this is an arg of is not known.
+		const open = unfound(this.inferring, this.inferredArgs)
+		const known = (a: Type | null) => if (a == null || a.mentions(open)) null else a
+		const targs: (Type | null)[] = []
+		for (const i of 0 ... ps.length - 1) {
+			const a = known(byParams[i])
+			const b = known(byResult[i])
+			targs.push(if (ps[i].fallback == null) a ?? b else if (b == null || a != null && a.same(b)) a else null)
+		}
+		return targs
 	}
 
 	/// Checks expression p as expr does, but as the operand of `.`, `[` or `(`, which may be a generic function.
@@ -5358,7 +5405,8 @@ class Checker {
 	/// when `T` is a type. `f(args)` calls; `...xs` spreads an array, or a string as `[...xs]` would, into the arguments
 	/// of a rest parameter or of `push` ([Arrays and tuples]). The operand of `.`, `[` or `(` shall not be
 	/// `null`; use `?.`, or `as` ([Casts]) to trap instead; `a!` is `a` cast from `T | null` to `T`. A generic function
-	/// or method is called or instantiated, not otherwise a value; no method or instantiation is assigned.
+	/// or method is called, instantiated, or used where a function type is wanted that gives its type args, not otherwise
+	/// a value; no method or instantiation is assigned.
 	///
 	/// `a?.b`, `a?.[i]` and `a?.(args)` give `null` without evaluating the rest of the chain when `a` is `null`; the
 	/// chain's type is the result's type `| null`. `a` shall not be of type `null`, which has no members.
@@ -6576,9 +6624,9 @@ class Checker {
 		return [known, []]
 	}
 
-	/// Generic g of params ps, named by at, with type args, the ones left out by their defaults, which at records, or g
-	/// if it has no params ([Generics]).
-	private applied(g: Type, ps: Type[], args: Type[], at: Node): Type {
+	/// Generic g of params ps, named by at, with type args, the ones left out as inferred, else by their defaults, which at
+	/// records, or g if it has no params ([Generics]).
+	private applied(g: Type, ps: Type[], args: Type[], at: Node, inferred: (Type | null)[] = []): Type {
 		const declared = ps.filter(p => readonlyOf(p) == null).length
 		if (args.length > declared) {
 			throw this.error(start(at), `\`${this.source(at)}\` takes ${
@@ -6592,8 +6640,9 @@ class Checker {
 		}
 		const targs: Type[] = []
 		for (const i of 0 ... ps.length - 1) {
+			const found = if (i < inferred.length) inferred[i] else null
 			const a = if (i < args.length) args[i]
-				else this.byDefault(ps, i, targs, start(at)) ?? (if (lists(g, ps[i])) Empty else null)
+				else found ?? this.byDefault(ps, i, targs, start(at)) ?? (if (lists(g, ps[i])) Empty else null)
 			if (a == null && readonlyOf(ps[i]) != null) {
 				const x = this.source(at)
 				throw this.error(start(at),
@@ -6601,7 +6650,7 @@ class Checker {
 			} else if (a == null) {
 				throw this.error(start(at), `\`${this.source(at)}\` needs a type argument for \`${show(ps[i])}\``)
 			}
-			targs.push(this.satisfying(a, ps, targs, start(at)))
+			targs.push(this.satisfying(a, ps, targs, start(at), found != null))
 		}
 		at.targs = targs
 		if (g.params != ps) {
@@ -6710,7 +6759,9 @@ class Checker {
 
 	/// The type args of generic function f that args give, else their defaults ([Generics]). Each arg is checked once,
 	/// its type kept in known: plain ones first, then those their context shapes, with what want and the others give,
-	/// then arrows, whose params the others type, then empty literals, which give nothing.
+	/// then arrows, whose params the others type, and generic functions, whose type args they give, then empty literals,
+	/// which give nothing. Of the arrows and generic functions, those whose params are typed by then come first, then the
+	/// generic functions that are values by their defaults, then the rest.
 	private infer(f: Type, args: Node[], call: Node, known: (Type | null)[], want: Type | null): Type[] {
 		const at = call.t
 		const ps = f.params ?? noTypes
@@ -6722,7 +6773,7 @@ class Checker {
 			known.push(null)
 		}
 		let wanted: (Type | null)[] = []
-		for (const phase of [0, 1, 2, 3]) {
+		for (const phase of [0, 1, 2, 3, 4, 5]) {
 			if (phase == 1 && want != null) {
 				// What the result is wanted as gives the type args the others leave open or with untyped constants in them.
 				wanted = found.map(_ => null)
@@ -6737,12 +6788,23 @@ class Checker {
 			for (const i of 0 ... args.length - 1) {
 				const a = args[i]
 				const p = element(f, i)
-				if (p == null || phaseOf(a) != phase || a.t.kind == "...") {
+				if (p == null || a.t.kind == "...") {
 					continue
 				}
-				// An arrow for a type set's param not found yet is wanted as one of the set's members.
-				const set = a.kind == "arrow" && ps.includes(p) && found[ps.indexOf(p)] == null
-				const ms = if (set) opened(p).alternatives() else if (a.kind == "arrow") p.alternatives() else [p]
+				// A generic function, found as a plain arg, waits to be instantiated.
+				const g = if (known[i] != null && isGeneric(known[i]!)) known[i] else null
+				const now = if (g == null && phaseOf(a) != 2) phaseOf(a) == phase
+					else if (g == null && known[i] != null) false
+					else if (phase == 2) typed(p, unfound(ps, found))
+					else if (phase == 3) g != null && g.params!.every(q => q.fallback != null)
+					else phase == 4
+				if (!now) {
+					continue
+				}
+				// An arrow or generic function for a type set's param not found yet is wanted as one of the set's members.
+				const shaped = a.kind == "arrow" || g != null
+				const set = shaped && ps.includes(p) && found[ps.indexOf(p)] == null
+				const ms = if (set) opened(p).alternatives() else if (shaped) p.alternatives() else [p]
 				const open = phase == 1 && (a.kind == "array" || a.kind == "object")
 				const w = if (phase == 0) null else Type.union(ms.map(m => this.partly(m, ps, found, open)))
 				const inferring = this.inferring
@@ -6752,14 +6814,18 @@ class Checker {
 				this.inferredArgs = found
 				this.inferringDeferred = call == this.deferred || f.base?.kind == "async"
 				try {
-					known[i] = this.expr(a,
-						if (w != null && (a.kind == "arrow" || a.kind == "array" || !w.mentions(ps))) w else null)
+					known[i] = if (g != null) this.concrete(a, g, w)
+						else if (phase == 0) this.plain(a)
+						else this.expr(a, if (w != null && (a.kind == "arrow" || a.kind == "array"
+							|| !w.mentions(if (open) ps else unfound(ps, found)))) w else null)
 				} finally {
 					this.inferring = inferring
 					this.inferredArgs = inferredArgs
 					this.inferringDeferred = inferringDeferred
 				}
-				p.unify(known[i]!, ps, found)
+				if (!isGeneric(known[i]!)) {
+					p.unify(known[i]!, ps, found)
+				}
 			}
 		}
 		const targs: Type[] = []
@@ -7815,10 +7881,30 @@ function literals(p: Node): bool {
 	}
 }
 
-/// The phase infer checks arg p in.
+/// Whether t is a generic function's type, not instantiated.
+function isGeneric(t: Type): bool { return t.kind == "function" && t.params != null }
+
+/// Those of type params ps not found yet, or found only with untyped constants.
+function unfound(ps: Type[], found: (Type | null)[]): Type[] {
+	const open: Type[] = []
+	for (const i of 0 ... ps.length - 1) {
+		if (found[i]?.isLoose() ?? true) {
+			open.push(ps[i])
+		}
+	}
+	return open
+}
+
+/// Whether param type p types the params of a function passed for it without type params open.
+function typed(p: Type, open: Type[]): bool {
+	return opened(p).alternatives().every(m => if (m.kind != "function") !m.mentions(open)
+		else !(m.types ?? noTypes).some(t => t.mentions(open)))
+}
+
+/// The phase infer checks arg p in, the first of those for an arrow.
 function phaseOf(p: Node): i32 {
 	return switch (p.kind) {
-		case "array", "object": if (p.parts!.length == 0) 3 else 1
+		case "array", "object": if (p.parts!.length == 0) 5 else 1
 		case "ifExpr", "switchExpr": 1
 		case "arrow": 2 // after the literals, whose types its params may take
 		case "binary": if (p.t.kind == "??" || prec(p.t.kind) > 4) 1 else 0 // arithmetic and bitwise, untyped if their operands are
