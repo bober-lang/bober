@@ -675,7 +675,8 @@ static Val member(Val o, Node *n, int bind) {
     if (s == s_bits) return I(K_I32, o.t->tk == T_PRIM && o.t->prim < K_FLT ? numbits[o.t->prim] : 0);
     if (o.t->tk == T_ARR && o.t->n >= 0 && s == s_length) return I(K_I32, o.t->n);
     if (o.t->tk == T_LIT && s == s_value) return o.t->lit;
-    if (o.t->tk == T_UNION && s == s_members) {
+    if (s == s_members && o.t->tk != T_UNION) return A(mkarr(0));
+    if (s == s_members) {
       if (!o.t->members) {
         o.t->members = mkarr(o.t->n);
         for (int i = 0; i < o.t->n; i++) o.t->members->v[i] = TY(o.t->mem[i]);
@@ -1917,6 +1918,9 @@ static void init(void) {
   builtin(mem, "memcpy", bi_memcpy);
   builtin(mem, "memcmp", bi_memcmp);
   builtin(mem, "zero", bi_intrinsic);
+  builtin(mem, "closureEq", bi_intrinsic);
+  builtin(mem, "closureId", bi_intrinsic);
+  builtin(mem, "closureOf", bi_intrinsic);
   builtin(mem, "load", bi_load);
   builtin(mem, "trap", bi_trap);
   hash = alloc(sizeof(Mod));
