@@ -951,7 +951,7 @@ class Gen {
 	captures: i32[] = []
 	private captured = new HashMap[i32, i32]()
 	/// The locals here that closures capture.
-	private shared: i32[] = []
+	private capturedHere: i32[] = []
 	/// The params' locals.
 	private paramLocals: i32[] = []
 	/// The Of of each type param a local holds, by its checker id.
@@ -1081,7 +1081,7 @@ class Gen {
 		}
 		this.op(op.End)
 		const c = this.code
-		c.retain(i => c.ops[i] != op.Fresh || this.shared.includes(c.a(i)))
+		c.retain(i => c.ops[i] != op.Fresh || this.capturedHere.includes(c.a(i)))
 		return c
 	}
 
@@ -1093,7 +1093,7 @@ class Gen {
 		}
 		const o = this.outer!
 		const x = o.code.locals[at]
-		const c = this.code.local(x.name, retarget(this.prog, x.type, l => this.capture(l)), x.mods)
+		const c = this.code.local(x.name, retarget(this.prog, x.type, l => this.capture(l)), x.mods & ~decl.Shared)
 		this.captured.set(at, c)
 		this.captures.push(at)
 		this.code.captures.push(c)
@@ -1347,11 +1347,11 @@ class Gen {
 	private whileStmt(p: Node) {
 		const c = p.parts!.length == 4
 		const cond = p.parts![if (c) 1 else 0]
-		const from = this.code.locals.length
+		const from = this.code.ops.length
 		if (c) {
 			this.stmt(p.parts![0])
 		}
-		const to = this.code.locals.length
+		const to = this.code.ops.length
 		const exit = this.open(op.Block, kind.None)
 		const loop = this.open(op.Loop)
 		if (!isTok(cond, "true")) {
@@ -1362,8 +1362,13 @@ class Gen {
 		this.loop(p.parts![p.parts!.length - 1], exit, if (c) this.open(op.Block, kind.None) else loop)
 		if (c) {
 			this.op(op.End)
-			for (const l of from ... to - 1) {
-				if ((this.code.locals[l].mods & decl.Readonly) != 0) {
+			// A named Fresh declares a binding. The initializer may also allocate temporaries
+			// and capture outer locals, which keep their identity across iterations.
+			for (const i of from ... to - 1) {
+				if (this.code.ops[i] != op.Fresh) { continue }
+				const l = this.code.a(i)
+				const x = this.code.locals[l]
+				if (x.name == 0 || (x.mods & decl.Readonly) != 0) {
 					continue
 				}
 				this.op(op.Local, l)
@@ -1377,10 +1382,9 @@ class Gen {
 		this.op(op.End)
 	}
 
-	/// for over a range, its increment tested against one past its last value, which wraps to the least past the
-	/// greatest: an early exit LLVM vectorizes; a `for (const x of …)` over a tuple or what eached says, an Each of a
-	/// Readonly local, which mono unrolls where it knows the elements; over an Iterator, or the one an Iterable's iter()
-	/// gives, by the calls Iteration records; else over the elements by index ([for]).
+	/// A range stops one past its last value, wrapping past the greatest, so LLVM can vectorize the loop.
+	/// Use Each for tuples and for const bindings over arrays that eached recognizes. Mono unrolls it
+	/// when it knows the elements. Iterators use the calls Iteration records. Other loops use indices ([for]).
 	private forStmt(p: Node) {
 		const pattern = p.parts![1]
 		const over = p.parts![2]
@@ -1433,7 +1437,7 @@ class Gen {
 				throw this.fail(pattern, "destructuring in a `for` over a tuple is not supported; destructure in the body")
 			}
 			this.expr(over)
-			const l = this.local(this.text(pattern), this.ty(pattern.type!), decl.Readonly, pattern.ref as Binding)
+			const l = this.local(this.text(pattern), this.ty(pattern.type!), if (ro) decl.Readonly else 0, pattern.ref as Binding)
 			const held = standsFor(pattern.type!)
 			if (held?.kind == "param") {
 				this.holds.set(held!.id, this.prog.type(kind.Of, l))
@@ -2109,7 +2113,7 @@ class Gen {
 	/// Where assignment target p is, with its object and index pushed, or if saved kept in temps for parts to push,
 	/// each marked Kept; of a target of destructuring n, if given.
 	private place(p: Node, saved: bool, n: Node | null = null): Place {
-		const l = if (p.kind == "token") this.localOf(p) else null
+		const l = if (p.kind == "token") this.localOf(p, true) else null
 		if (l != null) {
 			const at = new Place(op.Local, op.SetLocal, l)
 			at.type = this.code.locals[l].type
@@ -2524,16 +2528,27 @@ class Gen {
 	}
 
 	/// The local name p names, captured from the code around if it is one of its locals, or null.
-	private localOf(p: Node): i32 | null { return if (p.ref instanceof Binding) this.find(p.ref) else null }
+	private localOf(p: Node, write = false): i32 | null {
+		return if (p.ref instanceof Binding) this.find(p.ref, write) else null
+	}
 
 	/// The local of binding b, captured from the code around if it is one of its locals, or null.
-	private find(b: Binding): i32 | null {
+	private find(b: Binding, write = false): i32 | null {
 		const l = this.slots.get(b)
-		if (l != null || this.outer == null) {
+		const outer = this.outer
+		if (l != null || outer == null) {
 			return l
 		}
-		const at = this.outer.find(b)
-		return if (at == null) null else this.capture(at)
+		const at = outer.find(b, write)
+		if (at == null) { return null }
+		const here = this.capture(at)
+		// Record the write along the capture chain. Lowering may introduce a function boundary
+		// even for a source-local assignment, for example when it outlines a long block.
+		if (write) {
+			outer.code.locals[at].mods |= decl.Shared
+			this.code.locals[here].mods |= decl.Shared
+		}
+		return here
 	}
 
 	/// The decl of the top-level declaration or static member p names, if it names one.
@@ -3146,7 +3161,7 @@ class Gen {
 		this.prog.decls[d].type = this.u.fn(t, null, g)
 		this.prog.decls[d].held = g.end()
 		this.op(op.Closure, d, this.u.list(this.typeParams, false, this), this.code.list(g.captures))
-		this.shared.append(g.captures)
+		this.capturedHere.append(g.captures)
 	}
 
 	private deferred(call: Node) {

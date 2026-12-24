@@ -2,7 +2,7 @@
 //! owners' type params; Copy copies a decl's code for one, substituting the env and folding what it knows.
 
 import { bits, fromBits } from "../builtin/math"
-import { endsWith, startsWith } from "../std/algo"
+import { endsWith, lowerBound, startsWith } from "../std/algo"
 import { isDigit, minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
 import { parseFloat } from "../std/float"
@@ -810,6 +810,9 @@ function literals(p: Program, t: i32): bool {
 /// may leave that out, folding or fusing it, else -1.
 type Slot = { t: i32, v: Known | null, at: i32 }
 
+/// A known store to a mutable boolean, at an op of dst, inside depth run-time loops.
+type Flag = { local: i32, at: i32, depth: i32, value: Known }
+
 /// Copies one decl's code for an instance: substitutes its env, folds what it knows, keeps the branch each If it
 /// knows takes and repeats the body of each Each over a known array per element, and types the operand stack, so
 /// that each call names its instance and info says what writing the code out needs.
@@ -833,12 +836,14 @@ class Copy {
 	private frames: { base: i32, result: i32, reached: bool, at: i32, first: Slot | null }[] = []
 	/// Per op of dst, whether a fold took its value, so it is left out.
 	private dead: bool[] = []
-	/// Per local of src, what it holds if known.
+	/// Only immutable bindings can supply types to resolve. Mutable flags can prune branches
+	/// while copying code, but never participate in type substitution.
 	private values: (Known | null)[] = []
-	/// Mutable booleans with a known last store on the current straight-line path. A closure
-	/// may change a captured local through a call, so skip this optimization in shared frames.
-	private flags: { local: i32, at: i32 }[] = []
-	private shared: bool
+	private flags: (Flag | null)[] = []
+	private stores: Flag[] = []
+	/// The open run-time loops, by op of src, and the SetLocal positions by local, indexed on demand.
+	private loops: i32[] = []
+	private writes: i32[][] = []
 	/// Per local of src, whether its type depends on what locals hold, so that it has a local of dst per type it takes.
 	private vary: bool[] = []
 	/// Per pair(local of src, type), its local of dst.
@@ -853,7 +858,6 @@ class Copy {
 		const d = source(p, k)
 		this.src = p.decls[d].code()!
 		this.values = this.src.locals.map(_ => null)
-		this.shared = this.src.captures.length != 0 || this.src.ops.includes(op.Closure)
 		// Slots retain their indices. A reflected local has no run-time value, and a
 		// local whose type varies gets a separate slot per type during unrolling.
 		for (const x of this.src.locals) {
@@ -992,7 +996,7 @@ class Copy {
 					this.known(xs[j])
 				}
 				this.fresh(s.a(i))
-				this.store(s.a(i), true)
+				this.store(s.a(i))
 				this.open(op.Block, kind.None, kind.None, true)
 				left = this.close(last, this.block(i + 1, last))
 				if (left) {
@@ -1014,9 +1018,8 @@ class Copy {
 		const b = s.b(i)
 		this.dst.at = s.pos[i]
 		this.ins.pos = s.pos[i]
-		// A run-time loop may re-enter with different values. Folded loops and branches
-		// are copied in execution order and do not pass through here.
-		if (o == op.Loop || o == op.Each) { this.forgetFlags(0) }
+		// Unrolled loops are copied in execution order and never enter this stack.
+		if (o == op.Loop || o == op.Each) { this.loops.push(i) }
 		if (o == op.Br || o == op.BrIf || o == op.BrNull) {
 			// Its End may be reached by it.
 			this.frames[this.frames.length - 1 - a].reached = true
@@ -1046,6 +1049,8 @@ class Copy {
 			case op.End:
 				if (this.frames.length > 0) {
 					const f = this.frames.pop()
+					const start = this.dst.ops[f.at]
+					if (start == op.Loop || start == op.Each) { this.loops.pop() }
 					if (f.reached) { this.forgetFlags(f.at) }
 					const r = if (this.stack.length > f.base) this.top() else null
 					this.cut(f.base)
@@ -1079,7 +1084,7 @@ class Copy {
 				this.plain(o, n + 1, p.b(f.t), n)
 			case op.Drop: this.unused()
 			case op.Local:
-				const v = this.values[a]
+				const v = this.values[a] ?? this.flag(a)
 				if (v != null) {
 					this.known(v, this.type(s.locals[a].type))
 				} else {
@@ -1087,7 +1092,7 @@ class Copy {
 					this.emit(o, l)
 					this.push(this.dst.locals[l].type)
 				}
-			case op.SetLocal: this.store(a, (s.locals[a].mods & decl.Readonly) != 0)
+			case op.SetLocal: this.store(a)
 			case op.Fresh: this.fresh(a)
 			case op.Uses: this.emit(o, a)
 			case op.Global, op.SetGlobal:
@@ -1261,9 +1266,11 @@ class Copy {
 
 	/// Stores the value on top in local l: one known, if l is Readonly, also as what l holds, and only that if no op
 	/// makes it.
-	private store(l: i32, readonly: bool) throws CompileError {
+	private store(l: i32) throws CompileError {
+		const x = this.src.locals[l]
+		const readonly = (x.mods & decl.Readonly) != 0
 		const v = this.top().v
-		if (readonly && v != null && (v.op == null || holdsType(this.p, this.src.locals[l].type))) {
+		if (readonly && v != null && (v.op == null || holdsType(this.p, x.type))) {
 			this.hold(l, this.take())
 			return
 		}
@@ -1271,17 +1278,45 @@ class Copy {
 		this.emit(op.SetLocal, this.local(l))
 		if (readonly) {
 			this.hold(l, v)
-		} else if (!this.shared && this.src.locals[l].type == kind.Bool) {
-			if (v != null) { this.flags.push({ local: l, at: this.dst.ops.length - 1 }) }
-			this.values[l] = v
+		} else if (x.type == kind.Bool && (x.mods & decl.Shared) == 0) {
+			if (v != null) {
+				if (this.flags.length == 0) { this.flags = new (Flag | null)[](this.src.locals.length) }
+				const f = { local: l, at: this.dst.ops.length - 1, depth: this.loops.length, value: v }
+				this.stores.push(f)
+				this.flags[l] = f
+			} else if (this.flags.length != 0) {
+				this.flags[l] = null
+			}
 		}
+	}
+
+	/// A flag set outside a run-time loop keeps its value inside only if the loop cannot
+	/// change it before the next iteration. The outermost loop entered since the store
+	/// contains all the others. Index stores once so nested loops never rescan their bodies.
+	private flag(l: i32): Known | null {
+		const f = this.flags.at(l)
+		if (f == null) { return null }
+		if (f.depth < this.loops.length) {
+			const s = this.src
+			if (this.writes.length == 0) {
+				this.writes = s.locals.map(_ => [])
+				for (const i of 0 ... s.ops.length - 1) {
+					if (s.ops[i] == op.SetLocal && s.locals[s.a(i)].type == kind.Bool) { this.writes[s.a(i)].push(i) }
+				}
+			}
+			const loop = this.loops[f.depth]
+			const xs = this.writes[l]
+			const i = lowerBound(xs, loop) as i32
+			if (i < xs.length && xs[i] < s.next(loop)) { return null }
+		}
+		return f.value
 	}
 
 	/// Another path can reach this point without the stores since at. Forget only
 	/// those flags. Each store is recorded and discarded at most once.
 	private forgetFlags(at: i32) {
-		while (this.flags.length != 0 && this.flags[this.flags.length - 1].at >= at) {
-			this.values[this.flags.pop().local] = null
+		while (this.stores.length != 0 && this.stores[this.stores.length - 1].at >= at) {
+			this.flags[this.stores.pop().local] = null
 		}
 	}
 
