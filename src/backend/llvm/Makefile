@@ -22,12 +22,12 @@ $(src)/fetched:
 	mkdir -p $(src) && curl -fsSL $(llvm) | tar xz -C $(src) --strip-components=1
 	touch $@
 
-# Of the builtins those of arm64's and x86-64's Linux but the ones of 16-bit floats, which bobcc has not, of arm64's SME
-# and pointer authentication, which src/rt.c has no use for, and C11's atomics as functions, which clang's leave out too.
+# Of the builtins those of arm64's and x86-64's Linux but the ones of arm64's SME and pointer authentication, which
+# src/rt.c has no use for, and C11's atomics as functions, which clang's leave out too.
 $(sysroot)/src: Makefile libunwind.patch | $(src)/fetched
 	rm -rf $@ $@.tmp && mkdir -p $@.tmp/builtins $@.tmp/libunwind
 	cd $(src)/compiler-rt/lib/builtins && cp -R *.c *.h *.inc aarch64 cpu_model i386 x86_64 $@.tmp/builtins
-	cd $@.tmp/builtins && rm -r *[hb]f*2.c atomic*.c crt*.c fp_mode.c aarch64/*sme* aarch64/emupac.cpp cpu_model/riscv* \
+	cd $@.tmp/builtins && rm -r atomic*.c crt*.c fp_mode.c aarch64/*sme* aarch64/emupac.cpp cpu_model/riscv* \
 		aarch64/chkstk.S x86_64/chkstk.S i386/*.S
 	cp -R $(src)/libunwind/include $(src)/libunwind/src $@.tmp/libunwind
 	patch -s -p1 -d $@.tmp/libunwind/src < libunwind.patch
