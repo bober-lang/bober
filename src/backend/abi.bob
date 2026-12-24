@@ -2,7 +2,7 @@
 //! front end. bobcc compiles C with it; bober's own emitter is meant to share it.
 
 import { Backend, Block, Type as Held, Value } from "./backend"
-import { Arr, Char, Double, Fn, Ptr, Record, Type, ULong, Void, isInt, isUnsigned, part, promote } from "../c/type"
+import { Arr, Char, Double, Fn, Format, Ptr, Record, Type, ULong, Void, format, isInt, isUnsigned, part, promote } from "../c/type"
 import { alignUp, max, min } from "../../std/math"
 import { arch, target } from "../target"
 
@@ -27,20 +27,26 @@ export function held(b: Backend, t: Type): Held {
 		case "void": b.void()
 		case "bool": b.int(8)
 		case "int": b.int((t.size * 8) as u32)
-		case "float": float(b, t.size)
+		case "float": float(b, format(t)!)
 		case "ptr", "func": b.ptr()
 		default: b.array(b.int(8), t.size as u64)
 	}
 }
 
-/// The float of size bytes, a long double's 16 being x86's 80-bit extended float on x86-64, IEEE's quad on arm64.
-function float(b: Backend, size: i32): Held {
-	return if (size == 4) b.f32() else if (size == 8) b.f64() else if (arch == "x86_64") b.f80() else b.f128()
+function float(b: Backend, f: Format): Held {
+	return switch (f) {
+		case "bfloat": b.bf16()
+		case "half": b.f16()
+		case "single": b.f32()
+		case "double": b.f64()
+		case "extended": b.f80()
+		default: b.f128()
+	}
 }
 
 /// The type an aggregate crosses a call as, in registers, or 0 when it goes through memory. On x86-64, as
-/// System V has it, each eightbyte is a float or a double if it holds floats alone, else an integer, and an
-/// empty aggregate is an empty struct, which takes no register. A long double alone returns in st(0).
+/// System V has it, each eightbyte is a float of its size if it holds floats alone, a __float128 both, else an integer, and
+/// an empty aggregate is an empty struct, which takes no register. A long double alone returns in st(0).
 /// On arm64, an array of its floats if it is made of at most four of one float type, else one or two i64
 /// up to 16 bytes, or an i128 if 16-aligned.
 function coerce(b: Backend, t: Type): Held {
@@ -55,13 +61,20 @@ function coerce(b: Backend, t: Type): Held {
 		const parts: Held[] = []
 		for (const k of 0 ... classes.length - 1) {
 			const n = min(8, t.size - 8 * k)
-			parts.push(if (classes[k] == "int") b.int((n * 8) as u32) else if (n > 4) b.f64() else b.f32())
+			if (classes[k] == "sseup") {
+				parts[k - 1] = b.f128()
+			} else {
+				parts.push(if (classes[k] == "int") b.int((n * 8) as u32)
+					else if (n > 4) b.f64()
+					else if (n > 2) b.f32()
+					else b.f16())
+			}
 		}
 		return if (parts.length == 1) parts[0] else if (parts.length > 0 || t.size == 0) b.struct(parts) else 0
 	}
-	const [size, n] = floats(t)
-	if (size > 0 && n <= 4) {
-		return b.array(float(b, size), n as u64)
+	const [e, n] = floats(t)
+	if (e != null && n <= 4) {
+		return b.array(float(b, format(e)!), n as u64)
 	}
 	return if (t.size > 16) 0
 		else if (t.align == 16) b.int(128)
@@ -75,8 +88,8 @@ function inMemory(t: Type): bool {
 	if (arch == "x86_64") {
 		return t instanceof Record && t.size > 0 && eightbytes(t).length == 0 && !inX87(t)
 	}
-	const [size, n] = floats(t)
-	return t instanceof Record && !(size > 0 && n <= 4) && t.size > 16
+	const [e, n] = floats(t)
+	return t instanceof Record && !(e != null && n <= 4) && t.size > 16
 }
 
 /// For each parameter of ft, whether it goes through memory; on x86-64 also an aggregate that would go in
@@ -101,16 +114,12 @@ function inMemoryParams(ft: Fn): bool[] {
 	return memory
 }
 
-/// The general and float registers an x86-64 argument takes, one for each of its eightbytes.
+/// The general and float registers an x86-64 argument takes, one for each of its eightbytes but the upper of a __float128.
 function registers(classes: Eightbyte[]): [i32, i32] {
-	let n = 0
-	for (const c of classes) {
-		n += if (c == "int") 1 else 0
-	}
-	return [n, classes.length - n]
+	return [classes.filter(c => c == "int").length, classes.filter(c => c == "sse").length]
 }
 
-type Eightbyte = "empty" | "int" | "sse" | "x87" | "x87up" | "memory"
+type Eightbyte = "empty" | "int" | "sse" | "sseup" | "x87" | "x87up" | "memory"
 
 /// An X87/X87UP pair returns in st(0) but goes on the stack as an argument, even a variadic one.
 function argumentBytes(t: Type): Eightbyte[] {
@@ -119,7 +128,10 @@ function argumentBytes(t: Type): Eightbyte[] {
 }
 
 /// Whether t is x86-64's long double _Complex, which returns in st(0) and st(1), but as an argument goes on the stack.
-function inX87(t: Type): bool { return part(t) != null && t.size == 32 }
+function inX87(t: Type): bool {
+	const p = part(t)
+	return p != null && format(p) == "extended"
+}
 
 /// The register classes of t on System V x86-64, none if it goes in memory.
 function eightbytes(t: Type): Eightbyte[] {
@@ -133,7 +145,8 @@ function eightbytes(t: Type): Eightbyte[] {
 	return if (t.size <= 8) [lo] else [lo, hi]
 }
 
-/// Merges overlapping members of one eightbyte. INTEGER overrides even X87, but SSE and X87 cannot mix.
+/// Merges overlapping members of one eightbyte. INTEGER overrides even X87, but SSE and X87 cannot mix. The
+/// upper half of a __float128 beside another float is an SSE of its own.
 function merge(a: Eightbyte, b: Eightbyte): Eightbyte {
 	if (a == b || b == "empty") {
 		return a
@@ -144,7 +157,8 @@ function merge(a: Eightbyte, b: Eightbyte): Eightbyte {
 	if (a == "memory" || b == "memory") {
 		return "memory"
 	}
-	return if (a == "int" || b == "int") "int" else "memory"
+	const sse = (c: Eightbyte) => c == "sse" || c == "sseup"
+	return if (a == "int" || b == "int") "int" else if (sse(a) && sse(b)) "sse" else "memory"
 }
 
 /// The eightbytes occupied by a scalar or bitfield, counting bits from the start of the aggregate.
@@ -177,8 +191,10 @@ function classify(t: Type, off: i32): [Eightbyte, Eightbyte] {
 			lo = merge(lo, a)
 			hi = merge(hi, b)
 		}
-	} else if (t.kind == "float" && t.size == 16) {
+	} else if (format(t) == "extended") {
 		return ["x87", "x87up"]
+	} else if (format(t) == "quad") {
+		return ["sse", "sseup"]
 	} else {
 		return occupied(if (t.kind == "float") "sse" else "int", off * 8, t.size * 8)
 	}
@@ -186,7 +202,8 @@ function classify(t: Type, off: i32): [Eightbyte, Eightbyte] {
 	if (hi == "memory" || (lo == "x87") != (hi == "x87up")) {
 		return ["memory", "memory"]
 	}
-	return [lo, hi]
+	// Likewise the lower half of a __float128.
+	return [lo, if (hi == "sseup" && lo != "sse") "sse" else hi]
 }
 
 /// The attribute extending a parameter or result narrower than 32 bits, else "".
@@ -339,7 +356,7 @@ export function vaArg(b: Backend, f: Frame, list: Value, t: Type): Value {
 	return if (indirect) b.load(b.ptr(), p, false) else p
 }
 
-/// An aggregate, __int128 or long double from the x86-64 va_list at list: its eightbytes from the general and float
+/// An aggregate, __int128, long double or __float128 from the x86-64 va_list at list: its eightbytes from the general and float
 /// registers saved at reg_save_area if enough of each are left, else all of it from the stack, aligned.
 function vaAggregate(b: Backend, f: Frame, list: Value, t: Type): Value {
 	const byte = b.int(8)
@@ -360,9 +377,11 @@ function vaAggregate(b: Backend, f: Frame, list: Value, t: Type): Value {
 	b.at(regs)
 	const save = b.load(b.ptr(), at(16), false)
 	for (const k of 0 ... classes.length - 1) {
-		const c = if (classes[k] != "int") 1 else 0
+		if (classes[k] == "sseup") { continue }
+		const c = if (classes[k] == "sse") 1 else 0
+		const n = if (classes.at(k + 1) == "sseup") 16 else min(8, t.size - 8 * k)
 		const dst = b.gep(byte, tmp, [b.constInt(int64, 8 * k)])
-		b.copy(dst, b.gep(byte, save, [b.cast("zext", offsets[c], int64)]), min(8, t.size - 8 * k))
+		b.copy(dst, b.gep(byte, save, [b.cast("zext", offsets[c], int64)]), n)
 		offsets[c] = b.binary("add", offsets[c], b.constInt(int32, 8 + 8 * c))
 	}
 	b.store(offsets[0], at(0), false)
@@ -417,8 +436,9 @@ function vaRegisters(b: Backend, f: Frame, list: Value, t: Type): Value {
 	const int32 = b.int(32)
 	const int64 = b.int(64)
 	const at = (off: i64) => b.gep(byte, list, [b.constInt(int64, off)])
-	const [size, n] = floats(t)
-	const fp = size > 0 && n <= 4
+	const [e, n] = floats(t)
+	const size = e?.size ?? 0
+	const fp = e != null && n <= 4
 	const indirect = inMemory(t)
 	const bytes = if (indirect) 8 else alignUp(t.size, 8)
 	const offset = at(if (fp) 28 else 24)
@@ -462,29 +482,36 @@ function vaRegisters(b: Backend, f: Frame, list: Value, t: Type): Value {
 }
 
 /// The default argument promotions (C11 6.5.2.2).
-export function promoteArg(t: Type): Type { return if (t.kind == "float" && t.size == 4) Double else promote(t) }
+export function promoteArg(t: Type): Type { return if (format(t) == "single") Double else promote(t) }
 
-/// The size of t's float members and their count, if all are floats of one size; else size 0.
-function floats(t: Type): [i32, i32] {
+/// How a call passes a variadic argument that promotes to a t: as itself, but a _Float16 or __bf16 as a double where
+/// the list is of 8-byte slots, as clang's optimized code has it. Its -O0 stores the 2 bytes and cannot call that.
+export function variadicArg(t: Type): Type {
+	return if (arch != "x86_64" && !aapcs && t.kind == "float" && t.size == 2) Double else t
+}
+
+/// The first of t's float members and their count, if all are floats of its size, in a union those of the largest member,
+/// which are to fill it; else null.
+function floats(t: Type): [Type | null, i32] {
 	if (t.kind == "float") {
-		return [t.size, 1]
+		return [t, 1]
 	}
 	if (t instanceof Arr) {
-		const [size, n] = floats(t.base)
-		return [size, n * (t.len ?? 0)]
+		const [e, n] = floats(t.base)
+		return [e, n * (t.len ?? 0)]
 	}
-	if (!(t instanceof Record) || t.kind == "union" || t.fields == null) {
-		return [0, 0]
+	if (!(t instanceof Record)) {
+		return [null, 0]
 	}
-	let size = 0
+	let first: Type | null = null
 	let n = 0
-	for (const f of t.fields) {
-		const [s, k] = floats(f.ty)
-		if (s == 0 || size != 0 && s != size || f.width >= 0) {
-			return [0, 0]
+	for (const f of t.fields ?? []) {
+		const [e, k] = floats(f.ty)
+		if (e == null || first != null && e.size != first.size || f.width >= 0) {
+			return [null, 0]
 		}
-		size = s
-		n += k
+		first = first ?? e
+		n = if (t.kind == "union") max(n, k) else n + k
 	}
-	return [size, n]
+	return if (first != null && first.size * n == t.size) [first, n] else [null, 0]
 }

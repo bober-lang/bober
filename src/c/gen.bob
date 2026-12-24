@@ -5,7 +5,8 @@ import * as abi from "../backend/abi"
 import { arch, target as system } from "../target"
 import { Backend, Binary, Block, Cast, Cmp, FCmp, memory, Type as Held, Operand, Rmw, Unary, Value } from "../backend/backend"
 import { ampersand, isDigit, plus, zero } from "../../std/ascii"
-import { max } from "../../std/math"
+import { compose } from "../../std/float"
+import { abs, copysign, ilogb, inf, isFinite, max, rint } from "../../std/math"
 import { trim } from "../../std/string"
 import { Numeric } from "../../std/types"
 import * from "./type"
@@ -35,6 +36,9 @@ export class Val {
 	caution: string | null = null
 	/// The real and imaginary part of a _Complex rvalue, which is in no memory until its address is taken.
 	parts: [Val, Val] | null = null
+	/// Of a value computed in a wider type (computed), that one before rounding, for arithmetic on it to go on with; else
+	/// null. A cast, an assignment, a comma and a statement expression round, as clang has it.
+	wide: Val | null = null
 	/// The bitfield an lvalue is.
 	bit: Field | null = null
 	/// The register an asm statement has the variable in, of register long x __asm__("x0"); "" for any.
@@ -54,11 +58,27 @@ export function int(n: i64, t: Type): Val {
 	return v
 }
 
+/// The float constant x, rounded to t.
 export function float(x: f64, t: Type): Val {
 	const v = new Val(t, 0)
 	v.known = "float"
-	v.x = if (t.size == 4) (x as f32) as f64 else x
+	v.x = switch (format(t)) {
+		case "bfloat": nearest(x, 8, 127)
+		case "half": nearest(x, 11, 15)
+		case "single": (x as f32) as f64
+		default: x
+	}
 	return v
+}
+
+/// The float of so many bits of precision and exponents up to emax nearest x, of two the even one.
+function nearest(x: f64, bits: i32, emax: i32): f64 {
+	if (x == 0.0 || !isFinite(x)) {
+		return x
+	}
+	const unit = compose(1, max(ilogb(x), 1 - emax) - bits + 1)
+	const y = rint(x / unit) * unit
+	return if (abs(y) >= compose(1, emax + 1)) copysign(inf, x) else y
 }
 
 /// The _Complex of the parts re and im, of one type.
@@ -333,7 +353,30 @@ export class Gen implements abi.Frame {
 		if (isInt(s) && t.kind == "int" && s.size == t.size || v.known == "addr" && t.size == 8) {
 			return retype(v, t)
 		}
+		if (s.kind == "float" && t.kind == "float" && s.size == t.size && t.size == 2) {
+			return this.cast(this.cast(v, Float), t) // neither holds the other's values
+		}
 		return new Val(t, this.b.cast(conversion(s, t), this.op(v), this.ty(t)))
+	}
+
+	/// v, or each part of it, as arithmetic of the float type t takes it: in the type that is computed in.
+	private widen(v: Val, t: Type): Val {
+		if (part(v.ty) != null) {
+			return pair(this.widen(this.real(v), t), this.widen(this.imag(v), t))
+		}
+		const wide = v.wide
+		return if (wide != null && isCompatible(v.ty, t)) wide else this.cast(this.cast(v, t), computed(t))
+	}
+
+	/// The value v computed for the float type t, rounded to it.
+	private narrow(v: Val, t: Type): Val {
+		const parts = v.parts
+		if (parts != null) {
+			return pair(this.narrow(parts[0], t), this.narrow(parts[1], t))
+		}
+		const r = this.cast(v, t)
+		r.wide = v
+		return r
 	}
 
 	/// Whether v is nonzero, if known while compiling.
@@ -399,10 +442,15 @@ export class Gen implements abi.Frame {
 		if (pa || pb) {
 			return this.compare(op, this.cast(a, if (pa) a.ty else b.ty), this.cast(b, if (pa) a.ty else b.ty))
 		}
-		if (part(a.ty) != null || part(b.ty) != null) {
+		const both = common(a.ty, b.ty)
+		const scalar = part(both) ?? both
+		if (computed(scalar) != scalar && !compares(op)) {
+			return this.narrow(this.binary(op, this.widen(a, scalar), this.widen(b, scalar)), scalar)
+		}
+		if (part(both) != null) {
 			return this.complex(op, a, b)
 		}
-		const t = if (op == "<<" || op == ">>") promote(a.ty) else common(a.ty, b.ty)
+		const t = if (op == "<<" || op == ">>") promote(a.ty) else both
 		const x = this.cast(a, t)
 		const y = this.cast(b, t)
 		if (compares(op)) {
@@ -458,12 +506,20 @@ export class Gen implements abi.Frame {
 	}
 
 	/// The _Complex the runtime's function name, __mul or __div, gives of parts, two operands'. Apple's C library has no
-	/// __div for arm64, so there the unit defines its own (quotient).
+	/// __div for arm64, so there the unit defines its own (quotient). There is none of _Float16: float's does.
 	private complexCall(name: string, parts: Val[]): Val {
 		const t = parts[0].ty
+		if (t.size < Float.size) {
+			return this.cast(this.complexCall(name, parts.map(p => this.cast(p, Float))), complex(t))
+		}
 		const f = new Fn(complex(t))
 		f.params = parts.map(p => [p.ty, ""])
-		const kind = if (t.size == 4) "s" else if (t.size == 8) "d" else if (arch == "x86_64") "x" else "t"
+		const kind = switch (format(t)) {
+			case "single": "s"
+			case "double": "d"
+			case "extended": "x"
+			default: "t"
+		}
 		const own = name == "__div" && arch == "arm64" && system.format == "macho"
 		if (own && !this.quotients.includes(kind)) {
 			this.quotients.push(kind)
@@ -541,6 +597,9 @@ export class Gen implements abi.Frame {
 			const [re, im] = v.parts
 			return pair(if (op == "-") this.unary("-", re) else re, this.unary("-", im))
 		}
+		if (computed(v.ty) != v.ty) {
+			return this.narrow(this.unary(op, this.widen(v, v.ty)), v.ty)
+		}
 		const x = this.cast(v, promote(v.ty))
 		if (op == "~") {
 			return this.binary("^", x, int(-1, x.ty))
@@ -591,7 +650,8 @@ export class Gen implements abi.Frame {
 		const xs: Value[] = []
 		for (const i of 0 ... args.length - 1) {
 			const v = this.rv(args[i])
-			const x = this.cast(v, if (i < ft.params.length) ft.params[i][0] else abi.promoteArg(v.ty))
+			const promoted = abi.promoteArg(v.ty)
+			const x = this.cast(v, if (i < ft.params.length) ft.params[i][0] else if (ft.variadic) abi.variadicArg(promoted) else promoted)
 			types.push(x.ty)
 			xs.push(if (x.ty instanceof Record) this.addr(x) else this.op(x))
 		}
@@ -709,6 +769,11 @@ export class Gen implements abi.Frame {
 		return if (op == "bswap" || op == "fabs") r else this.cast(r, Int)
 	}
 
+	/// The magnitude of x with the sign of y, as floats of type t.
+	copysign(t: Type, x: Val, y: Val): Val {
+		return new Val(t, this.b.binary("fcopysign", this.op(this.cast(x, t)), this.op(this.cast(y, t))))
+	}
+
 	/// Whether a op b, for op one of + - *, does not fit in to, which gets its low bits. All three are integers
 	/// of 64 bits at most, so the 128 of the result are exact, up to its sign, and extending the low bits
 	/// gives them back only if it fits.
@@ -777,7 +842,11 @@ export class Gen implements abi.Frame {
 	}
 
 	/// The next variadic argument from the va_list ap, a t.
-	vaArg(ap: Val, t: Type): Val { return object(t, abi.vaArg(this.b, this, this.list(ap), t)) }
+	vaArg(ap: Val, t: Type): Val {
+		const passed = abi.variadicArg(t)
+		const v = object(passed, abi.vaArg(this.b, this, this.list(ap), passed))
+		return if (passed == t) v else this.cast(this.rv(v), t)
+	}
 }
 
 function retype(v: Val, t: Type): Val {
@@ -808,7 +877,7 @@ function compares(op: string): bool {
 
 function conversion(s: Type, t: Type): Cast {
 	if (s.kind == "float" && t.kind == "float") {
-		return if (t.size > s.size) "fpext" else "fptrunc"
+		return if (outranks(t, s)) "fpext" else "fptrunc"
 	}
 	if (s.kind == "float") {
 		return if (isUnsigned(t)) "fptoui" else "fptosi"
@@ -867,10 +936,10 @@ function floatPredicate(op: string): FCmp {
 	}
 }
 
-/// Whether folding v's value, kept in 64 bits, as a t is exact: not as a long double, which the back end
-/// folds, nor where an unsigned value past 2^63 is or becomes 128 bits wide.
+/// Whether folding v's value, kept in 64 bits, as a t is exact: not as a float wider than a double,
+/// which the back end folds, nor where an unsigned value past 2^63 is or becomes 128 bits wide.
 function exact(v: Val, t: Type): bool {
-	return !(t.kind == "float" && t.size == 16
+	return !(t.kind == "float" && !inDouble(t)
 		|| isUnsigned(v.ty) && v.n < 0 && (t.size == 16 || v.ty.size == 16 && t.kind == "float"))
 }
 

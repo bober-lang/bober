@@ -1,7 +1,7 @@
 //! C11, with the GNU extensions system headers.
 
 import { endsWith, indexOf, startsWith } from "../../std/algo"
-import { max, min } from "../../std/math"
+import { inf, max, min, nextafter } from "../../std/math"
 import { HashMap } from "../../std/collections/hashmap"
 import { ScopedMap } from "../../std/collections/scopedmap"
 import { dot, isAlphabetic, lbracket, percent, underscore, zero } from "../../std/ascii"
@@ -10,7 +10,7 @@ import { Backend, Block, Rmw, Unary, Value } from "../backend/backend"
 import { attrs, signature, vaList } from "../backend/abi"
 import { Gen, Val, float, global, int, mask, object, pair } from "./gen"
 import { CError, File, Lexer, Tok, precedence } from "./lex"
-import { character, number, strings } from "./literal"
+import { character, digitsOf, number, strings } from "./literal"
 import { arch, Platform, target } from "../target"
 import { bare, quotient } from "./predef"
 import * from "./type"
@@ -84,7 +84,7 @@ type Storage = "typedef" | "extern" | "static" | ""
 
 /// A word of a basic type, as in unsigned long int.
 type Word = "void" | "_Bool" | "char" | "short" | "int" | "long" | "float" | "double" | "signed" | "unsigned"
-	| "__int128" | "_Complex"
+	| "__int128" | "_Float16" | "__float128" | "__bf16" | "_Complex"
 
 /// Declaration specifiers (C11 6.7.1-4).
 class Spec {
@@ -428,7 +428,7 @@ export class Parser {
 				const ty = decay(declared)
 				for (const i of 0 ... ft.params.length - 1) {
 					if (ft.params[i][1] == name?.text) {
-						ft.params[i] = [if (ty.kind == "float" && ty.size == 4) Double else ty, ft.params[i][1]]
+						ft.params[i] = [if (format(ty) == "single") Double else ty, ft.params[i][1]]
 					}
 				}
 			}
@@ -614,7 +614,12 @@ export class Parser {
 			case "__uint128_t": s.named = UInt128
 			case "typeof", "__typeof__", "__typeof": s.named = this.typeOf()
 			case "void", "_Bool", "char", "short", "int", "long", "float", "double", "unsigned",
-				"__int128": s.words.push(w as Word)
+				"__int128", "_Float16", "__bf16": s.words.push(w as Word)
+			case "__float128":
+				if (Float128 == null) {
+					throw CError.at(t, "the target has no __float128")
+				}
+				s.words.push(w as Word)
 			case "_Complex", "__complex__", "__complex": s.words.push("_Complex")
 			case "signed", "__signed", "__signed__": s.words.push("signed")
 			case "_Atomic":
@@ -1546,6 +1551,7 @@ export class Parser {
 		let v = this.assign()
 		while (this.eat(",")) {
 			v = this.assign()
+			v.wide = null
 		}
 		return v
 	}
@@ -1781,7 +1787,7 @@ export class Parser {
 		return switch (op) {
 			case "&": g.addressOf(v)
 			case "*": g.deref(this.pointer(t, g.rv(v)))
-			case "+": g.cast(g.rv(v), promote(v.ty))
+			case "+": if (isInt(v.ty)) g.cast(g.rv(v), promote(v.ty)) else g.rv(v)
 			default: g.unary(op, g.rv(v))
 		}
 	}
@@ -1896,6 +1902,9 @@ export class Parser {
 				if (this.is("{")) {
 					const s = this.block()
 					this.expect(")")
+					if (s != null) {
+						s.wide = null
+					}
 					return s ?? new Val(Void, 0)
 				}
 				const x = this.expr()
@@ -1909,9 +1918,10 @@ export class Parser {
 	/// The constant text, of the type and value c.
 	private constantOf(text: string, c: [Type, i64, f64]): Val {
 		const [ty, n, x] = c
-		if (ty.kind == "float" && ty.size > 8) {
-			// More exact than x: the back end reads the digits, less the l.
-			return new Val(ty, this.g.b.constFloatOf(this.g.ty(ty), text.slice(0, text.length - 1)))
+		const halfway = ty.size < Double.size && float(nextafter(x, inf), ty).x != float(nextafter(x, -inf), ty).x
+		if (ty.kind == "float" && (halfway || !inDouble(ty))) {
+			// The double x may be halfway only as it is rounded itself, or short of digits: the back end reads them all.
+			return new Val(ty, this.g.b.constFloatOf(this.g.ty(ty), digitsOf(text)))
 		}
 		return if (ty.kind == "float") float(x, ty) else int(n, ty)
 	}
@@ -2094,6 +2104,9 @@ export class Parser {
 			}
 			a.push(this.assign())
 		}
+		if (Quad == null && endsWith(b, "f128")) {
+			throw CError.at(t, "the target has no float of 128 bits")
+		}
 		switch (b) {
 			case "va_start": g.vaStart(a[0])
 			case "va_copy": g.vaCopy(a[0], a[1])
@@ -2130,12 +2143,11 @@ export class Parser {
 				return int(if (a[0].known == "int" || a[0].known == "float") 1 else 0, Int)
 				// The size is unknown: -1 for types 0 and 1, which ask for a maximum, else 0.
 			case "object_size": return int(if (g.rv(a[1]).n < 2) -1 else 0, ULong)
-			case "inf", "inff", "infl": return g.cast(float(1.0 / 0.0, Double), suffixed(b, "inf"))
-			case "huge_val", "huge_valf", "huge_vall": return g.cast(float(1.0 / 0.0, Double), suffixed(b, "huge_val"))
-				// The type _Float128 is long double's where that has 128 bits.
-			case "fabsf128": return g.intrinsic("fabs", LongDouble, g.rv(a[0]))
-			case "copysignf128": return this.libraryCall(t, "copysignl", a)
-			case "fabs", "fabsf", "fabsl": return g.intrinsic("fabs", suffixed(b, "fabs"), g.rv(a[0]))
+			case "inf", "inff", "infl", "inff16", "inff128": return g.cast(float(1.0 / 0.0, Double), suffixed(b, "inf"))
+			case "huge_val", "huge_valf", "huge_vall", "huge_valf16", "huge_valf128":
+				return g.cast(float(1.0 / 0.0, Double), suffixed(b, "huge_val"))
+			case "copysignf16", "copysignf128": return g.copysign(suffixed(b, "copysign"), g.rv(a[0]), g.rv(a[1]))
+			case "fabs", "fabsf", "fabsl", "fabsf16", "fabsf128": return g.intrinsic("fabs", suffixed(b, "fabs"), g.rv(a[0]))
 			case "isnan", "isinf", "isfinite":
 				const x = g.rv(a[0])
 				if (x.ty.kind != "float") {
@@ -2147,7 +2159,7 @@ export class Parser {
 				return g.binary(if (b == "isinf") "==" else "<", g.intrinsic("fabs", x.ty, x), g.cast(float(1.0 / 0.0, Double), x.ty))
 				// The registers a landing pad finds the exception and its selector in, by DWARF's numbers.
 			case "eh_return_data_regno": return int(if (a[0].n < 2) a[0].n else -1, Int)
-			case "nan", "nanf", "nanl": return g.cast(float(0.0 / 0.0, Double), suffixed(b, "nan"))
+			case "nan", "nanf", "nanl", "nanf16", "nanf128": return g.cast(float(0.0 / 0.0, Double), suffixed(b, "nan"))
 			case "bswap16", "bswap32", "bswap64", "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll", "popcount",
 				"popcountl", "popcountll":
 				const op: Unary = if (startsWith(b, "bswap")) "bswap"
@@ -2597,7 +2609,7 @@ function unchecked(lib: string, a: Val[]): Val[] {
 /// The float constant that GNU's imaginary one text, which has an i or j in its suffix, is i times; null for another.
 function imaginary(text: string): string | null {
 	const n = text.length
-	for (const k of [n - 1, n - 2]) {
+	for (const k of [n - 1, n - 2, n - 4]) {
 		if (k > 0 && indexOf("iIjJ", text.slice(k, k + 1)) >= 0) {
 			return text.slice(0, k) + text.slice(k + 1, n)
 		}
@@ -2605,16 +2617,26 @@ function imaginary(text: string): string | null {
 	return null
 }
 
-/// The float type of math.h's function base suffixed by name: f for float, l for long double.
+/// The float type of math.h's function base suffixed by name: f for float, l for long double, f16 and f128 for those of
+/// as many bits.
 function suffixed(name: string, base: string): Type {
-	return if (name == base + "f") Float else if (name == base + "l") LongDouble else Double
+	return switch (name.slice(base.length, name.length)) {
+		case "f": Float
+		case "l": LongDouble
+		case "f16": Float16
+		case "f128": Quad!
+		default: Double
+	}
 }
 
-/// The basic type its words name, null for a _Complex of integers.
+/// The basic type its words name, null for a _Complex of integers or __bf16.
 function basic(words: Word[]): Type | null {
 	if (words.includes("_Complex")) {
 		const t = basic(words.filter(w => w != "_Complex"))
-		return if (t == null) null else if (t.kind == "float") complex(t) else if (words.length == 1) complex(Double) else null
+		return if (t == null || t == BFloat16) null
+			else if (t.kind == "float") complex(t)
+			else if (words.length == 1) complex(Double)
+			else null
 	}
 	let longs = 0
 	let unsigned = false
@@ -2638,6 +2660,9 @@ function basic(words: Word[]): Type | null {
 		case "short": if (unsigned) UShort else Short
 		case "float": Float
 		case "double": if (longs > 0) LongDouble else Double
+		case "_Float16": Float16
+		case "__float128": Float128!
+		case "__bf16": BFloat16
 		case "__int128": if (unsigned) UInt128 else Int128
 		default: if (longs > 0) (if (unsigned) ULong else Long) else if (unsigned) UInt else Int
 	}
@@ -2649,7 +2674,8 @@ function isSpecifier(w: string): bool {
 		case "typedef", "extern", "static", "auto", "register", "_Thread_local", "__thread", "inline", "__inline",
 			"__inline__", "_Noreturn", "struct", "union", "enum", "__builtin_va_list", "__int128_t", "__uint128_t",
 			"__int128", "typeof", "__typeof__", "__typeof", "void", "_Bool", "char", "short", "int", "long", "float",
-			"double", "_Complex", "__complex__", "__complex", "signed", "__signed", "__signed__", "unsigned": true
+			"double", "_Float16", "__float128", "__bf16", "_Complex", "__complex__", "__complex", "signed", "__signed",
+			"__signed__", "unsigned": true
 		default: isQualifier(w)
 	}
 }

@@ -61,13 +61,13 @@ u32 type(Module &m, Type::Kind kind, u64 n = 0, Run elems = {}) {
 	auto add = [&](const Type &e, u64 times) {
 		t.count += e.count * times;
 		t.ref |= e.ref && times > 0;
-		t.wide |= e.wide && times > 0;
+		t.foreign |= e.foreign && times > 0;
 	};
 	switch (kind) {
 	case Type::Int: scalar(n <= 8 ? 1 : n <= 16 ? 2 : n <= 32 ? 4 : 8); break;
 	case Type::F32: scalar(4); break;
 	case Type::F64: scalar(8); break;
-	case Type::LongDouble: scalar(16), t.wide = true; break;
+	case Type::Foreign: scalar(n), t.foreign = true; break;
 	case Type::Ptr: scalar(8), t.ref = n == 1; break;
 	case Type::Struct:
 		for (u32 k = elems.at; k < elems.at + elems.n; k++) {
@@ -118,8 +118,8 @@ u32 address(Module &m, u32 base, i64 off, u32 t) {
 	return add(m, {.op = Op::Addr, .type = t, .imm = u64(off), .ops = push(m.opList, {base})});
 }
 
-/// Whether t holds a long double, which TPDE cannot compute with.
-bool longDouble(const Module &m, u32 t) { return m.types[t].wide; }
+/// Whether t holds a float of 2 or 16 bytes, which TPDE cannot compute with.
+bool foreign(const Module &m, u32 t) { return m.types[t].foreign; }
 
 /// Sets in bits, one per 8 bytes, those of the refs in a t at offset off.
 void mark(const Module &m, const Type &t, u64 off, std::string &bits) {
@@ -194,7 +194,7 @@ void Module::flatten(const Type &t, u32 off, Part *&to) const {
 	if (t.kind != Type::Struct && t.kind != Type::Array) {
 		if (t.count > 0) {
 			const u8 bits = u8(t.kind == Type::Int ? t.n : t.size * 8);
-			*to++ = {off, u8(t.size), bits, t.kind >= Type::F32 && t.kind <= Type::LongDouble, t.ref};
+			*to++ = {off, u8(t.size), bits, t.kind >= Type::F32 && t.kind <= Type::Foreign, t.ref};
 		}
 		return;
 	}
@@ -258,9 +258,9 @@ TpdeTypeRef TpdeVoidType(TpdeModuleRef m) { return type(*m, Type::Void); }
 TpdeTypeRef TpdeIntType(TpdeModuleRef m, unsigned bits) { return type(*m, Type::Int, bits); }
 TpdeTypeRef TpdeFloatType(TpdeModuleRef m) { return type(*m, Type::F32); }
 TpdeTypeRef TpdeDoubleType(TpdeModuleRef m) { return type(*m, Type::F64); }
-TpdeTypeRef TpdeLongDoubleType(TpdeModuleRef m) {
-	m->hasLongDouble = true;
-	return type(*m, Type::LongDouble);
+TpdeTypeRef TpdeForeignFloatType(TpdeModuleRef m, unsigned bytes) {
+	m->hasForeign = true;
+	return type(*m, Type::Foreign, bytes);
 }
 TpdeTypeRef TpdePointerType(TpdeModuleRef m) { return type(*m, Type::Ptr); }
 TpdeTypeRef TpdeRefType(TpdeModuleRef m) { return type(*m, Type::Ptr, 1); }
@@ -276,8 +276,8 @@ TpdeTypeRef TpdeArrayType(TpdeModuleRef m, TpdeTypeRef elem, uint64_t n) {
 
 TpdeValueRef TpdeConstInt(TpdeModuleRef m, TpdeTypeRef t, uint64_t n) { return constant(*m, t, n); }
 TpdeValueRef TpdeConstReal(TpdeModuleRef m, TpdeTypeRef t, double x) {
-	if (longDouble(*m, t)) {
-		return m->fail("long double is not supported by TPDE");
+	if (foreign(*m, t)) {
+		return m->fail("floats of 2 or 16 bytes are not supported by TPDE");
 	}
 	float f = x;
 	u64 bits = 0;
@@ -546,10 +546,10 @@ TpdeValueRef TpdeBuildLandingPad(TpdeModuleRef m, TpdeValueRef typeinfo) {
 	return inst(*m, {.op = Op::LandingPad, .ops = push(m->opList, {u32(typeinfo)})});
 }
 
-/// Drops unused local functions that compute with long double (as inline C header functions may), and fails on any
+/// Drops unused local functions that compute with floats of 2 or 16 bytes (as inline C header functions may), and fails on any
 /// kept function that does.
-static void dropLongDoubles(TpdeModuleRef m) {
-	if (!m->hasLongDouble) {
+static void dropForeign(TpdeModuleRef m) {
+	if (!m->hasForeign) {
 		return;
 	}
 	std::vector<bool> used(m->vals.size());
@@ -567,16 +567,16 @@ static void dropLongDoubles(TpdeModuleRef m) {
 		if (s.removed || m->vals[s.val].op != Op::Function) {
 			continue;
 		}
-		bool wide = std::ranges::any_of(m->elems(m->types[s.type]), [&](u32 t) { return longDouble(*m, t); });
+		bool uses = std::ranges::any_of(m->elems(m->types[s.type]), [&](u32 t) { return foreign(*m, t); });
 		for (u32 b : m->blocksOf(s)) {
 			for (u32 i : m->insts(b)) {
-				wide |= longDouble(*m, m->vals[i].type);
+				uses |= foreign(*m, m->vals[i].type);
 			}
 		}
-		if (wide) {
+		if (uses) {
 			s.removed = s.local && !used[s.val];
 			if (!s.removed && m->msg.empty()) {
-				m->msg = "long double is not supported by TPDE in " + s.name;
+				m->msg = "floats of 2 or 16 bytes are not supported by TPDE in " + s.name;
 			}
 		}
 	}
@@ -609,7 +609,7 @@ const char *TpdeVerifyModule(TpdeModuleRef m) {
 			}
 		}
 	}
-	dropLongDoubles(m);
+	dropForeign(m);
 	return m->msg.empty() ? nullptr : m->msg.c_str();
 }
 
@@ -637,7 +637,7 @@ void TpdeUnit(TpdeModuleRef m, unsigned n) {
 const char *TpdeEmit(TpdeModuleRef m, uint8_t **objects, uint64_t *sizes, unsigned n, int records) {
 	group(*m);
 	m->msg = m->error;
-	dropLongDoubles(m);
+	dropForeign(m);
 	if (!m->msg.empty()) {
 		return m->msg.c_str();
 	}

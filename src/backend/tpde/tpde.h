@@ -42,8 +42,9 @@ TpdeTypeRef TpdeVoidType(TpdeModuleRef m);
 TpdeTypeRef TpdeIntType(TpdeModuleRef m, unsigned bits);
 TpdeTypeRef TpdeFloatType(TpdeModuleRef m);
 TpdeTypeRef TpdeDoubleType(TpdeModuleRef m);
-/// C's long double, which values may be declared of but no instruction or constant may use.
-TpdeTypeRef TpdeLongDoubleType(TpdeModuleRef m);
+/// A float of 2 or 16 bytes, C's _Float16, long double and the like, which values may be declared of but no instruction
+/// or constant may use.
+TpdeTypeRef TpdeForeignFloatType(TpdeModuleRef m, unsigned bytes);
 TpdeTypeRef TpdePointerType(TpdeModuleRef m);
 /// A pointer the collector knows (src/rt.c), which a collected module keeps where its stack maps say across calls.
 TpdeTypeRef TpdeRefType(TpdeModuleRef m);

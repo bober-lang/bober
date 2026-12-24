@@ -1,7 +1,7 @@
 import { HashMap } from "../../std/collections/hashmap"
 import { Value } from "../backend/backend"
 import { alignUp, max } from "../../std/math"
-import { target } from "../target"
+import { arch, target } from "../target"
 
 /// A C type, at the widths bober fixes for it, told apart by its class and kind.
 export type Type = Scalar | Ptr | Arr | Fn | Record
@@ -14,8 +14,16 @@ export class LayoutError {
 	toString(): string { return this.msg }
 }
 
+/// How a float is encoded: IEEE's of 16, 32, 64 and 128 bits, the 16 of float's upper half, and x86's of 80.
+export type Format = "bfloat" | "half" | "single" | "double" | "extended" | "quad"
+
+/// The formats by rank (C11 6.3.1.8): an operation of two is done in the later one.
+const formats: Format[] = ["bfloat", "half", "single", "double", "extended", "quad"]
+
 export class Scalar {
 	kind: "void" | "bool" | "int" | "float"
+	/// A float's, else null.
+	format: Format | null = null
 	size: i32
 	align: i32
 	/// True for an unsigned int; false only for signed char, which differs from char; else null.
@@ -128,14 +136,26 @@ export const Long = new Scalar("int", 8)
 export const ULong = new Scalar("int", 8, true)
 export const Int128 = new Scalar("int", 16)
 export const UInt128 = new Scalar("int", 16, true)
-export const Float = new Scalar("float", 4)
-export const Double = new Scalar("float", 8)
+/// __bf16.
+export const BFloat16 = real("bfloat", 2)
+/// _Float16.
+export const Float16 = real("half", 2)
+export const Float = real("single", 4)
+export const Double = real("double", 8)
 /// A double on Apple's, else 16 bytes: x86's 80-bit extended float on x86-64, IEEE's quad on arm64.
-export const LongDouble = if (target.shortDouble) Double else new Scalar("float", 16)
+export const LongDouble = if (target.shortDouble) Double else real(if (arch == "x86_64") "extended" else "quad", 16)
+/// __float128, which clang has where long double is extended, else null.
+export const Float128 = if (LongDouble.format == "extended") real("quad", 16) else null
+/// The type of the builtins suffixed f128, null where no type has its format.
+export const Quad = if (LongDouble.format == "quad") LongDouble else Float128
 
-const FloatComplex = complexOf(Float)
-const DoubleComplex = complexOf(Double)
-const LongDoubleComplex = if (LongDouble == Double) DoubleComplex else complexOf(LongDouble)
+const complexes = [Float16, Float, Double, LongDouble, Float128 ?? LongDouble].map(complexOf)
+
+function real(format: Format, size: i32): Scalar {
+	const t = new Scalar("float", size)
+	t.format = format
+	return t
+}
 
 /// The _Complex of parts of type t, laid out and passed as a struct of them, but as x86-64's long double _Complex is
 /// returned. Its members have names no program can give one.
@@ -148,8 +168,26 @@ function complexOf(t: Scalar): Record {
 }
 
 /// The _Complex of the float type t.
-export function complex(t: Type): Record {
-	return if (t.size == Float.size) FloatComplex else if (t.size == Double.size) DoubleComplex else LongDoubleComplex
+export function complex(t: Type): Record { return complexes.find(c => format(c.part!) == format(t))! }
+
+/// The format of a float type t, else null.
+export function format(t: Type): Format | null { return if (t instanceof Scalar) t.format else null }
+
+/// Whether a double holds every value of the float type t.
+export function inDouble(t: Type): bool { return rank(t) <= rank(Double) }
+
+/// Whether the float type t has more values than s, or on x86-64, of two of 16 bytes, is the one of 128 bits.
+export function outranks(t: Type, s: Type): bool { return rank(t) > rank(s) }
+
+function rank(t: Type): i32 {
+	const f = format(t)
+	return if (f == null) -1 else formats.indexOf(f)
+}
+
+/// The type arithmetic on the float type t is done in: a float, rounded only as the whole expression's value is used,
+/// for a __bf16, and for a _Float16 on x86-64, whose first CPUs have no instructions for it.
+export function computed(t: Type): Type {
+	return if (format(t) == "bfloat" || format(t) == "half" && arch == "x86_64") Float else t
 }
 
 /// The type of a _Complex t's parts, or null if t is another type.
@@ -231,7 +269,7 @@ export function isCompatible(a: Type, b: Type): bool {
 		return true
 	}
 	if (a instanceof Scalar && b instanceof Scalar) {
-		return a.kind == b.kind && a.size == b.size && a.unsigned == b.unsigned
+		return a.kind == b.kind && a.size == b.size && a.unsigned == b.unsigned && a.format == b.format
 	}
 	if (a instanceof Record && b instanceof Record) {
 		return a.kind == b.kind && a.fields != null && a.fields == b.fields
@@ -267,7 +305,7 @@ export function common(a: Type, b: Type): Type {
 		return complex(common(part(a) ?? a, part(b) ?? b))
 	}
 	if (a.kind == "float" || b.kind == "float") {
-		return if (b.kind != "float" || a.kind == "float" && a.size >= b.size) a else b
+		return if (b.kind != "float" || a.kind == "float" && !outranks(b, a)) a else b
 	}
 	const x = promote(a)
 	const y = promote(b)

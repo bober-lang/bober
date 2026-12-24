@@ -34,8 +34,8 @@ struct Part {
 };
 
 struct Type {
-	enum Kind : u8 { Void, Int, F32, F64, LongDouble, Ptr, Fn, Struct, Array } kind;
-	/// The int's bits, the array's length, or 1 for a ref, a variadic function or a packed struct.
+	enum Kind : u8 { Void, Int, F32, F64, Foreign, Ptr, Fn, Struct, Array } kind;
+	/// The int's bits, a foreign float's bytes, the array's length, or 1 for a ref, a variadic function or a packed struct.
 	u64 n = 0;
 	u64 size = 0;
 	u32 align = 1;
@@ -43,9 +43,9 @@ struct Type {
 	Run elems;
 	/// Where the byte offsets of struct fields start in Module::nums.
 	u32 offs = 0;
-	/// How many parts a value of it has, and whether one is a ref or a long double.
+	/// How many parts a value of it has, and whether one is a ref or a foreign float.
 	u64 count = 0;
-	bool ref = false, wide = false;
+	bool ref = false, foreign = false;
 	/// The parts, once Module::parts was asked for them.
 	mutable std::unique_ptr<Part[]> list;
 };
@@ -154,7 +154,7 @@ struct Module {
 	std::string error;
 	/// Whether each unit is compiled into the linker's record of it (Record), not an object file.
 	bool records = false;
-	bool hasLongDouble = false;
+	bool hasForeign = false;
 	bool grouped = false;
 
 	std::span<u32> ops(u32 v) { return {opList.data() + vals[v].ops.at, vals[v].ops.n}; }
