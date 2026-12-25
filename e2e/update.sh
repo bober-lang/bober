@@ -6,7 +6,8 @@ echo "bober 0123456 2026-01-01" > pkg/lib/version
 touch clone/builtin/array.bob
 cat > path/curl <<'X'
 #!/bin/sh
-[ "$2" = -o ] && echo "bober 0123456 2026-01-01" > "$3"
+while [ "$1" != -o ]; do shift; done
+echo "bober 0123456 2026-01-01" > "$2"
 X
 chmod +x path/curl
 export PATH="$PWD/path:$PATH"
