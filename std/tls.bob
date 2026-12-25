@@ -37,6 +37,8 @@ export class Conn implements Stream {
 	readonly alpn: string | null
 	/// For each read as a whole, and each record a write sends; the socket's at first.
 	timeout: i64
+	/// When every read and write must be done by, as a net.Conn's.
+	deadline: i64 = 0
 	private c: net.Conn
 	private t: u64
 	private what: string
@@ -58,7 +60,7 @@ export class Conn implements Stream {
 	read(n: i32): string | null throws IoError {
 		const p = malloc(n as u64)
 		try {
-			const got = this.call(this.reads, t => bober_tls_read(t, p, n as u64, this.timeout), "read")
+			const got = this.call(this.reads, t => bober_tls_read(t, p, n as u64, this.timeout, this.deadline), "read")
 			return if (got == 0) null else fromCBytes(p, got as u64)
 		} finally {
 			free(p)
@@ -74,13 +76,15 @@ export class Conn implements Stream {
 
 	/// Sends all of s. Once a write has failed, every one after fails the same, as Go's: the record it left is half sent.
 	write(s: string) throws IoError {
-		this.call(this.writes, t => bober_tls_write(t, s, s.length as u64, this.timeout), "write")
+		this.call(this.writes, t => bober_tls_write(t, s, s.length as u64, this.timeout, this.deadline), "write")
 	}
 
 	/// Ends the socket's reads and writes, waking those in flight, without telling the peer; nothing once closed.
 	end() { this.c.end() }
 	/// Tells the peer the connection is closing, after the writes in flight; it reads an end.
-	shutdown() throws IoError { this.call(this.writes, t => bober_tls_shutdown(t, this.timeout), "shutdown") }
+	shutdown() throws IoError {
+		this.call(this.writes, t => bober_tls_shutdown(t, this.timeout, this.deadline), "shutdown")
+	}
 
 	/// Tells the peer, as shutdown does but within a second at most, then ends the reads and writes in flight, which
 	/// wake to an end or an error, and closes the socket once they have; again, nothing.
@@ -88,7 +92,7 @@ export class Conn implements Stream {
 		if (!this.closed) {
 			this.closed = true
 			this.busy += 1 // the telling parks, and a read that wakes meanwhile must not free the context
-			bober_tls_close(this.t, this.timeout)
+			bober_tls_close(this.t, this.timeout, this.deadline)
 			this.busy -= 1
 			this.release()
 		}
@@ -96,7 +100,9 @@ export class Conn implements Stream {
 
 	/// f's result on the context, in its turn on lane; close frees the context once no call is in it.
 	private call(lane: Lane, f: (t: u64) => i32, op: string): i32 throws IoError {
-		lane.take()
+		if (!lane.take(this.deadline)) {
+			throw new IoError("TimedOut", op, this.what)
+		}
 		try {
 			if (this.closed) {
 				throw new IoError("BadResource", op, this.what)
@@ -130,11 +136,15 @@ class Lane {
 	private held = false
 	private freed = new Signal()
 
-	take() {
+	/// Whether its turn came by by, in ns of monotonic(), 0 for never.
+	take(by: i64): bool {
 		while (this.held) {
-			this.freed.wait()
+			if (!this.freed.wait(by) && this.held) {
+				return false
+			}
 		}
 		this.held = true
+		return true
 	}
 
 	drop() {
@@ -143,8 +153,8 @@ class Lane {
 	}
 }
 
-/// A client's connection over c to host, whose certificate is checked against cfg's roots; a trailing dot, which
-/// names the root, is neither sent nor checked.
+/// A client's connection over c, whose timeout and deadline bound the handshake as a whole, to host, whose certificate
+/// is checked against cfg's roots; a trailing dot, which names the root, is neither sent nor checked.
 export function client(c: net.Conn, host: string, cfg: Config = new Config()): Conn throws IoError {
 	return context(c, false, cfg, host, "", t => {
 		bober_tls_trust(t, if (cfg.insecure) 0 else roots(cfg.roots, host))
@@ -183,7 +193,7 @@ function context(c: net.Conn, server: bool, cfg: Config, what: string, early: st
 }
 
 function handshake(c: net.Conn, t: u64, host: string | null, what: string): Conn throws IoError {
-	check(bober_tls_handshake(t, host ?? (0 as u64), c.timeout), "handshake", t, what)
+	check(bober_tls_handshake(t, host ?? (0 as u64), c.timeout, c.deadline), "handshake", t, what)
 	return new Conn(c, t, what)
 }
 

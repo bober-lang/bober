@@ -186,10 +186,19 @@ const sift = (w, i) => {
 /// The soonest deadline set in the subtest running, 0n if none, as src/io.c's due.
 const due = () => heap.length && heap[0].level == depth ? heap[0].deadline : 0n
 
-/// Takes the soonest sleeper from the heap.
-const unheap = () => {
-	const w = heap[0], last = heap.pop()
-	if (heap.length) sift(last, 0)
+/// Takes the sleeper at i, the soonest's by default, from the heap.
+const unheap = (i = 0) => {
+	const w = heap[i], last = heap.pop()
+	if (i < heap.length) sift(last, i)
+	return w
+}
+
+/// The running fiber, put in the heap to be woken in ns, more than 0: done once it is.
+const sleeper = ns => {
+	const t = mono()
+	const w = { fiber: running, deadline: ns > MAX - t ? MAX : t + ns, nth: nth++, level: depth }
+	heap.push(w)
+	sift(w, heap.length - 1)
 	return w
 }
 
@@ -303,11 +312,16 @@ const host = {
 	bober_mono: mono,
 	bober_io_sleep: suspending(async ns => {
 		if (ns <= 0n) return
-		const t = mono()
-		const w = { fiber: running, deadline: ns > MAX - t ? MAX : t + ns, nth: nth++, level: depth }
-		heap.push(w)
-		sift(w, heap.length - 1)
+		const w = sleeper(ns)
 		while (!w.done) await park()
+	}),
+	bober_io_park: suspending(async ns => {
+		const w = sleeper(ns)
+		await park()
+		if (w.done) return 0
+		const i = heap.indexOf(w) // Not there if the subtest it was set in has ended.
+		if (i >= 0) unheap(i)
+		return 1
 	}),
 	fmod: (x, y) => x % y,
 	pow: Math.pow,

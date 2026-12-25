@@ -11,7 +11,7 @@ import { maxOf } from "./limits"
 import { nan } from "./math"
 import { Conn, Listener, dial, listen } from "./net"
 import { Config, client, server as tlsServer } from "./tls"
-import { millisecond, monotonic, second } from "./time"
+import { millisecond, monotonic, second, sleep } from "./time"
 import { ParseError } from "./types"
 import { Url } from "./url"
 
@@ -689,7 +689,7 @@ test "https" {
 test "close returns at once, though an HTTP/2 peer reads none of a response" {
 	const s = server()
 	s.tls = certified()
-	s.timeout = 0
+	s.stallTimeout = 0
 	const job = async s.serve(app)
 	const before = released
 	const cfg = new Config()
@@ -724,7 +724,7 @@ test "an HTTP/2 server silent after the handshake is not waited for past the cli
 	const job = async silent(l, cfg)
 	const c = new Client()
 	c.tls.roots = cfg.cert
-	c.timeout = 100 * millisecond
+	c.stallTimeout = 100 * millisecond
 	let kind = ""
 	try {
 		c.send(new Request("GET", `https://localhost:${l.addr.port}/`))
@@ -839,6 +839,7 @@ test "timeouts past what the clock can count are waited out, not up at once" {
 	c.tls.roots = s.tls!.cert
 	c.connectTimeout = maxOf[i64]()
 	c.timeout = maxOf[i64]()
+	c.stallTimeout = maxOf[i64]()
 	c.headerTimeout = maxOf[i64]()
 	c.idleTimeout = maxOf[i64]()
 	for (const _ of 1 ... 2) {
@@ -990,7 +991,7 @@ test "over HTTP/2 a request goes on a new connection while those open are at the
 	for (const settings of [one, ""]) {
 		const c = new Client()
 		c.tls.roots = cfg.cert
-		c.timeout = second
+		c.stallTimeout = second
 		const l = listen("127.0.0.1:0")
 		const url = `https://localhost:${l.addr.port}/`
 		const ready = new Signal()
@@ -1034,7 +1035,7 @@ test "over HTTP/2 a request refused goes again on a new connection, as the serve
 	cfg.alpn = ["h2"]
 	const c = new Client()
 	c.tls.roots = cfg.cert
-	c.timeout = second
+	c.stallTimeout = second
 	const l = listen("127.0.0.1:0")
 	const done = new Signal()
 	const peer = async (() => {
@@ -1068,7 +1069,7 @@ test "over HTTP/2 headerTimeout as it is at each request bounds the wait for its
 	cfg.alpn = ["h2"]
 	const c = new Client()
 	c.tls.roots = cfg.cert
-	c.timeout = 2 * second
+	c.stallTimeout = 2 * second
 	const l = listen("127.0.0.1:0")
 	const url = `https://localhost:${l.addr.port}/`
 	// The first request answered, then pings every 20 ms, 50 times at most, the second never.
@@ -1148,10 +1149,10 @@ test "a response that comes while the request body goes, as an echo's past what 
 		body += body
 	}
 	const s = server()
-	s.timeout = second
+	s.stallTimeout = second
 	const job = async s.serve(app)
 	const c = new Client()
-	c.timeout = second
+	c.stallTimeout = second
 	const url = `http://${s.addr}/echo`
 	assert c.send(new Request("POST", url, body)).body.text() == body
 	assert c.send(new Request("POST", url, new Pieces([body]))).body.text() == body
@@ -1204,7 +1205,7 @@ test "over TLS headerTimeout bounds a read begun before the request's end, a par
 	const job = async part()
 	const c = new Client()
 	c.tls.roots = cfg.cert
-	c.timeout = second
+	c.stallTimeout = second
 	c.headerTimeout = 100 * millisecond
 	const t0 = monotonic()
 	let kind = ""
@@ -1468,6 +1469,313 @@ test "statusText is Go's reason phrase, which the status line carries" {
 		assert startsWith(c.read(200)!, line)
 		c.close()
 	}
+	s.close()
+	await job
+}
+
+/// n bytes, or without end if negative, each 10 ms after the last.
+class Ticks implements Reader {
+	n: i32
+
+	constructor(n: i32) { this.n = n }
+
+	read(n: i32): string | null throws IoError {
+		if (this.n == 0) {
+			return null
+		}
+		this.n--
+		sleep(10 * millisecond)
+		return "x"
+	}
+}
+
+/// Answers slowly.
+function slow(req: Request): Response throws IoError | ParseError {
+	switch (req.url.path) {
+		case "/ticks": return new Response(200, new Ticks(-1))
+		case "/few": return new Response(200, new Ticks(20)) // For 200 ms, of no known length.
+		case "/twenty":
+			const res = new Response(200)
+			res.body = new Body(new Ticks(20), 20)
+			return res
+		case "/hop":
+			sleep(40 * millisecond)
+			return redirect("/hop")
+		case "/wait":
+			sleep(second)
+			return text("late")
+		case "/sip":
+			while (req.body.read(1 << 16) != null) {
+				sleep(10 * millisecond)
+			}
+			return text("sipped")
+		default: return app(req)
+	}
+}
+
+/// Runs f with a client of a server of slow, its URL and that server, over HTTP/1.1, over it in TLS, and over HTTP/2.
+function overEach(f: (c: Client, base: string, s: Server) => void throws IoError | ParseError) {
+	for (const alpn of ["", "http/1.1", "h2"]) {
+		const s = server()
+		const c = new Client()
+		const port = s.addr.slice(indexOf(s.addr, ":"), s.addr.length)
+		if (alpn != "") {
+			s.tls = certified()
+			s.tls.alpn = [alpn]
+			c.tls.roots = s.tls.cert
+		}
+		const job = async s.serve(slow)
+		f(c, if (alpn == "") `http://127.0.0.1${port}` else `https://localhost${port}`, s)
+		c.close()
+		s.close()
+		await job
+	}
+}
+
+/// Reads b to its end, or till it fails: the kind of its failure, "" for none.
+function drained(b: Reader): string {
+	try {
+		while (b.read(1 << 16) != null) {}
+		return ""
+	} catch (e: IoError) {
+		return e.kind
+	}
+}
+
+test "a client's timeout ends a response's body that keeps coming, though send has returned" {
+	overEach((c, base, _) => {
+		const t = monotonic()
+		c.timeout = 105 * millisecond
+		const res = c.send(new Request("GET", `${base}/ticks`))
+		assert drained(res.body) == "TimedOut" && monotonic() - t == 105 * millisecond
+	})
+}
+
+test "a client's timeout ends a response's body whose bytes wait to be read" {
+	overEach((c, base, _) => {
+		c.timeout = 100 * millisecond
+		const res = c.send(new Request("GET", `${base}/huge`))
+		assert res.body.read(10)!.length > 0
+		sleep(200 * millisecond)
+		const t = monotonic()
+		assert drained(res.body) == "TimedOut" && monotonic() == t
+	})
+}
+
+test "a client's timeout ends a send whose response's short body, read with its head, trickles" {
+	overEach((c, base, _) => {
+		const t = monotonic()
+		c.timeout = 105 * millisecond
+		assert c.send(new Request("GET", `${base}/twenty`)) throws new IoError("TimedOut", "send", base)
+		assert monotonic() - t == 105 * millisecond
+	})
+}
+
+test "a client's timeout ends an upload the server drains slowly, though each write goes on" {
+	let mib = "x"
+	while (mib.length < 1 << 20) {
+		mib += mib
+	}
+	const pieces: string[] = []
+	for (const _ of 1 ... 64) {
+		pieces.push(mib)
+	}
+	overEach((c, base, _) => {
+		const t = monotonic()
+		c.timeout = 105 * millisecond
+		const req = new Request("POST", `${base}/sip`, new Pieces([...pieces]))
+		assert c.send(req) throws new IoError("TimedOut", "send", base)
+		assert monotonic() - t == 105 * millisecond
+	})
+}
+
+test "a client's timeout is one for all of a send's redirects, whatever Request a middleware sends" {
+	overEach((c, base, _) => {
+		c.timeout = 105 * millisecond
+		for (const _ of 1 ... 2) {
+			const t = monotonic()
+			assert c.send(new Request("GET", `${base}/hop`)) throws new IoError("TimedOut", "send", base)
+			assert monotonic() - t == 105 * millisecond
+			c.use((req, next) => next(new Request(req.method, req.url)))
+		}
+	})
+}
+
+test "a Request sent twice at once has a timeout for each send, its own or the client's" {
+	overEach((c, base, _) => {
+		c.timeout = 10 * millisecond
+		const req = new Request("GET", `${base}/wait`)
+		req.timeout = 100 * millisecond
+		const t = monotonic()
+		const one = async c.send(req)
+		sleep(50 * millisecond)
+		const two = async c.send(req)
+		assert (await one) throws new IoError("TimedOut", "send", base)
+		assert monotonic() - t == 100 * millisecond
+		assert (await two) throws new IoError("TimedOut", "send", base)
+		assert monotonic() - t == 150 * millisecond
+		req.timeout = 0
+		assert c.send(req).body.text() == "late"
+	})
+}
+
+test "a connection kept past the timeout of the request it was made for serves another" {
+	overEach((c, base, s) => {
+		c.timeout = 100 * millisecond
+		for (const _ of 1 ... 3) {
+			assert c.send(new Request("GET", `${base}/hello`)).body.text() == "hello"
+			sleep(150 * millisecond)
+		}
+		assert s.conns == 1
+	})
+}
+
+test "over HTTP/2 a request past its timeout ends alone, another on its connection going on" {
+	const s = h2server()
+	const job = async s.serve(slow)
+	const c = new Client()
+	c.tls.roots = s.tls!.cert
+	const base = `https://localhost${s.addr.slice(indexOf(s.addr, ":"), s.addr.length)}`
+	assert c.send(new Request("GET", `${base}/hello`)).body.text() == "hello"
+	const other = async c.send(new Request("GET", `${base}/twenty`)).body.text()
+	const req = new Request("GET", `${base}/ticks`)
+	req.timeout = 55 * millisecond
+	assert drained(c.send(req).body) == "TimedOut"
+	assert (await other).length == 20 && s.conns == 1
+	c.close()
+	s.close()
+	await job
+}
+
+test "a timeout does not end a connection upgraded" {
+	const s = server()
+	const job = async s.serve(app)
+	const c = new Client()
+	c.timeout = 100 * millisecond
+	const req = new Request("GET", `http://${s.addr}/up`)
+	req.headers.set("upgrade", "echo")
+	req.headers.set("connection", "Upgrade")
+	const up = c.send(req).stream!
+	sleep(second)
+	assert up.read(1) == "!"
+	up.write("hi")
+	assert up.read(2) == "hi"
+	up.close()
+	s.close()
+	await job
+}
+
+test "get and post take a timeout" {
+	const s = server()
+	const job = async s.serve(slow)
+	const base = `http://${s.addr}`
+	const t = monotonic()
+	assert get(`${base}/wait`, 100 * millisecond) throws new IoError("TimedOut", "send", base)
+	assert post(`${base}/wait`, "x", "text/plain", 100 * millisecond) throws new IoError("TimedOut", "send", base)
+	assert monotonic() - t == 200 * millisecond
+	assert drained(get(`${base}/ticks`).body) == "TimedOut"
+	assert monotonic() - t == 200 * millisecond + 30 * second
+	s.close()
+	await job
+}
+
+test "a timeout bounds connecting too, a TLS handshake never answered and a proxy's tunnel" {
+	const l = listen("127.0.0.1:0")
+	const c = new Client()
+	c.timeout = 100 * millisecond
+	const t = monotonic()
+	const base = `https://${l.addr}`
+	assert c.send(new Request("GET", base)) throws new IoError("TimedOut", "send", base)
+	c.proxy = _ => Url.parse(`http://${l.addr}`)
+	assert c.send(new Request("GET", "https://localhost/")) throws new IoError("TimedOut", "send", "https://localhost")
+	assert monotonic() - t == 200 * millisecond
+	l.close()
+}
+
+test "over HTTP/2 a connection silent for the whole of a request's timeout is given no other" {
+	const cfg = certified()
+	cfg.alpn = ["h2"]
+	const c = new Client()
+	c.tls.roots = cfg.cert
+	const l = listen("127.0.0.1:0")
+	const url = `https://localhost:${l.addr.port}/`
+	const done = new Signal()
+	const peer = async (() => {
+		try {
+			// Each connection answers its first request alone.
+			for (const _ of 1 ... 2) {
+				const t = tlsServer(l.accept(), cfg)
+				t.write(frame(4, 0, 0, ""))
+				untilHead(t)
+				t.write(frame(1, 5, 1, new Encoder().encode([[":status", "204"]])))
+			}
+			done.wait()
+		} catch (e: IoError) {}
+	})()
+	assert c.send(new Request("GET", url)).status == 204
+	sleep(second)
+	assert c.send(new Request("GET", url)) throws new IoError("TimedOut", "send", `https://localhost:${l.addr.port}`)
+	assert c.send(new Request("GET", url)).status == 204
+	c.close()
+	l.close()
+	done.wake()
+	await peer
+}
+
+test "a response's body that times out ends its connection, though it is not closed" {
+	const l = listen("127.0.0.1:0")
+	const peer = async (() => {
+		const c = l.accept()
+		c.read(1000)
+		c.write("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\npart")
+		const t = monotonic()
+		assert c.read(1) == null
+		c.close()
+		return monotonic() - t
+	})()
+	const c = new Client()
+	c.stallTimeout = second
+	const res = c.send(new Request("GET", `http://${l.addr}/`))
+	assert drained(res.body) == "TimedOut"
+	assert await peer == second
+	l.close()
+}
+
+test "a body that times out between its pieces leaves an HTTP/2 connection to the next request" {
+	const s = h2server()
+	const job = async s.serve(slow)
+	const c = new Client()
+	c.tls.roots = s.tls!.cert
+	const base = `https://localhost${s.addr.slice(indexOf(s.addr, ":"), s.addr.length)}`
+	assert c.send(new Request("GET", `${base}/hello`)).body.text() == "hello"
+	const other = async c.send(new Request("GET", `${base}/wait`)) // Holds the connection open till the end.
+	c.timeout = 55 * millisecond
+	const res = c.send(new Request("GET", `${base}/ticks`))
+	assert (() => {
+		while (res.body.read(1) != null) {
+			sleep(millisecond) // So the last read starts after the last piece came.
+		}
+	})() throws new IoError("TimedOut", "read", "body")
+	assert c.send(new Request("GET", `${base}/hello`)).body.text() == "hello" && s.conns == 1
+	assert (await other).body.text() == "late"
+	c.close()
+	s.close()
+	await job
+}
+
+test "an HTTP/2 body whose end comes past the timeout is TimedOut though read only after, one come before it whole" {
+	const s = h2server()
+	const job = async s.serve(slow)
+	const c = new Client()
+	c.tls.roots = s.tls!.cert
+	const url = `https://localhost${s.addr.slice(indexOf(s.addr, ":"), s.addr.length)}/few`
+	for (const [ms, kind] of [[100, "TimedOut"], [300, ""]] as [i64, string][]) {
+		c.timeout = ms * millisecond
+		const res = c.send(new Request("GET", url))
+		sleep(400 * millisecond)
+		assert drained(res.body) == kind
+	}
+	c.close()
 	s.close()
 	await job
 }

@@ -185,6 +185,8 @@ const char *bober_io_kind(long r);
 long bober_io_ready(int fd, int write, long timeout);
 /// Parks for ns.
 void bober_io_sleep(long ns);
+/// As bober_park, but for timeout ns at most: 0 once they passed, else 1.
+int bober_io_park(long timeout);
 /// Waits for I/O, a child process to exit or the soonest deadline, and wakes the waiting fibers.
 /// Called by bober_park once no fiber is ready. Returns 0 if no event can wake a fiber.
 int bober_io_wait(void);

@@ -1260,9 +1260,7 @@ test "a response's head not come by its deadline resets its stream alone, though
 	})()
 	const [c, t] = connect(l)
 	c.timeout = 2 * second
-	c.headTimeout = 200 * millisecond
-	assert c.request(get("/a"), null) throws new IoError("TimedOut", "read", "head")
-	c.headTimeout = 0
+	assert c.request(get("/a"), null, 200 * millisecond) throws new IoError("TimedOut", "read", "head")
 	assert c.request(get("/b"), null)[0] == [[":status", "200"]]
 	c.close()
 	await job
@@ -1286,10 +1284,9 @@ test "a connection that refused a stream is not free till the peer ends one, tho
 	})()
 	const [c, t] = connect(l)
 	c.timeout = 2 * second
-	c.headTimeout = 200 * millisecond
 	const a = async (() => {
 		try {
-			c.request(get("/a"), null)
+			c.request(get("/a"), null, 200 * millisecond)
 		} catch (e: IoError) {
 			return e.what
 		}
@@ -1322,8 +1319,7 @@ test "a response's head is waited for from the request's end, however long its u
 	const job = async serve(l, 100)
 	const [c, t] = connect(l)
 	const post: Head = [[":method", "POST"], [":scheme", "https"], [":path", "/count"], [":authority", "localhost"]]
-	c.headTimeout = 200 * millisecond
-	assert readAll(c.request(post, new Slow(48))[1]) == "3145728"
+	assert readAll(c.request(post, new Slow(48), 200 * millisecond)[1]) == "3145728"
 	c.close()
 	l.close()
 	await job
@@ -1722,4 +1718,102 @@ test "the peer's preface is not waited for past the timeout, though it comes a b
 	t.close()
 	l.close()
 	await serving
+}
+
+test "a request is over by its time, though a peer that stopped reading holds the writes of another" {
+	const l = net.listen("127.0.0.1:0")
+	const gone = new Signal()
+	const job = async (() => {
+		try {
+			const t = tls.server(l.accept(), own)
+			// Windows as large as can be, so that only the sockets' buffers hold an upload.
+			t.write(frame(4, 0, 0, String.fromBytes([0, 4, 0x7f, 0xff, 0xff, 0xff]))
+				+ frame(8, 0, 0, String.fromBytes([0x7f, 0, 0, 0])))
+			gone.wait()
+			return until(t, 1, 24, 3)
+		} catch (e: IoError) {
+			return false
+		}
+	})()
+	const [c, _] = connect(l)
+	const t = monotonic()
+	const up = async (() => {
+		try {
+			c.request([[":method", "POST"], [":scheme", "https"], [":path", "/"], [":authority", "localhost"]],
+				new Slow(1000), 0, t + 7 * second)
+		} catch (e: IoError) {
+			return e.kind
+		}
+		return ""
+	})()
+	pause(5 * second)
+	assert c.request(get("/"), null, 0, t + 6 * second) throws new IoError("TimedOut", "read", "head")
+	assert monotonic() - t == 6 * second && !c.free() // Nothing came for a while: the peer may be gone.
+	assert await up == "TimedOut"
+	gone.wake()
+	assert !await job // Never opened, as the lock was not free until its time.
+	c.close()
+	l.close()
+}
+
+test "a body given up on stays so, though its trailers come before its reset can go" {
+	const l = net.listen("127.0.0.1:0")
+	const late = new Signal()
+	const gone = new Signal()
+	const job = async (() => {
+		try {
+			const t = tls.server(l.accept(), own)
+			t.write(frame(4, 0, 0, String.fromBytes([0, 4, 0x7f, 0xff, 0xff, 0xff]))
+				+ frame(8, 0, 0, String.fromBytes([0x7f, 0, 0, 0])))
+			assert until(t, 1, 24, 1)
+			t.write(frame(1, 4, 1, "\x88") + frame(0, 0, 1, "part"))
+			late.wait()
+			t.write(frame(1, 5, 1, "\x00\x01x\x01y"))
+			gone.wait()
+			t.close()
+		} catch (e: IoError) {}
+	})()
+	const [c, _] = connect(l)
+	const t = monotonic()
+	const body = c.request(get("/"), null, 0, t + 6 * second)[1]
+	assert body.read(4) == "part"
+	const up = async (() => {
+		try {
+			c.request([[":method", "POST"], [":scheme", "https"], [":path", "/"], [":authority", "localhost"]],
+				new Slow(1000), 0, t + 9 * second)
+		} catch (e: IoError) {}
+	})()
+	assert body.read(4) throws new IoError("TimedOut", "read", "body")
+	late.wake()
+	pause(second)
+	assert body.read(4) throws new IoError("TimedOut", "read", "body")
+	gone.wake()
+	await up
+	c.close()
+	l.close()
+	await job
+}
+
+test "a request past its time while the lock is held ends a connection silent since, though the write stays parked" {
+	const l = net.listen("127.0.0.1:0")
+	const job = async (() => {
+		try {
+			const t = tls.server(l.accept(), own)
+			t.timeout = 0
+			t.write(frame(4, 0, 0, ""))
+			while (true) {
+				t.write(frame(6, 0, 0, "12345678")) // Pings, whose answers it never reads.
+			}
+		} catch (e: IoError) {}
+	})()
+	const [c, s] = connect(l)
+	c.timeout = 0
+	pause(second)
+	const t = monotonic()
+	assert c.request(get("/"), null, 0, t + second) throws new IoError("TimedOut", "read", "head")
+	s.deadline = t + 2 * second
+	pause(millisecond)
+	assert s.read(1) throws new IoError("BadResource", "read", "localhost")
+	l.close()
+	await job
 }

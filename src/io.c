@@ -495,13 +495,18 @@ static long result_on(int fd, int write, long r) {
   return result(r);
 }
 
-/// Parks on w, initially zero but for an optional cancel, until wake gives its result or timeout passes.
-static long park(Wait *w, long timeout) {
+/// Has this fiber wait on w, initially zero but for an optional cancel, until wake gives its result or timeout passes.
+static void enlist(Wait *w, long timeout) {
   long t = timeout ? bober_mono() : 0;  // a deadline past the largest long saturates to it, which never comes
   w->fiber = bober_self();
   w->deadline = !timeout ? 0 : timeout > LONG_MAX - t ? LONG_MAX : t + timeout, w->nth = io.nth++, io.waiting++;
   w->level = io.level;
   if (w->deadline) io.heap = fit(io.heap, &io.room, io.deadlines, sizeof *io.heap), sift(w, io.deadlines++);
+}
+
+/// Parks on w, as enlist takes it, until it is done: its result.
+static long park(Wait *w, long timeout) {
+  enlist(w, timeout);
   while (!w->done) bober_park();
   return w->result;
 }
@@ -754,6 +759,13 @@ long bober_io_ready(int fd, int write, long timeout) {
 
 void bober_io_sleep(long ns) {
   if (ns > 0) park(&(Wait){0}, ns);
+}
+
+int bober_io_park(long timeout) {
+  Wait w = {0};
+  enlist(&w, timeout), bober_park();
+  if (!w.done) unheap(&w), io.waiting--;
+  return !w.done;
 }
 
 /// Wakes those whose deadline came.

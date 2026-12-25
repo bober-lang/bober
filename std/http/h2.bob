@@ -7,7 +7,7 @@ import { HashMap } from "../collections/hashmap"
 import { ReadCloser, Reader, Stream as IoStream } from "../io"
 import { max, min } from "../math"
 import { chr, lower, parseInt } from "../string"
-import { deadline, monotonic, second } from "../time"
+import { deadline, monotonic, second, sooner } from "../time"
 import { ParseError } from "../types"
 import { Buffered, isTarget, isToken, isValue } from "./h1"
 import { Decoder, Encoder } from "./hpack"
@@ -20,6 +20,9 @@ export type Handle = (head: Head, body: Body | null) => [Head, ReadCloser | null
 /// What a Conn runs on: a tls.Conn, or a net.Conn for h2c.
 export interface Socket {
 	...IoStream
+
+	/// As a net.Conn's; a Conn's is 0, as it outlives any one request.
+	deadline: i64
 
 	end()
 	shutdown() throws IoError
@@ -67,7 +70,8 @@ const pseudos = [":method", ":scheme", ":authority", ":path", ":status"]
 
 /// One request and its response.
 class Stream {
-	readonly id: i64
+	/// 0 until a client's is opened.
+	id: i64
 	/// The peer's head, once it has come.
 	head: Head | null = null
 	/// Whether the peer's half has ended, and the fault that ended the stream, if one did.
@@ -95,12 +99,17 @@ class Stream {
 	used: i64 = 0
 	/// Whether the peer waits for 100 Continue before the body, which the first read asks for.
 	expect = false
-	/// When a client's final head is due, once our half has ended; 0 for never.
+	/// When a client's request began, when our half ended, and when a client's request must be over, its response come;
+	/// 0 for never.
+	began: i64 = 0
+	went: i64 = 0
 	by: i64 = 0
+	/// Whether a fiber waits that ends it at by.
+	timed = false
 	/// Woken on any of these changing.
 	changed = new Signal()
 
-	constructor(id: i64, window: i64) {
+	constructor(id: i64 = 0, window: i64 = 0) {
 		this.id = id
 		this.window = window
 	}
@@ -115,9 +124,6 @@ export class Conn {
 	timeout: i64
 	/// From the last stream's end, or the start, to the next stream, whatever else the peer sends meanwhile.
 	idleTimeout: i64 = 60 * second
-	/// For a client's final head from its request's end, checked as frames come, past which its stream alone is reset
-	/// and the request TimedOut; 0 for none.
-	headTimeout: i64 = 0
 	/// Of a head's names and values together, and of its encoded block.
 	maxHeaders: i64
 	/// Streams the peer may have open, or being answered, at once on a server, past which it refuses them; a client
@@ -161,6 +167,8 @@ export class Conn {
 	/// When the connection last went busy, a stream ended, or, while one was open, a HEADERS, CONTINUATION, or DATA
 	/// with bytes or END_STREAM came; at first, the start.
 	private quiet = monotonic()
+	/// When the last frame came, whatever it was.
+	private heard = monotonic()
 
 	/// Over s, read through b, closed as the connection ends; a client's SETTINGS, maxHeaders among them, go at once
 	/// and its reads on a fiber of its own from here on; a server's reads in serve.
@@ -176,41 +184,23 @@ export class Conn {
 		}
 	}
 
-	/// A request's response: its head and body. Waits for a stream while the peer has as many open as it allows.
-	request(head: Head, body: Reader | null): [Head, Body] throws IoError {
-		// The id is taken with the lock: a HEADERS must follow those of lower ids.
-		while (!this.closed && (this.writing || this.streams.size >= this.peerStreams)) {
-			if (this.writing) {
-				this.wrote.wait()
-			} else {
-				this.flow.wait()
-			}
-		}
-		if (this.closed) {
-			// Nothing sent: the request may go again elsewhere, unless the peer let none go for the timeout.
-			const e = this.failed
-			throw if (e != null && e.kind == "TimedOut" && this.peerStreams == 0) e
-				else new IoError("ConnectionReset", "write", "goaway")
-		}
-		this.writing = true
-		const st = new Stream(this.next, this.peerWindow)
-		st.writes++ // Its head's, the lock taken above as take would.
-		this.next += 2
-		const idle = this.streams.size == 0
-		this.streams.set(st.id, st)
+	/// A request's response: its head and body. Waits for a stream while the peer has as many open as it allows; for the
+	/// final head headTimeout ns from the request's end, 0 for none; and for all of it, the body's reads among them,
+	/// until by, in ns of monotonic(), 0 for never. Past either its stream alone is reset, and it is TimedOut: what it
+	/// has to write goes on fibers of its own, so a peer that stops reading does not hold it longer.
+	request(head: Head, body: Reader | null, headTimeout: i64 = 0, by: i64 = 0): [Head, Body] throws IoError {
+		const st = new Stream()
+		st.by = by
+		st.began = monotonic()
 		st.bare = head.some(p => p[0] == ":method" && p[1] == "HEAD")
-		this.head(st, head, body == null)
-		if (idle) {
-			this.quiet = monotonic() // After the head, which may end the request: the peer has a whole timeout after.
-		}
-		if (this.next > 0x7fffffff) {
-			this.close() // Ids run out: requests go on a new connection (RFC 9113 §5.1.1).
-		}
-		if (body != null) {
-			const job = async this.upload(st, body)
-		}
+		const job = async this.open(st, head, body)
 		while (st.failed == null && (st.head == null || interim(st.head))) {
-			st.changed.wait()
+			const due = if (st.sent) deadline(headTimeout, st.went) else 0
+			st.timed = true
+			if (!st.changed.wait(sooner(by, due)) && (st.head == null || interim(st.head))) {
+				this.drop(st, new IoError("TimedOut", "read", "head"))
+			}
+			st.timed = false
 		}
 		if (st.head == null || interim(st.head)) {
 			throw st.failed!
@@ -234,6 +224,24 @@ export class Conn {
 		}
 	}
 
+	/// Ends st with e for its caller, unless it has ended, without waiting: the peer is told on a fiber of its own.
+	drop(st: Stream, e: IoError) {
+		if (st.failed != null || st.ended && st.sent) {
+			return
+		}
+		this.lose(st, e)
+		this.flow.wake() // Its writer, waiting for a stream, a window or, not begun, the lock, stops.
+		this.wrote.wake()
+		if (st.id != 0) {
+			const job = async (() => {
+				try {
+					this.send(frame(rst, 0, st.id, big(cancel, 4)))
+				} catch (e: IoError) {}
+				this.finish(st) // Not before, as the peer counts it among those open till then.
+			})()
+		}
+	}
+
 	/// Resets st with code, unless it has ended, failing it with e.
 	reset(st: Stream, code: i64, e: IoError = new IoError("ConnectionReset", "read", "reset")) {
 		if (st.failed != null || st.ended && st.sent) {
@@ -245,7 +253,8 @@ export class Conn {
 		this.kill(st, e)
 	}
 
-	/// Credits n bytes read of st's body to its window, once half of it is used, and to the connection's.
+	/// Credits n bytes read of st's body to its window, once half of it is used, and to the connection's; without
+	/// waiting.
 	credit(st: Stream, n: i32) {
 		st.used += n
 		if (st.used >= streamWindow / 2 && !st.ended) {
@@ -253,11 +262,23 @@ export class Conn {
 			const k = st.used
 			st.left += k
 			st.used = 0
-			try {
-				this.send(frame(update, 0, st.id, big(k, 4)), st)
-			} catch (e: IoError) {}
+			const job = async this.widen(st, k)
 		}
 		this.grant()
+	}
+
+	/// Tells the peer of k bytes more in the window of st, or, for null, of the connection, which gives every stream's
+	/// peer its turn.
+	private widen(st: Stream | null, k: i64) {
+		try {
+			this.send(frame(update, 0, st?.id ?? 0, big(k, 4)), st)
+			if (st == null) {
+				const now = monotonic()
+				for (const st of this.streams.values().toArray()) {
+					st.since = now
+				}
+			}
+		} catch (e: IoError) {}
 	}
 
 	/// Writes 100 Continue on st, once, if the peer waits for it: nothing of the body came, and no head went.
@@ -302,13 +323,6 @@ export class Conn {
 		let first = true
 		let began: i64 = 0 // When the last HEADERS came, which a block in progress began with.
 		while (true) {
-			// A head overdue resets its stream alone, though frames for others keep the connection going.
-			const t0 = monotonic()
-			for (const st of if (this.headTimeout == 0) [] else this.streams.values().toArray()) {
-				if (st.by != 0 && st.by <= t0 && (st.head == null || interim(st.head))) {
-					this.reset(st, cancel, new IoError("TimedOut", "read", "head"))
-				}
-			}
 			const idle = this.streams.size == 0
 			const block = this.blockId != 0
 			// The peer's preface is waited on, as for a stream, and so is the peer by a client it lets open no stream.
@@ -393,6 +407,7 @@ export class Conn {
 				throw this.fault(protocolError, "stream")
 			}
 			first = false
+			this.heard = monotonic()
 			const st = this.streams.get(id)
 			// Whether the frame moves a stream on: a head's block, which began bounds, or DATA with bytes or
 			// END_STREAM; others leave quiet be. A writer a WINDOW_UPDATE lets send is not waiting, though yet to run,
@@ -547,7 +562,7 @@ export class Conn {
 	/// less, on a server, what open streams hold unread, so that stays within it.
 	private grant() {
 		if (this.failed != null) {
-			return // Else fail() could wait on a stuck write to announce a window no one will use.
+			return // No one will use it.
 		}
 		let held: i64 = 0
 		for (const st of this.streams.values().toArray()) {
@@ -557,13 +572,7 @@ export class Conn {
 		const k = room - this.left
 		if (k > 0 && k >= room / 2) {
 			this.left += k // Counted before the write, as credit does.
-			try {
-				this.send(frame(update, 0, 0, big(k, 4)))
-				const now = monotonic()
-				for (const st of this.streams.values().toArray()) {
-					st.since = now
-				}
-			} catch (e: IoError) {}
+			const job = async this.widen(null, k)
 		}
 	}
 
@@ -577,6 +586,11 @@ export class Conn {
 		if (head == null || st.ended || interim(head) || st.left < 0
 			|| length != null && (st.got > length || end && st.got != length)) {
 			this.reset(st, if (st.ended) streamClosed else if (st.left < 0) flowError else protocolError)
+			return
+		}
+		// Else who waits ends it, as p may have come in time, and this fiber been kept from running.
+		if (st.by != 0 && !st.timed && monotonic() >= st.by) {
+			this.drop(st, new IoError("TimedOut", "read", "body"))
 			return
 		}
 		st.buf += p
@@ -606,7 +620,8 @@ export class Conn {
 		} catch (e: ParseError) {
 			throw this.fault(if (e.kind == "range") calm else compressionError, "headers")
 		}
-		const st = this.streams.get(id)
+		const found = this.streams.get(id)
+		const st = if (found?.failed == null) found else null // One dropped, its reset yet to go, is as one gone.
 		const had = if (st == null) null else st.head
 		if (st != null && had != null) {
 			// A client's interim response, which the final one follows; else trailers, dropped, which must end the
@@ -727,14 +742,52 @@ export class Conn {
 		}
 	}
 
-	/// Writes body as st's on a fiber of its own, so that the response can be read meanwhile; its error fails the
-	/// stream.
-	private upload(st: Stream, body: Reader) {
+	/// Opens a client's st once it may, and writes head and body as its, on a fiber of its own, so that the response can
+	/// be read, or given up, meanwhile; its error fails st.
+	private open(st: Stream, head: Head, body: Reader | null) {
 		this.busy++
 		try {
-			this.stream(st, body)
+			// The id is taken with the lock: a HEADERS must follow those of lower ids.
+			while (!this.closed && st.failed == null && (this.writing || this.streams.size >= this.peerStreams)) {
+				if (this.writing) {
+					this.wrote.wait()
+				} else {
+					this.flow.wait()
+				}
+			}
+			if (st.failed != null) {
+				this.idle() // Its failing may have closed the connection.
+				return
+			}
+			if (this.closed) {
+				// Nothing sent: the request may go again elsewhere, unless the peer let none go for the timeout.
+				const e = this.failed
+				throw if (e != null && e.kind == "TimedOut" && this.peerStreams == 0) e
+					else new IoError("ConnectionReset", "write", "goaway")
+			}
+			this.writing = true
+			st.id = this.next
+			st.window = this.peerWindow
+			st.writes++ // Its head's, the lock taken above as take would.
+			this.next += 2
+			const idle = this.streams.size == 0
+			this.streams.set(st.id, st)
+			this.head(st, head, body == null)
+			if (idle) {
+				this.quiet = monotonic() // After the head, which may end the request: the peer has a whole timeout after.
+			}
+			if (this.next > 0x7fffffff) {
+				this.close() // Ids run out: requests go on a new connection (RFC 9113 §5.1.1).
+			}
+			if (body != null) {
+				this.stream(st, body)
+			}
 		} catch (e: IoError) {
-			this.reset(st, cancel, e)
+			if (st.id == 0) {
+				this.lose(st, e)
+			} else {
+				this.reset(st, cancel, e)
+			}
 		} finally {
 			this.busy--
 			this.flow.wake()
@@ -769,8 +822,7 @@ export class Conn {
 		}
 		this.write(out, st)
 		if (end) {
-			this.sent(st)
-			this.finish(st)
+			this.over(st)
 		}
 	}
 
@@ -781,6 +833,9 @@ export class Conn {
 		let n: i64 = 0
 		const length = st.promised
 		while (true) {
+			if (st.failed != null) {
+				throw st.failed
+			}
 			const piece = body.read(1 << 16)
 			if (piece != null) {
 				n += piece.length
@@ -794,14 +849,16 @@ export class Conn {
 				break
 			}
 		}
-		this.sent(st)
-		this.finish(st)
+		this.over(st)
 	}
 
-	/// Writes s as DATA of st, as the windows allow.
+	/// Writes s as DATA of st, as the windows allow, by when st must be over.
 	private data(st: Stream, s: string, end: bool) throws IoError {
 		let at = 0
 		while (true) {
+			if (st.by != 0 && monotonic() >= st.by) {
+				throw new IoError("TimedOut", "write", "body")
+			}
 			const left = (s.length - at) as i64
 			while (left > 0 && (st.window <= 0 || this.window <= 0)) {
 				if (st.failed != null) {
@@ -811,8 +868,11 @@ export class Conn {
 					throw this.failed
 				}
 				st.parked = true
-				this.flow.wait()
+				const woken = this.flow.wait(st.by)
 				st.parked = false
+				if (!woken) {
+					throw new IoError("TimedOut", "write", "body")
+				}
 			}
 			let n = left
 			if (left > 0) {
@@ -940,21 +1000,35 @@ export class Conn {
 		this.flow.wake()
 	}
 
+	/// Fails st with e, and forgets it.
 	private kill(st: Stream, e: IoError) {
-		st.failed = e
+		this.lose(st, e)
+		this.finish(st)
+	}
+
+	/// Fails st with e, unless something has, waking who waits on it. A client's connection on which nothing came from
+	/// st's start until it timed out may be dead: it takes no more streams, and ends once those open have.
+	private lose(st: Stream, e: IoError) {
+		st.failed ??= e
+		if (!this.server && e.kind == "TimedOut" && this.heard < st.began) {
+			this.closed = true
+		}
 		// What it holds unread, past the window once forgotten, goes, and reads fail; a client's whole response is kept.
 		if (st.buf.length > 0 && (this.server || !st.ended)) {
 			st.buf = ""
 			st.ended = false
 		}
 		st.changed.wake()
-		this.finish(st)
 	}
 
-	/// Ends our half of st, from which a client's final head is due within its wait.
-	private sent(st: Stream) {
+	/// Ends our half of st, from which a client's final head is due. One dropped meanwhile is forgotten by its reset.
+	private over(st: Stream) {
 		st.sent = true
-		st.by = deadline(this.headTimeout)
+		st.went = monotonic()
+		st.changed.wake()
+		if (st.failed == null) {
+			this.finish(st)
+		}
 	}
 
 	/// Forgets st once both halves have ended, what it holds unread no longer counted against a server's window.
@@ -1003,9 +1077,13 @@ export class Body implements ReadCloser {
 	read(n: i32): string | null throws IoError {
 		const st = this.st
 		this.c.proceed(st)
+		const now = monotonic()
+		if (st.by != 0 && now >= st.by && !st.ended) {
+			this.c.drop(st, new IoError("TimedOut", "read", "body")) // Though bytes may wait.
+		}
 		// The turn the peer's from here: a read has a whole timeout, however long the reader took to begin it, but
 		// not one more for each empty frame that wakes it.
-		st.since = monotonic()
+		st.since = now
 		while (st.buf.length == 0) {
 			if (st.ended) {
 				return null
@@ -1014,8 +1092,12 @@ export class Body implements ReadCloser {
 				throw st.failed
 			}
 			st.reading = true
-			st.changed.wait()
+			st.timed = true
+			if (!st.changed.wait(st.by) && st.buf.length == 0 && !st.ended) {
+				this.c.drop(st, new IoError("TimedOut", "read", "body"))
+			}
 			st.reading = false
+			st.timed = false
 		}
 		const k = if (n < st.buf.length) n else st.buf.length
 		const s = st.buf.slice(0, k)
@@ -1027,7 +1109,7 @@ export class Body implements ReadCloser {
 	/// Sends 100 Continue if the peer waits for it, as a response that streams may read the body after its head.
 	proceed() throws IoError { this.c.proceed(this.st) }
 	/// Ends it unread, cancelling the stream.
-	close() { this.c.reset(this.st, cancel) }
+	close() { this.c.drop(this.st, new IoError("ConnectionReset", "read", "reset")) }
 }
 
 /// A response head's status; "" if it is not one.

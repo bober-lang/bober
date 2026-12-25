@@ -15,7 +15,8 @@ import { Addr, Conn, Listener, dial, listen } from "./net"
 import { env } from "./process"
 import { dot, isAlphanumeric, isDigit, toUpper } from "./ascii"
 import { chr, lower, parseInt, split, trim } from "./string"
-import { deadline, httpDate, monotonic, now, second } from "./time"
+import { max } from "./math"
+import { deadline, httpDate, monotonic, now, second, sooner } from "./time"
 import * as tls from "./tls"
 import { Decodable, ParseError } from "./types"
 import { Url, unescape } from "./url"
@@ -149,6 +150,8 @@ export class Request {
 	body: Body
 	/// On a server, the connection's peer.
 	remote: Addr | null = null
+	/// Sent by a Client, in place of its timeout; null for that.
+	timeout: i64 | null = null
 
 	constructor(method: string, url: string | Url, body: BodyInit = null) throws ParseError {
 		this.method = upper(method)
@@ -360,13 +363,19 @@ const whole: i64 = 1 << 16
 const idempotent = ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"]
 
 export class Client {
+	/// For a send as a whole, from its start until its response's body is read to the end, though send returns before:
+	/// middleware, redirects, tries again, connecting and both bodies; 0 for none. Past it a send, or a read of the
+	/// body, that would wait for the network is TimedOut; what has come whole can still be read. A large download or a
+	/// stream of events needs a longer one, or none; a response with status 101 is out of it. What waits otherwise, in
+	/// a middleware or a body's own reader, is not cut short: the send ends once it returns.
+	timeout: i64 = 30 * second
+	/// For each read and write of a body, so a slow transfer goes on and a stuck one ends; over HTTP/2, for the server
+	/// to move any stream on. 0 for none.
+	stallTimeout: i64 = 30 * second
 	/// For connecting, through a proxy's tunnel too, and then for the TLS handshake; 0 for none.
 	connectTimeout: i64 = 10 * second
-	/// For a response's status and headers as a whole, from the request's end; 0 for none. Over HTTP/2 it is checked
-	/// as frames come, timeout bounding a connection that sends none.
+	/// For a response's status and headers as a whole, from the request's end; 0 for none.
 	headerTimeout: i64 = 30 * second
-	/// For each read and write of a body: a slow download is not a stuck one.
-	timeout: i64 = 30 * second
 	/// Past it, the last 3xx is the response.
 	maxRedirects = 10
 	maxHeaders: i64 = 1 << 16
@@ -387,31 +396,36 @@ export class Client {
 	/// httpproxy reads it, localhost or a loopback address.
 	proxy: (url: Url) => Url | null throws ParseError = url => proxyOf(url, environment)
 	/// Idle connections, their origins and since when, oldest first.
-	private idle: [string, Stream, Conn, i64][] = []
+	private idle: [string, h2.Socket, Conn, i64][] = []
 	/// HTTP/2 connections and their origins.
 	private h2: [string, h2.Conn][] = []
 	private mws: Middleware[] = []
-	/// once inside mws, built as each is added rather than per send.
-	private chain: Handler = req => this.once(req)
 	private closing = false
 
 	/// Wraps every send, inside those added before it.
-	use(mw: Middleware) {
-		this.mws.push(mw)
-		this.chain = wrap(this.mws, req => this.once(req))
-	}
+	use(mw: Middleware) { this.mws.push(mw) }
 
 	/// The response to req: its status and headers, and a body of known length up to 64 KiB with them, else one that
 	/// streams and holds its connection until read to its end or closed. Redirects are followed, a 303, or a 301 or
 	/// 302 of a POST, by a GET without the body, the rest with the method and body unless it streams; each with the
 	/// headers req had before the middleware, which it goes through again, but Authorization and Cookie across
-	/// origins.
+	/// origins. All of it within req's timeout, or else this one's.
 	send(req: Request): Response throws IoError | ParseError {
+		const by = deadline(req.timeout ?? this.timeout)
+		try {
+			return this.follow(req, wrap(this.mws, r => this.once(r, by)))
+		} catch (e: IoError) {
+			throw if (e.kind == "TimedOut" && past(by)) new IoError("TimedOut", "send", req.url.origin()) else e
+		}
+	}
+
+	/// The response chain gives to req, or to the last request its redirects lead to.
+	private follow(req: Request, chain: Handler): Response throws IoError | ParseError {
 		let r = req
 		let left = this.maxRedirects
 		while (true) {
 			const given = [...r.headers.entries]
-			const res = this.chain(r)
+			const res = chain(r)
 			const to = res.headers.get("location")
 			const s = res.status
 			const get = s == Status.SeeOther && r.method != "HEAD"
@@ -453,10 +467,10 @@ export class Client {
 		this.h2 = []
 	}
 
-	/// One exchange; on a pooled connection found dead before any byte of the response, once more on another if the
-	/// method is idempotent; over HTTP/2 up to 3 times more, as over allows. One the peer has ended or written to
-	/// meanwhile is not taken.
-	private once(req: Request): Response throws IoError | ParseError {
+	/// One exchange, its response's body too, by by, a deadline; on a pooled connection found dead before any byte of
+	/// the response, once more on another if the method is idempotent; over HTTP/2 up to 3 times more, as over allows.
+	/// One the peer has ended or written to meanwhile is not taken.
+	private once(req: Request, by: i64): Response throws IoError | ParseError {
 		const u = req.url
 		const secure = u.scheme == "https"
 		if (!secure && u.scheme != "http") {
@@ -485,19 +499,23 @@ export class Client {
 		const upgrade = req.headers.has("upgrade")
 		let retries = 3
 		while (true) {
+			if (past(by)) {
+				throw new IoError("TimedOut", "send", origin)
+			}
 			const found = if (upgrade) null else this.h2.find(p => p[0] == origin && p[1].free())
 			const pooled = if (found != null) null else this.pooled(origin)
 			const reused = pooled != null
 			const fresh = if (found != null) found[1]
-				else pooled ?? this.connect(u.host, u.port ?? (if (secure) 443 else 80), secure, origin, upgrade, proxy)
+				else pooled
+					?? this.connect(u.host, u.port ?? (if (secure) 443 else 80), secure, origin, upgrade, proxy, by)
 			// One just connected is sent on though it may have ended already, so that its end counts as a try.
 			if (fresh instanceof h2.Conn) {
 				let res: Response | null = null
 				try {
-					res = this.over(fresh, req, authority, target, retries > 0)
+					res = this.over(fresh, req, authority, target, retries > 0, by)
 				} finally {
 					if (!this.h2.some(p => p[1] == fresh)) {
-						fresh.close() // Its stream goes on.
+						const job = async fresh.close() // Its stream goes on; its GOAWAY may wait on a write.
 					}
 				}
 				if (res != null) {
@@ -520,7 +538,8 @@ export class Client {
 			let ended: i64 = 0
 			let cut: IoError | null = null
 			let fault: IoError | null = null
-			s.timeout = this.timeout
+			s.timeout = this.stallTimeout
+			s.deadline = by
 			const write = () => {
 				try {
 					s.write(start + (body ?? ""))
@@ -544,12 +563,12 @@ export class Client {
 					}
 				}
 			}
-			// A read for the head begun while the request went has the timeout alone: if nothing comes by headerTimeout
-			// after its end, the stream is dropped, which wakes it; a wait after has the deadline.
+			// A read for the head begun while the request went has stallTimeout alone: if nothing comes by
+			// headerTimeout after its end, the stream is dropped, which wakes it; a wait after has the deadline.
 			const upload = () => {
 				write()
-				const by = deadline(this.headerTimeout, ended)
-				if (by != 0 && got == null && !c.handle.ready(by) && got == null) {
+				const due = deadline(this.headerTimeout, ended)
+				if (due != 0 && got == null && !c.handle.ready(due) && got == null) {
 					fault = new IoError("TimedOut", "read", "head")
 					drop(s)
 				}
@@ -577,7 +596,7 @@ export class Client {
 								break
 							}
 						} catch (e: IoError) {
-							if (e.kind != "TimedOut") {
+							if (e.kind != "TimedOut" || past(by)) {
 								throw e
 							}
 						}
@@ -591,7 +610,7 @@ export class Client {
 					}
 				}
 				b.deadline = 0
-				s.timeout = this.timeout
+				s.timeout = this.stallTimeout
 				return this.response(req, got!, b, origin, fresh, sent)
 			} catch (e: IoError) {
 				const err = fault ?? e
@@ -607,18 +626,20 @@ export class Client {
 
 	/// A new connection to host:port, or to proxy, by a tunnel through it if secure; through TLS if secure, offering
 	/// http/1.1 alone for an upgrade, and its socket; once it agreed on HTTP/2, or is h2c, the h2.Conn instead, kept in
-	/// this.h2 unless another of origin is yet unsettled or this closed meanwhile.
-	private connect(host: string, port: u16, secure: bool, origin: string, upgrade: bool,
-		proxy: Url | null): [Stream, Conn] | h2.Conn throws IoError | ParseError {
+	/// this.h2 unless another of origin is yet unsettled or this closed meanwhile. TimedOut past by, a deadline.
+	private connect(host: string, port: u16, secure: bool, origin: string, upgrade: bool, proxy: Url | null,
+		by: i64): [h2.Socket, Conn] | h2.Conn throws IoError | ParseError {
 		if (this.closing) {
 			throw new IoError("BadResource", "send", origin)
 		}
 		const to = if (proxy == null) `${host}:${port}` else `${proxy.host}:${proxy.port ?? 80}`
-		const c = dial(to, this.connectTimeout)
+		const end = sooner(deadline(this.connectTimeout), by)
+		const c = dial(to, if (end == 0) 0 else max(end - monotonic(), 1))
 		let s: h2.Socket = c
 		try {
 			if (secure) {
 				c.timeout = this.connectTimeout
+				c.deadline = by // The TLS connection over it has its own, none as yet.
 				if (proxy != null) {
 					tunnel(c, `${host}:${port}`, proxy, this.maxHeaders)
 				}
@@ -631,12 +652,12 @@ export class Client {
 			} else if (upgrade || !this.h2c || proxy != null) {
 				return [c, c]
 			}
-			s.timeout = this.timeout
+			s.timeout = this.stallTimeout
 			const h = new h2.Conn(s, false, this.maxHeaders)
 			h.idleTimeout = this.idleTimeout
 			const other = this.h2.find(p => p[0] == origin && p[1].free())
 			if (other != null) {
-				h.close() // Another send connected meanwhile.
+				const job = async h.close() // Another send connected meanwhile.
 				return other[1]
 			}
 			// One of a burst to a new origin, dialled before a connection knew the server's limit, is not kept, as a
@@ -651,20 +672,20 @@ export class Client {
 		}
 	}
 
-	/// req as a stream of h, the HTTP/2 connection to its origin, authority its host and port and target its path; null
-	/// when again and its stream ended before the response's head so that req, its body whole, may go again: never
-	/// processed, as a GOAWAY or REFUSED_STREAM says, or idempotent as h ended.
-	private over(h: h2.Conn, req: Request, authority: string, target: string,
-		again: bool): Response | null throws IoError {
+	/// req as a stream of h, the HTTP/2 connection to its origin, authority its host and port and target its path, by
+	/// by, a deadline; null when again and its stream ended before the response's head so that req, its body whole, may
+	/// go again: never processed, as a GOAWAY or REFUSED_STREAM says, or idempotent as h ended.
+	private over(h: h2.Conn, req: Request, authority: string, target: string, again: bool,
+		by: i64): Response | null throws IoError {
 		const pairs = outgoing(req, [], true)
 		head("", pairs) // A header that would split the message fails as over HTTP/1.1.
 		// A whole body is read anew, so it can be sent again.
 		const sent = req.body.whole
 		let answer: [h2.Head, h2.Body] | null = null
 		try {
-			h.headTimeout = this.headerTimeout // As at each request over HTTP/1.1.
 			answer = h.request([[":method", req.method], [":scheme", req.url.scheme], [":authority", authority],
-				[":path", target], ...pairs], if (sent == "") null else if (sent != null) new Body(sent) else req.body)
+				[":path", target], ...pairs], if (sent == "") null else if (sent != null) new Body(sent) else req.body,
+				this.headerTimeout, by)
 		} catch (e: IoError) {
 			if (again && sent != null
 				&& (e.op == "write" && e.what == "goaway" || e.what == "reset 7"
@@ -705,7 +726,7 @@ export class Client {
 	/// The response whose head was read from b, its body framed on it, on conn, as connect gives it; the last on it
 	/// unless sent, which ends the request if it still goes and waits for it, says all of it went.
 	private response(req: Request, got: [string[], [string, string][]], b: Buffered, origin: string,
-		conn: [Stream, Conn], sent: () => bool): Response throws IoError {
+		conn: [h2.Socket, Conn], sent: () => bool): Response throws IoError {
 		const [parts, pairs] = got
 		const res = new Response()
 		res.status = statusOf(parts) as i32
@@ -727,6 +748,7 @@ export class Client {
 			if (!req.headers.has("upgrade") || !sent()) {
 				throw new IoError("Protocol", "read", "101")
 			}
+			conn[0].deadline = 0 // The caller's from here on, for as long as it likes.
 			res.stream = new Upgraded(b)
 		} else if (bare) {
 			onEnd(true)
@@ -740,7 +762,7 @@ export class Client {
 	}
 
 	/// The newest idle connection to origin, taken out of the pool.
-	private pooled(origin: string): [Stream, Conn] | null {
+	private pooled(origin: string): [h2.Socket, Conn] | null {
 		this.trim()
 		let i = this.idle.length - 1
 		while (i >= 0 && this.idle[i][0] != origin) {
@@ -754,7 +776,7 @@ export class Client {
 		return [p[1], p[2]]
 	}
 
-	private release(origin: string, conn: [Stream, Conn]) {
+	private release(origin: string, conn: [h2.Socket, Conn]) {
 		this.idle.push([origin, conn[0], conn[1], monotonic()])
 		this.trim()
 	}
@@ -769,6 +791,9 @@ export class Client {
 		}
 	}
 }
+
+/// Whether by, a deadline, has come.
+function past(by: i64): bool { return by != 0 && monotonic() >= by }
 
 /// HTTP_PROXY, HTTPS_PROXY and NO_PROXY, each uppercase or else lowercase, "" if unset; read once.
 const environment = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"].map(n => {
@@ -845,10 +870,19 @@ function client(): Client {
 }
 
 export function send(req: Request): Response throws IoError | ParseError { return client().send(req) }
-export function get(url: string): Response throws IoError | ParseError { return client().send(new Request("GET", url)) }
 
-export function post(url: string, body: BodyInit, contentType: string): Response throws IoError | ParseError {
+/// The response to a GET of url, all of it within timeout, as a Client's; 0 for none.
+export function get(url: string, timeout: i64 = 30 * second): Response throws IoError | ParseError {
+	const req = new Request("GET", url)
+	req.timeout = timeout
+	return client().send(req)
+}
+
+/// The response to a POST of body to url, all of it within timeout, as a Client's; 0 for none.
+export function post(url: string, body: BodyInit, contentType: string,
+	timeout: i64 = 30 * second): Response throws IoError | ParseError {
 	const req = new Request("POST", url, body)
+	req.timeout = timeout
 	req.headers.set("content-type", contentType)
 	return client().send(req)
 }
@@ -864,8 +898,8 @@ export class Server {
 	clear = false
 	/// For a request's head as a whole, so a byte every few seconds does not hold a fiber forever; 0 for none.
 	headerTimeout: i64 = 30 * second
-	/// For each read and write of a body.
-	timeout: i64 = 30 * second
+	/// For each read and write of a body; 0 for none.
+	stallTimeout: i64 = 30 * second
 	/// Between requests on a kept connection.
 	idleTimeout: i64 = 60 * second
 	maxHeaders: i64 = 1 << 16
@@ -933,7 +967,7 @@ export class Server {
 	}
 
 	/// Stops accepting and ends idle and upgraded connections; serve returns once the requests in flight are answered,
-	/// each of whose reads and writes is bounded by timeout.
+	/// each of whose reads and writes is bounded by stallTimeout.
 	close() {
 		this.closing = true
 		this.ended.wake() // For serve waiting at maxConns.
@@ -996,7 +1030,7 @@ export class Server {
 			}
 			if (two && !this.closing) {
 				h = new h2.Conn(s, true, this.maxHeaders, b)
-				h.timeout = this.timeout
+				h.timeout = this.stallTimeout
 				h.idleTimeout = this.idleTimeout
 				this.h2s.set(c, h)
 				const handle: h2.Handle = (head, body) => this.stream(head, body, c.remote, secure, handler)
@@ -1184,7 +1218,7 @@ export class Server {
 		}
 		const [req, framed, version] = got
 		b.deadline = 0
-		c.timeout = this.timeout
+		c.timeout = this.stallTimeout
 		const res = this.run(req, conn.remote, handler)
 		const up = res.upgrade
 		if (res.status == Status.SwitchingProtocols && up != null) {

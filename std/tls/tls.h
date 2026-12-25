@@ -41,10 +41,10 @@ static long bober_tls_io(bober_tls *t, int write, void *buf, size_t n) {
   }
 }
 
-/// When a call of timeout ns must be done by.
-static long bober_tls_until(long timeout) {
-  long now = bober_mono();
-  return !timeout ? 0 : timeout > LONG_MAX - now ? LONG_MAX : now + timeout;
+/// When a call of timeout ns must be done by, and by by, a bober_mono time; either is none if 0.
+static long bober_tls_until(long timeout, long by) {
+  long now = bober_mono(), end = !timeout ? 0 : timeout > LONG_MAX - now ? LONG_MAX : now + timeout;
+  return by && (!end || by < end) ? by : end;
 }
 
 static int bober_tls_send(void *ctx, const unsigned char *buf, size_t n) {
@@ -146,11 +146,11 @@ static int bober_tls_ip(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *f
   return *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH, 0;
 }
 
-/// Shakes hands within timeout, a client's with host, checked against the chain and sent as SNI unless an IP; a
+/// Shakes hands within timeout and by by, a client's with host, checked against the chain and sent as SNI unless an IP; a
 /// server's with null.
-static int bober_tls_handshake(void *ctx, const char *host, long timeout) {
+static int bober_tls_handshake(void *ctx, const char *host, long timeout, long by) {
   bober_tls *t = ctx;
-  t->until[0] = t->until[1] = bober_tls_until(timeout);
+  t->until[0] = t->until[1] = bober_tls_until(timeout, by);
   int r = mbedtls_ssl_setup(&t->ssl, &t->conf);
   if (!r && host) {
     // SNI must not carry an IP, so bober_tls_ip checks one, and the null hostname skips Mbed TLS's check of names.
@@ -163,11 +163,12 @@ static int bober_tls_handshake(void *ctx, const char *host, long timeout) {
 
 /// Up to n bytes of what the peer sent into buf, which is outside the collector's heap; 0 once the peer has closed or
 /// bober_tls_close has cut the reads, and from then on. A socket ended without close_notify is ECONNRESET: the peer may
-/// have been cut off.
-static int bober_tls_read(void *ctx, void *buf, size_t n, long timeout) {
+/// have been cut off. Once by has come it is ETIMEDOUT, though bytes may wait.
+static int bober_tls_read(void *ctx, void *buf, size_t n, long timeout, long by) {
   bober_tls *t = ctx;
-  t->until[0] = bober_tls_until(timeout);
+  t->until[0] = bober_tls_until(timeout, by);
   while (!t->ended) {
+    if (by && bober_mono() >= by) return t->err = ETIMEDOUT, MBEDTLS_ERR_NET_RECV_FAILED;
     int r = mbedtls_ssl_read(&t->ssl, buf, n);
     if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE || (!r && !t->eof)) continue;
     if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) t->ended = 1;
@@ -183,8 +184,8 @@ static void bober_tls_hasten(void *ctx, long by) {
   if (by && (!t->until[0] || by < t->until[0])) t->until[0] = by;
 }
 
-/// Sends all n bytes at buf: n, or a code.
-static int bober_tls_write(void *ctx, const void *buf, size_t n, long timeout) {
+/// Sends all n bytes at buf: n, or a code; ETIMEDOUT once by has come, though it may not wait.
+static int bober_tls_write(void *ctx, const void *buf, size_t n, long timeout, long by) {
   bober_tls *t = ctx;
   // buf may be in the collector's heap, which moves while the BIO parks, so a copy, as src/io.c makes for a write.
   unsigned char *copy = malloc(n + 1);
@@ -192,7 +193,11 @@ static int bober_tls_write(void *ctx, const void *buf, size_t n, long timeout) {
   memcpy(copy, buf, n);
   int r = 0;
   for (size_t at = 0; at < n;) {
-    t->until[1] = bober_tls_until(timeout);  // a record's, so a long write goes on while it moves, as net's
+    if (by && bober_mono() >= by) {
+      t->err = t->broken = ETIMEDOUT, r = MBEDTLS_ERR_NET_SEND_FAILED;
+      break;
+    }
+    t->until[1] = bober_tls_until(timeout, by);  // a record's, so a long write goes on while it moves, as net's
     r = mbedtls_ssl_write(&t->ssl, copy + at, n - at);
     if (r >= 0) at += r;
     else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) break;
@@ -202,10 +207,10 @@ static int bober_tls_write(void *ctx, const void *buf, size_t n, long timeout) {
 }
 
 /// Tells the peer the connection is closing, once.
-static int bober_tls_shutdown(void *ctx, long timeout) {
+static int bober_tls_shutdown(void *ctx, long timeout, long by) {
   bober_tls *t = ctx;
   if (t->notified) return 0;
-  t->notified = 1, t->until[1] = bober_tls_until(timeout);
+  t->notified = 1, t->until[1] = bober_tls_until(timeout, by);
   int r;
   while ((r = mbedtls_ssl_close_notify(&t->ssl)) == MBEDTLS_ERR_SSL_WANT_WRITE) {}
   return r;
@@ -213,10 +218,10 @@ static int bober_tls_shutdown(void *ctx, long timeout) {
 
 /// Tells the peer if it can, within a second at most, as a peer that reads nothing could hold it, so that it reads an
 /// end rather than a cut; then ends the reads and writes in flight.
-static void bober_tls_close(void *ctx, long timeout) {
+static void bober_tls_close(void *ctx, long timeout, long by) {
   bober_tls *t = ctx;
   t->ended = 1;
-  bober_tls_shutdown(t, !timeout || timeout > 1000000000 ? 1000000000 : timeout);
+  bober_tls_shutdown(t, !timeout || timeout > 1000000000 ? 1000000000 : timeout, by);
   bober_io_shutdown(t->fd, 1);
 }
 
