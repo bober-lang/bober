@@ -1,8 +1,8 @@
 //! The run time that code from src/emit.bob links against, but for its collector, src/gc.c; what std imports of it is
 //! declared in rt.h. A thrown value is its tag, bits and ref after an _Unwind_Exception header, raised with
 //! _Unwind_RaiseException and caught by the landing pad bober_personality finds; bobcc, which takes any C function to
-//! unwind, compiles it. A trap prints where it happened and exits, or in a test fails just that test. A function that
-//! can trap takes the module's source path and the byte offset in it last, and reports them as path:line:col.
+//! unwind, compiles it. A trap prints where it happened and exits, or in a test fails just that test.
+//! Traps and uncaught throws resolve their locations from the image's DWARF line tables.
 
 #define _GNU_SOURCE  // REG_RSP
 #include "rt.h"
@@ -31,8 +31,7 @@ typedef struct Thrown {
   struct _Unwind_Exception header;
   int64_t tag, bits;
   void *ref;
-  const char *file;
-  int32_t at;
+  void *pc;  // return address of the original throw, preserved across fibers and isolates
   void *show;
   struct Thrown *next, **prev;
   Trace *trace;
@@ -41,9 +40,6 @@ typedef struct Thrown {
 /// The exception bober_personality last landed with, for bober_caught.
 static _Thread_local Thrown *caught;
 static _Thread_local Thrown *pending;
-/// Where the last throw was, for bober_uncaught: as nothing caught it, caught is not it.
-static _Thread_local const char *thrown_file;
-static _Thread_local int32_t thrown_at;
 
 static int argc_;
 static char **argv_;
@@ -56,13 +52,10 @@ static _Thread_local uint64_t seed;  // random's state
 #define STONEWALL 0x19690628
 
 static _Thread_local sigjmp_buf *trap_jmp;  // where a trap in a test or an isolate goes, null on main outside tests
-static _Thread_local const char *testFile;  // the running test's source
-static _Thread_local int32_t testAt;        // where in it the statement running is, -1 before the first
 static int cap = -1, saved[2] = {1, 2};  // in tests, the file the output and errors go to, and where they went
 static const char *tmp;  // in tests, the directory in which each gets one of its own, by number, if any: BOBER_TMP
 static const char *plan; // in declaration order, skip, pass or run each test (passing in src/bober.bob)
 static bool explain_cache;  // report why a test was tainted in place of null
-static char *home;       // the directory the paths of modules are relative to, if not the one it runs in: BOBER_HOME
 /// What src/io.c knows of the tests: the running one's directory, the files they read and whether they are tainted.
 extern char bober_tmp[], *bober_reads;
 extern long bober_nreads;
@@ -112,46 +105,28 @@ static bool put(int fd, const char *p, int64_t n) {
   return true;
 }
 
-/// The line and column of byte at of the file, or 0s if it cannot be read. Trap reporting must never park.
-static void position(const char *file, int32_t at, int *line, int *col) {
-  *line = *col = 0;
-  char path[PATH_MAX];
-  if (file && home && *file != '/') snprintf(path, sizeof path, "%s/%s", home, file), file = path;
-  long fd = file && at >= 0 ? open(file, O_RDONLY | O_CLOEXEC) : -1;
-  if (fd < 0) return;
-  char *p = bober_malloc(at);
-  long n = 0;
-  for (long r; n < at && (r = read(fd, p + n, at - n)) > 0; n += r) {}
-  close(fd);
-  *line = *col = 1;
-  for (long i = 0; i < n; i++) p[i] == '\n' ? (*line)++, *col = 1 : (*col)++;
-  free(p);
-}
-
-_Noreturn void bober_trap(const char *what, const char *file, int32_t at) {
-  int line, col, testLine, testCol;
-  position(file, at, &line, &col);
-  position(testFile, trap_jmp ? testAt : -1, &testLine, &testCol);
-  char called[512] = "";  // the test's statement running, noted on what's first line if the trap is not on its line
-  if (testLine && (!file || strcmp(file, testFile) || line != testLine))
-    snprintf(called, sizeof called, " (called at %s:%d)", testFile, testLine);
-  int n = line ? snprintf(msg, sizeof msg, "%s:%d:%d: ", file, line, col)
-          : file ? snprintf(msg, sizeof msg, "%s: ", file) : 0;
-  if (n >= (int)sizeof msg) n = sizeof msg - 1;  // of a path longer than msg, cut
-  int first = strcspn(what, "\n");
-  snprintf(msg + n, sizeof msg - n, "trap: %.*s%s%s", first, what, called, what + first);
+static _Noreturn void finish_trap(void) {
   if (trap_jmp) siglongjmp(*trap_jmp, 1);
   put(saved[1], msg, strlen(msg)), put(saved[1], "\n", 1);
   exit(1);
 }
 
-_Noreturn void bober_trap_errno(const char *what, const char *file, int32_t at) {
-  char s[256];
-  snprintf(s, sizeof s, "%s: %s", what, strerror(errno));
-  bober_trap(s, file, at);
+static _Noreturn void trap_at(const char *what, void *pc) {
+  Trace *trace = capture_trace(0);
+  format_trace(trace, pc, what, msg, sizeof msg);
+  free(trace);
+  finish_trap();
 }
 
-_Noreturn static void failed(const char *what) { bober_trap_errno(what, 0, -1); }
+_Noreturn void bober_trap(const char *what) { trap_at(what, 0); }
+
+_Noreturn void bober_trap_errno(const char *what) {
+  char s[256];
+  snprintf(s, sizeof s, "%s: %s", what, strerror(errno));
+  bober_trap(s);
+}
+
+_Noreturn static void failed(const char *what) { bober_trap_errno(what); }
 
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
 /// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
@@ -183,10 +158,16 @@ static int show(char *buf, int n, const uint8_t *s) {
   return snprintf(buf, n, "%.*s", (int)len, far ? *(const char **)(s + 16) + *(const uint64_t *)(s + 8) : (const char *)s + 1);
 }
 
-_Noreturn void bober_fail(const uint8_t *how, const char *file, int32_t at) {
+_Noreturn void bober_trap_string(const uint8_t *s) {
+  char what[sizeof msg];
+  show(what, sizeof what, s);
+  bober_trap(what);
+}
+
+_Noreturn void bober_fail(const uint8_t *how) {
   char what[2048] = "assert failed: ";
   show(what + 15, sizeof what - 15, how);
-  bober_trap(what, file, at);
+  bober_trap(what);
 }
 
 static void release_throw(Thrown *held) {
@@ -194,11 +175,11 @@ static void release_throw(Thrown *held) {
   free(held);
 }
 
-void bober_throw(int64_t tag, int64_t bits, void *ref, const char *file, int32_t at, void *show) {
-  thrown_file = file, thrown_at = at;
+void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show) {
+  if (!pc) pc = ((void **)__builtin_frame_address(0))[1];  // saved return PC on arm64 and x86-64
   release_throw(caught), caught = 0;
   Thrown *e = bober_malloc(sizeof(Thrown));
-  *e = (Thrown){.tag = tag, .bits = bits, .ref = ref, .file = file, .at = at, .show = show};
+  *e = (Thrown){.tag = tag, .bits = bits, .ref = ref, .pc = pc, .show = show};
   memcpy(&e->header.exception_class, "bober\0\0\0", 8);
   _Unwind_RaiseException(&e->header);
   release_throw(e);
@@ -226,18 +207,15 @@ static Thrown *detach(void *payload) {
 
 void bober_discard(void *payload) { release_throw(detach(payload)); }
 
-_Noreturn void bober_report(const uint8_t *shown, const char *file, int32_t at, void *payload) {
+_Noreturn void bober_report(const uint8_t *shown, void *pc, void *payload) {
   char what[sizeof msg] = "uncaught throw: ";
   if (shown) show(what + 16, 2048 - 16, shown);
   else strcpy(what + 16, "<error displaying thrown value>");
-  if (payload) {
-    append_trace(exception_of(payload)->trace, what, sizeof what);
-    bober_discard(payload);
-  }
-  bober_trap(what, file, at);
+  if (!payload) trap_at(what, pc);
+  format_trace(exception_of(payload)->trace, pc, what, msg, sizeof msg);
+  bober_discard(payload);
+  finish_trap();
 }
-
-_Noreturn void bober_uncaught(const uint8_t *shown) { bober_report(shown, thrown_file, thrown_at, 0); }
 
 static void clear_throws(sigjmp_buf *owner) {
   for (Thrown *held = pending, *next; held; held = next) {
@@ -288,7 +266,7 @@ static const int64_t *filter(const uint8_t *types, uint8_t encoding, int64_t ind
     memcpy(&offset, slot, width);
     if (width == 4) offset = (int32_t)offset;
     if (offset) address = (uintptr_t)slot + offset;
-  } else bober_trap("internal error: unknown encoding of an exception's type", "rt.c", -1);
+  } else bober_trap("internal error: unknown encoding of an exception's type");
   if (address && (encoding & 0x80)) memcpy(&address, (const void *)address, sizeof address);
   return (const int64_t *)address;
 }
@@ -299,7 +277,7 @@ _Unwind_Reason_Code bober_personality(int version, _Unwind_Action actions, uint6
   if (!p || memcmp(&e->exception_class, "bober\0\0\0", 8)) return _URC_CONTINUE_UNWIND;
   uintptr_t start = _Unwind_GetRegionStart(ctx), ip = _Unwind_GetIP(ctx) - 1;
   if (*p++ != 0xff)  // LLVM split the function
-    bober_trap("internal error: landing pads not relative to the function", "rt.c", -1);
+    bober_trap("internal error: landing pads not relative to the function");
   uint8_t encoding = *p++;
   const uint8_t *types = 0;
   if (encoding != 0xff) {
@@ -401,7 +379,7 @@ void *bober_caught(void) { return &caught->tag; }
 
 void bober_start(int argc, char **argv, int32_t tested) {
   static bool started;
-  if (started) bober_trap("bober_init was called twice", 0, -1);
+  if (started) bober_trap("bober_init was called twice");
   started = in_init = true;
   bober_gc_start(*(void ***)__builtin_frame_address(0));  // the frame pointer of the entry, which calls this
   bober_fibers_init();
@@ -420,8 +398,6 @@ void bober_start(int argc, char **argv, int32_t tested) {
     take();
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN");  // not for the programs tests run
   } else bober_os_entropy(&seed, sizeof seed);
-  home = getenv("BOBER_HOME") ? strdup(getenv("BOBER_HOME")) : 0;
-  unsetenv("BOBER_HOME");  // not for the programs it runs
   signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
   altStack();
   struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -438,7 +414,7 @@ _Noreturn void bober_exit(uint8_t status) {
   if (!tests) exit(status);
   char what[16];
   snprintf(what, sizeof what, "exit(%d)", status);
-  bober_trap(what, 0, -1);
+  bober_trap(what);
 }
 
 /// A test or subtest running, or the tests: its children's entries in the report so far, members of a JSON object,
@@ -600,11 +576,11 @@ static bool helped(void) {
   return failed;
 }
 
-/// A test running in a process of its own: its name, source and function, whether it runs alone, the files its output
+/// A test running in a process of its own: its name and function, whether it runs alone, the files its output
 /// and its result go to, and its entry of the report and the files it read once it exited.
 typedef struct {
   pid_t pid;
-  const char *name, *file;
+  const char *name;
   void (*f)(void);
   bool alone;
   FILE *out, *res;
@@ -638,7 +614,7 @@ static void spawn(Child *c) {
   take();
   close(ready[1]);
   forked();
-  seed = STONEWALL, testFile = c->file, testAt = -1, bober_nreads = 0, alone = c->alone;
+  seed = STONEWALL, bober_nreads = 0, alone = c->alone;
   all.n = sent = 0, all.failed = false;  // reap's, of tests before or of a test run again
   if (socketpair(AF_UNIX, SOCK_DGRAM, 0, claimed) || send(claimed[1], &(long){0}, sizeof(long), 0) < 0)
     failed("cannot share subtests between processes");
@@ -704,10 +680,10 @@ static bool reap(bool wait) {
 
 /// Runs the test name in a child (spawn), as many at once as tokens of the pool are free, unless it passed. Those that
 /// exited are reaped first, so that only the files of those running stay open.
-void bober_test(const char *name, const char *file, void (*f)(void)) {
+void bober_test(const char *name, void (*f)(void)) {
   char action = plan && *plan ? *plan++ : 'r';
   if (action == 's') return;
-  Child c = {0, name, file, f};
+  Child c = {0, name, f};
   if (action == 'p') key(&c.entry, name), raw(&c.entry, "\"ok\"");
   else {
     if (slot >= 0) {  // initialization is over; each test takes its own job
@@ -726,8 +702,6 @@ void bober_test(const char *name, const char *file, void (*f)(void)) {
 }
 
 void bober_subtest(const char *name, uint64_t f) { run(name, *(void (**)(void *))f, (void *)(uintptr_t)f); }
-
-void bober_mark(int32_t at) { testAt = at; }
 
 /// Prints the report of the tests, a JSON object of their entries, in their order, a line of the files each that ran
 /// read, a JSON object of arrays, null if tainted or crashed, or the taint reason with -explain-cache, and a line of
@@ -836,7 +810,7 @@ bober_union bober_import(bober_union u, const bober_transfer *t);
 void bober_transfer_free(bober_transfer *t);
 
 typedef int32_t (*SpawnEntry)(void *args, const uint8_t *given, SpawnVal *out, void *err);
-typedef struct { bober_union u; const char *file; int32_t at; void *show; } SpawnThrown;
+typedef struct { bober_union u; void *pc, *show; } SpawnThrown;
 
 typedef struct SpawnState SpawnState;
 typedef struct Spawn {
@@ -851,9 +825,7 @@ typedef struct Spawn {
   bool queued;
   int status;  // 0 = running, 1 = ok, 2 = threw, 3 = trapped
   SpawnSlot result;
-  const char *err_file;
-  int32_t err_at;
-  void *err_show;
+  void *err_pc, *err_show;
   char *trap_msg;
 } Spawn;
 
@@ -972,7 +944,7 @@ static void *isolate_main(void *arg) {
     init_lets();
     if (s->nargs > 0) {
       in_args = calloc(s->nargs, sizeof *in_args);
-      if (!in_args) bober_trap("out of memory", 0, -1);
+      if (!in_args) bober_trap("out of memory");
       bober_gc_set_roots(in_args, s->nargs);
       for (int64_t i = 0; i < s->nargs; i++) {
         if (s->given[i]) in_args[i] = bober_import(s->args[i].u, s->args[i].copy);
@@ -985,8 +957,8 @@ static void *isolate_main(void *arg) {
     bober_gc_set_roots(0, 0);
     if (r) out = (SpawnVal){err.u, 0, -1};
     if (!bober_export(out.u, out.layout, out.size, &s->result.copy))
-      bober_trap("value cannot be passed to another isolate", err.file, err.at);
-    s->result.u = out.u, s->err_file = err.file, s->err_at = err.at, s->err_show = err.show;
+      trap_at("value cannot be passed to another isolate", err.pc);
+    s->result.u = out.u, s->err_pc = err.pc, s->err_show = err.show;
     status = r ? 2 : 1;
   }
   free(in_args);
@@ -1054,11 +1026,10 @@ static const char *launch(Spawn *s) {
   return 0;
 }
 
-uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs, const char *file,
-                           int32_t at) {
-  if (in_init) bober_trap("cannot `spawn` before `main` starts", file, at);
+uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs) {
+  if (in_init) bober_trap("cannot `spawn` before `main` starts");
   Spawn *s = calloc(1, sizeof *s);
-  if (!s) bober_trap("out of memory", file, at);
+  if (!s) bober_trap("out of memory");
   s->fn = (SpawnEntry)fn, s->nargs = nargs;
   if (nargs > 0) {
     s->args = memset(bober_malloc(nargs * sizeof *s->args), 0, nargs * sizeof *s->args);
@@ -1068,7 +1039,7 @@ uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int
       if (!s->given[i]) continue;
       if (!bober_export(v[i].u, v[i].layout, v[i].size, &s->args[i].copy)) {
         free_spawn(s);
-        bober_trap("value cannot be passed to another isolate", file, at);
+        bober_trap("value cannot be passed to another isolate");
       }
       s->args[i].u = v[i].u;
     }
@@ -1077,7 +1048,7 @@ uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int
   if (what) {
     int err = errno;
     free_spawn(s);
-    errno = err, bober_trap_errno(what, file, at);
+    errno = err, bober_trap_errno(what);
   }
   return (uint64_t)(uintptr_t)s;
 }
@@ -1116,7 +1087,7 @@ int32_t bober_spawn_join(uint64_t handle, void *out, void *err, void *trap_out) 
   } else if (status == 2) {
     SpawnThrown *e = err;
     e->u = bober_import(s->result.u, s->result.copy);
-    e->file = s->err_file, e->at = s->err_at, e->show = s->err_show;
+    e->pc = s->err_pc, e->show = s->err_show;
   } else {
     const char *m = s->trap_msg ? s->trap_msg : "trap";
     *(bober_string *)trap_out = make_string(m, (int64_t)strlen(m));

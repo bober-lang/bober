@@ -43,7 +43,7 @@ void __attribute__((weak)) bober_wake_signaled(uint64_t f) {}
 void __attribute__((weak)) bober_park(void) { bober_io_wait(); }
 int __attribute__((weak)) bober_spawn_poll(void) { return 0; }
 int __attribute__((weak)) bober_spawn_pending(void) { return 0; }
-_Noreturn void __attribute__((weak)) bober_trap(const char *what, const char *file, int32_t at) { abort(); }
+_Noreturn void __attribute__((weak)) bober_trap(const char *what) { abort(); }
 
 int64_t bober_logical = -1;
 /// bober_logical, which isolates read while another moves it.
@@ -891,7 +891,7 @@ int32_t bober_signals_next(uint64_t h) {
   Sub *s = sub(h);
   uint32_t p = s ? __atomic_load_n(&s->pending, __ATOMIC_SEQ_CST) : 0;
   if (s && !p) {
-    if (s->fiber) bober_trap("two fibers wait for signals of one subscription", 0, -1);
+    if (s->fiber) bober_trap("two fibers wait for signals of one subscription");
     s->fiber = bober_self(), io.waiting++;
     bober_park();
     if ((s = sub(h)) && s->fiber) s->fiber = 0, io.waiting--;  // woken otherwise

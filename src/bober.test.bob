@@ -19,7 +19,7 @@ import { compilerId, compilerIdOf } from "./lift"
 import { Bytes, u } from "./link/bytes"
 import { elf } from "./link/elf"
 import { Format, Linker } from "./link/link"
-import { macho } from "./link/macho"
+import { keepLines, macho } from "./link/macho"
 import { Object, Sink } from "./link/object"
 import { lower } from "./lower"
 import { mono } from "./mono"
@@ -352,18 +352,42 @@ function main() { print(n) }
 	assert indexOf(readFile(output), `trap: uncaught throw: {"message": "oops"}`) >= 0
 }
 
-test "LLVM traces follow moved code in a continued image" {
-	anew()
-	const source = "function leaf() { throw 7 }\nfunction main() { leaf() }\n"
+test "DWARF traces follow moved code in a continued image without reading the source" {
 	const output = `${home()}/out`
-	for (const [prefix, site] of [["", "1:19"], ["\n\n", "3:19"], ["\n ", "2:20"]]) {
-		assert process.run(built([["main.bob", prefix + source]], "-Og"), output) == 1
-		const result = readFile(output)
-		assert indexOf(result, `main.bob:${site}: trap: uncaught throw: 7`) >= 0
-		if (os == "linux") {
-			assert indexOf(result, `at leaf (${home()}/main.bob:${site})`) >= 0
+	for (const level of ["-O1", "-Og", "-O2", "-release"]) {
+		anew()
+		for (const [prefix, site] of [["", "1:19"], ["\n\n", "3:19"], ["\n ", "2:20"]]) {
+			const source = prefix + "function leaf() { throw 7 }\nfunction main() { leaf() }\n"
+			const argv = built([["main.bob", source]], level)
+			remove(`${home()}/main.bob`)
+			assert process.run(argv, output) == 1
+			const result = readFile(output)
+			assert indexOf(result, `main.bob:${site}: trap: uncaught throw: 7`) >= 0
+			if (level == "-O1" || level == "-Og") {
+				assert indexOf(result, `at leaf (${home()}/main.bob:${site})`) >= 0
+				assert indexOf(result, "at main (") >= 0
+			}
 		}
 	}
+}
+
+test "identical traps keep distinct DWARF locations in a release executable after its source changes" {
+	anew()
+	const src = `import { args } from "std/process"
+
+function read(xs: i32[], first: bool): i32 {
+	if (first) { return xs[1] }
+	return xs[2]
+}
+function main() { print(read([], args().length == 0)) }
+`
+	const argv = built([["main.bob", src]], "-release")
+	writeFile(`${home()}/main.bob`, "\n\n" + src)
+	const output = `${home()}/out`
+	assert process.run(argv, output) == 1
+	assert startsWith(readFile(output), `${home()}/main.bob:4:24: trap: index out of range`)
+	assert process.run([...argv, "second"], output) == 1
+	assert startsWith(readFile(output), `${home()}/main.bob:5:11: trap: index out of range`)
 }
 
 test "reconcile skips LLVM code whose lines moved during compilation" {
@@ -1491,8 +1515,8 @@ function main() {\n\tprint(\`\${f()} \${g()} \${new Box[i32](3).get()}\`)${more}
 	const unused = apart([["main.bob", main("")]])
 	const copied = held().filter(o => startsWith(o, `^${home()}/lib.bob^`))
 	assert body == "lib.bob lib.bob:f"
-	// the copy of the generic decl's instance
-	assert generic == "^lib.bob:Box[i32].get lib.bob"
+	// The generic changed and f and g moved to new source lines.
+	assert generic == "^lib.bob:Box[i32].get lib.bob lib.bob:f lib.bob:g"
 	assert split(string, " ").includes("^lib.bob:Box[string].get") && !split(string, " ").includes("lib.bob")
 	// of Box, its constructor and get
 	assert copied.length == 3
@@ -1624,10 +1648,10 @@ test "at -O1 reordering a module's functions makes anew none of the copies it na
 	anew()
 	apart([["lib.bob", lib], ["main.bob", main(`${one}\n${two}`)]])
 	const reordered = apart([["main.bob", main(`${two}\n${one}`)]])
-	assert reordered == "main.bob" // of its glue, which defines where each function is
+	assert reordered == "main.bob main.bob:one main.bob:two" // both functions moved, so their DWARF changes
 }
 
-test "at -O1 a generic's edited body makes anew its units and the copies of it, not its users' glue nor other copies" {
+test "at -O1 a generic's edited body refreshes copies whose DWARF moved and keeps its users' glue" {
 	const lib = (get: string) => `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n
 \tget(): T { ${get} }\n}\n\nexport function id[T](v: T): T { return v }\n\nexport function n(): i32 { return new Box[i32](1).get() }\n`
 	const main = `import { Box, id, n } from "./lib"\n
@@ -1635,7 +1659,7 @@ function main() {\n\tprint(\`\${n()} \${new Box[string]("s").get()} \${id(2)}\`)
 	anew()
 	apart([["lib.bob", lib("return this.v")], ["main.bob", main]])
 	const edited = apart([["lib.bob", lib("const v = this.v\n\t\treturn v")]])
-	assert edited == "^lib.bob:Box[i32].get ^lib.bob:Box[string].get lib.bob"
+	assert edited == "^lib.bob:Box[i32].get ^lib.bob:Box[string].get ^lib.bob:id[i32] lib.bob lib.bob:n"
 }
 
 test "at -O1 a private edit of a module makes anew none of the units of a test file importing it" {
@@ -2057,7 +2081,9 @@ test "compile-unit compiles a unit for the target it was lowered for, or another
 		const o = readFile(`${at}/free.o`)
 		assert format.read("free.o", o, new Sink()).arch == split(target, "-")[0]
 		if (format == macho) {
-			const [platform, version] = buildVersion(o)
+			const kept = keepLines("free.o", o)
+			assert indexOf(kept, "__bober_line") >= 0
+			const [platform, version] = buildVersion(kept)
 			assert platform == (if (target == "arm64-macos") 1 else if (target == "arm64-ios") 2 else 7)
 			assert version == (if (target == "arm64-macos") 0xe0000 else 0x110000) // 14.0, 17.0
 		}
@@ -2178,5 +2204,80 @@ function main() { print(g) }
 		assert false
 	} catch (e: CompileError) {
 		assert indexOf(e.msg, "a rest parameter must be an array or a tuple without `...`, got `[string, ...i32[]]`") > 0
+	}
+}
+
+test "release refreshes DWARF when a copied function moves in another module" {
+	anew()
+	const src = "export function at(xs: i32[]): i32 { return xs[1] }\n"
+	const main = `import { at } from "./lib"
+function main() { at([]) }
+`
+	const output = `${home()}/out`
+	for (const [prefix, site] of [["", "1:47"], ["\n\n", "3:47"], ["  ", "1:49"]]) {
+		const argv = built([["main.bob", main], ["lib.bob", prefix + src]], "-release")
+		assert process.run(argv, output) == 1
+		assert startsWith(readFile(output), `${home()}/lib.bob:${site}: trap: index out of range`)
+	}
+}
+
+test "direct traps in a script without a suffix retain distinct call sites" {
+	const src = `import { args } from "std/process"
+function main() {
+	if (args().length == 0) {
+		trap("same")
+	}
+	trap("same")
+}
+`
+	const output = `${home()}/out`
+	for (const level of ["-O1", "-Og", "-O2", "-release"]) {
+		anew()
+		const argv = built([["script", src]], level, "script")
+		assert process.run(argv, output) == 1
+		assert startsWith(readFile(output), `${home()}/script:4:7: trap: same`)
+		assert process.run([...argv, "second"], output) == 1
+		assert startsWith(readFile(output), `${home()}/script:6:6: trap: same`)
+	}
+}
+
+test "spawned and indirect traps retain their callers' DWARF locations" {
+	const src = `import { args } from "std/process"
+function main() {
+	try { await spawn trap("first") } catch (e: Trap) { print(e.message) }
+	try { await spawn trap("again") } catch (e: Trap) { print(e.message) }
+	const f = trap
+	if (args().length == 0) { f("called") }
+	f("called")
+}
+`
+	const output = `${home()}/out`
+	const path = `${home()}/main.bob`
+	for (const level of ["-O1", "-Og", "-O2", "-release"]) {
+		anew()
+		const argv = built([["main.bob", src]], level)
+		for (const site of ["6:29", "7:3"]) {
+			assert process.run(if (site == "7:3") [...argv, "second"] else argv, output) == 1
+			const report = readFile(output)
+			assert indexOf(report, `${path}:3:14: trap: first`) >= 0
+			assert indexOf(report, `${path}:4:14: trap: again`) >= 0
+			assert indexOf(report, `${path}:${site}: trap: called`) >= 0
+		}
+	}
+}
+
+test "a moved generic refreshes the DWARF of an instance made only in another module" {
+	const src = "export function at[T](xs: T[]): T { return xs[1] }\n"
+	const main = `import { at } from "./lib"
+function main() { at[i32]([]) }
+`
+	const output = `${home()}/out`
+	for (const level of ["-O1", "-Og", "-O2", "-release"]) {
+		anew()
+		for (const [prefix, site] of [["", "1:46"], ["\n\n", "3:46"], ["  ", "1:48"]]) {
+			const argv = built([["main.bob", main], ["lib.bob", prefix + src]], level)
+			assert process.run(argv, output) == 1
+			assert startsWith(readFile(output), `${home()}/lib.bob:${site}: trap: index out of range`)
+		}
 	}
 }

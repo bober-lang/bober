@@ -37,7 +37,7 @@ test "isolate" {
 	} catch (e: Trap) {
 		message = e.message
 	}
-	assert message == "callback.bob:7:15: trap: index out of range"
+	assert message == "callback.bob:7:15: trap: index out of range\n  at lookup (callback.bob:7:15)\n  at invoke (callback.bob:18:46)"
 	assert await spawn invoke(0) == 42
 }
 

@@ -52,6 +52,7 @@ struct Record {
 		switch (type) {
 		case R_AARCH64_NONE: return 255;
 		case R_AARCH64_ABS64: case R_X86_64_64: return 0;
+		case R_AARCH64_ABS32: case R_X86_64_32: return 9;
 		case R_AARCH64_PREL32: case R_X86_64_PC32: return 1;
 		case R_AARCH64_PREL64: case R_X86_64_PC64: return 2;
 		case R_AARCH64_CALL26: case R_AARCH64_JUMP26: case R_X86_64_PLT32: return 3;
@@ -72,7 +73,8 @@ struct Record {
 		std::vector<i32> index(as.sections.size(), -1);
 		i32 n = 0;
 		for (size_t i = 0; i < as.sections.size(); i++) {
-			index[i] = as.sections[i] && (as.sections[i]->flags & SHF_ALLOC) ? n++ : -1;
+			index[i] = as.sections[i] && ((as.sections[i]->flags & SHF_ALLOC) ||
+				std::string_view(as.sec_name(SecRef(i))).starts_with(".debug_")) ? n++ : -1;
 		}
 		r.uleb(n);
 		for (size_t i = 0; i < as.sections.size(); i++) {
@@ -81,7 +83,7 @@ struct Record {
 				std::string_view name = as.sec_name(SecRef(i));
 				bool zero = s.type == SHT_NOBITS;
 				r.str(name);
-				r.out.push_back(s.flags & SHF_TLS ? 6 : zero ? 3 : s.type == SHT_INIT_ARRAY ? 5 : name == ".eh_frame" ? 4
+				r.out.push_back(!(s.flags & SHF_ALLOC) ? 9 : s.flags & SHF_TLS ? 6 : zero ? 3 : s.type == SHT_INIT_ARRAY ? 5 : name == ".eh_frame" ? 4
 					: s.flags & SHF_EXECINSTR ? 0 : s.flags & SHF_WRITE ? 2 : 1);
 				r.uleb(std::max<u32>(s.align, 1));
 				r.uleb(s.size());
@@ -99,7 +101,7 @@ struct Record {
 						return {};
 					} else if (k != 255) {
 						r.uleb(x.offset);
-						r.out.push_back(k);
+						r.out.push_back(k == 0 && !(as.sections[i]->flags & SHF_ALLOC) ? 12 : k);
 						r.uleb(AssemblerElf::sym_idx(x.symbol) + (AssemblerElf::sym_is_local(x.symbol) ? globals : 0));
 						r.sleb(x.addend);
 					}
@@ -298,6 +300,7 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 	std::vector<i32> siteOffs;
 	/// Where the last call made returns to, which the code restoring the stack pointer after it may follow.
 	u32 returned = 0;
+	std::vector<std::pair<tpde::Label, Location>> lines;
 	/// By index in TPDE's layout, each block's immediate dominator, and the blocks dominating the last call's, marked
 	/// with mark.
 	std::vector<u32> idom, marks;
@@ -666,6 +669,65 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 			this->text_writer.label_place(ret, returned);
 			sites.push_back({ret, start, count});
 		}
+	}
+
+	/// A DWARF 5 line program per function. Use the same labels as stack maps so branch relaxation
+	/// moves the rows with the calls. Only the return PC minus one is queried by the unwinder.
+	void lineTable(u32 func_idx, u32 start) {
+		if (lines.empty()) return;
+		auto source = m().sources.find(this->adaptor->cur);
+		if (source == m().sources.end()) {
+			lines.clear();
+			return;
+		}
+		auto &as = this->assembler;
+		auto str = section(".debug_line_str", tpde::SectionKind::ReadOnly);
+		auto sec = section(".debug_line", tpde::SectionKind::LSDA);
+		as.get_section(str).flags = as.get_section(sec).flags = 0;
+		as.get_section(sec).align = 1; // line programs are concatenated without padding
+		const auto &path = source->second;
+		auto strings = as.sym_def_data(str, {}, {(const u8 *)path.c_str(), path.size() + 1}, 1,
+			tpde::Assembler::SymBinding::LOCAL);
+		tpde::elf::Record program;
+		auto &d = program.out;
+		auto field = [&](u32 size) {
+			u32 at = d.size();
+			d.resize(at + size);
+			return at;
+		};
+		d = {0,0,0,0, 5,0, 8,0, 0,0,0,0, // length, version, address size, segment size, header length
+			1,1,1, 251,14,13, 0,1,1,1,1,0,0,0,1,0,0,1, // standard opcodes
+			1,1,0x1f, 1}; // one directory, the empty string
+		u32 dir = field(4);
+		d.insert(d.end(), {2,1,0x1f,2,0x0f, 1}); // one file (line_strp, directory index)
+		u32 file = field(4);
+		d.push_back(0);
+		d[8] = d.size() - 12;
+		d.insert(d.end(), {0,9,2}); // set_address
+		u32 address = field(8);
+		d.insert(d.end(), {4,0}); // set_file 0
+		u32 pc = 0, line = 1;
+		for (auto [ret, loc] : lines) {
+			u32 at = this->text_writer.label_offset(ret) - start - 1;
+			d.push_back(2), program.uleb(at - pc); // advance_pc
+			d.push_back(3), program.sleb(i64(loc.line) - line); // advance_line
+			d.push_back(5), program.uleb(loc.column); // set_column
+			d.push_back(1); // copy
+			pc = at, line = loc.line;
+		}
+		lines.clear();
+		d.insert(d.end(), {2,1, 0,1,1}); // advance_pc, end_sequence
+		u32 size = d.size() - 4, off;
+		std::memcpy(d.data(), &size, 4);
+		(void)as.sym_def_data(sec, {}, d, 1, tpde::Assembler::SymBinding::LOCAL, &off);
+#ifdef __aarch64__
+		constexpr u32 abs32 = tpde::elf::R_AARCH64_ABS32;
+#else
+		constexpr u32 abs32 = tpde::elf::R_X86_64_32;
+#endif
+		as.reloc_sec(sec, strings, abs32, off + dir, path.size());
+		as.reloc_sec(sec, strings, abs32, off + file, 0);
+		as.reloc_abs(sec, this->func_syms[func_idx], off + address, 0);
 	}
 
 	/// Writes the stack maps of the function just compiled into section bober_maps (Map, src/gc.c), one for each 64 KiB
@@ -1265,6 +1327,11 @@ struct Base : tpde::CompilerBase<Adaptor, Derived, Config> {
 		} else {
 			ValueRef target = this->val_ref(callee);
 			derived()->generate_call(target.part(0), args, res ? &*res : nullptr, variadic);
+		}
+		if (auto loc = m().locations.find(i); loc != m().locations.end()) {
+			auto ret = this->text_writer.label_create();
+			this->text_writer.label_place(ret, returned);
+			lines.emplace_back(ret, loc->second);
 		}
 		if (!this->adaptor->refs.empty()) {
 			live(i);

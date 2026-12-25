@@ -38,6 +38,8 @@ const LC_ID_DYLIB: u64 = 0xd
 const LC_SEGMENT_64: u64 = 0x19
 const LC_UUID: u64 = 0x1b
 const LC_CODE_SIGNATURE: u64 = 0x1d
+const LC_DATA_IN_CODE: u64 = 0x29
+const LC_LINKER_OPTIMIZATION_HINT: u64 = 0x2e
 const LC_DYLD_INFO: u64 = 0x22
 const LC_DYLD_INFO_ONLY: u64 = 0x80000022
 const LC_BUILD_VERSION: u64 = 0x32
@@ -500,6 +502,126 @@ export function defines(name: string, bytes: string): string[] throws CompileErr
 		}
 	}
 	return names
+}
+
+/// ld64 leaves DWARF in the objects for the debugger. Add a runtime copy of each object's
+/// DWARF 5 line unit and line strings together, so even archive members selected and ordered
+/// by an app's linker retain their own line_strp offsets. Only code addresses need relocation.
+export function keepLines(name: string, bytes: string): string throws CompileError {
+	const cmds = commands(name, bytes, MH_OBJECT)
+	let segment = 0
+	let lines = 0
+	let strings = 0
+	const sections: i32[] = []
+	for (const [cmd, at] of cmds) {
+		if (cmd == LC_SEGMENT_64) {
+			segment = at
+			for (const i of 0 ... (u(bytes, at + 64, 4) as i32) - 1) {
+				const h = at + 72 + 80 * i
+				sections.push(h)
+				if (name16(bytes, h + 16) == "__DWARF") {
+					switch (name16(bytes, h)) {
+						case "__debug_line": lines = h
+						case "__debug_line_str": strings = h
+					}
+				}
+			}
+		}
+	}
+	if (lines == 0 || strings == 0) {
+		return bytes
+	}
+	const data = (h: i32) => {
+		const at = u(bytes, h + 48, 4) as i32
+		return bytes.slice(at, at + (u(bytes, h + 40, 8) as i32))
+	}
+	const line = data(lines)
+	const names = data(strings)
+	const code: [i32, u64][] = []
+	const relocs = u(bytes, lines + 56, 4) as i32
+	for (const r of 0 ... (u(bytes, lines + 60, 4) as i32) - 1) {
+		const at = relocs + 8 * r
+		const info = u(bytes, at + 4, 4)
+		const off = u(bytes, at, 4) as i32
+		if (info >> 25 == 2 && off + 4 <= line.length) {
+			continue // local UNSIGNED of __debug_line_str
+		}
+		if (info >> 25 != 3 || off < 3 || off + 8 > line.length || line.slice(off - 3, off) != "\x00\x09\x02") {
+			throw new CompileError(`${name}: unsupported DWARF line relocation at ${off}`)
+		}
+		code.push([off, info])
+	}
+	if (code.length == 0) {
+		return bytes
+	}
+	// The iOS linker needs aligned pointers for chained fixups. Pad the ULEB length of
+	// DW_LNE_set_address (9) in the runtime copy without changing the line program.
+	sortBy(code, (a, b) => a[0] < b[0])
+	let block = zeros(8) // padded block length, DWARF unit length
+	let from = 4
+	let relocations = ""
+	for (const [off, info] of code) {
+		block += line.slice(from, off - 2)
+		const extra = alignUp(block.length + 2, 8) - block.length - 2
+		if (extra > 0) {
+			block += "\x89" + "\x80\x80\x80\x80\x80\x80".slice(0, extra - 1) + "\x00"
+		} else {
+			block += "\x09"
+		}
+		block += "\x02"
+		relocations = le(block.length as u64, 4) + le(info, 4) + relocations
+		from = off
+	}
+	block += line.slice(from, line.length)
+	const size = alignUp(block.length + names.length, 8)
+	block = le(size as u64, 4) + le((block.length - 8) as u64, 4) + block.slice(8, block.length) + names
+	block = pad(block, size)
+
+	// Insert one section header after the others and the copy after the segment's data.
+	// Keep section ordinals and symbol indices unchanged, adjusting file offsets only.
+	const out = new Bytes(bytes)
+	const header = segment + (u(bytes, segment + 4, 4) as i32)
+	const file = u(bytes, segment + 40, 8)
+	const end = file + u(bytes, segment + 48, 8)
+	const address = alignUp(u(bytes, segment + 32, 8), 8)
+	const offset = alignUp(end, 8)
+	const tail = offset + (size as u64)
+	const added = alignUp(tail - end + (relocations.length as u64), 8)
+	const shift = (at: i32) => {
+		const n = u(bytes, at, 4)
+		if (n != 0) {
+			out.put(at as u64, n + 80 + (if (n >= end) added else 0), 4)
+		}
+	}
+	out.put(20, u(bytes, 20, 4) + 80, 4)
+	out.put((segment + 4) as u64, u(bytes, segment + 4, 4) + 80, 4)
+	out.put((segment + 32) as u64, address + (size as u64), 8)
+	out.put((segment + 40) as u64, file + 80, 8)
+	out.put((segment + 48) as u64, tail - file, 8)
+	out.put((segment + 64) as u64, (sections.length + 1) as u64, 4)
+	for (const h of sections) {
+		if (name16(bytes, h + 16) == "__DWARF") {
+			// Give ld64 distinct ranges so __text at zero owns its x86-64 unwind records.
+			out.put((h + 32) as u64, u(bytes, h + 48, 4) - file, 8)
+		}
+		shift(h + 48)
+		shift(h + 56)
+	}
+	for (const [cmd, at] of cmds) {
+		if (cmd == LC_SYMTAB) {
+			shift(at + 8)
+			shift(at + 16)
+		} else if (cmd == LC_DYSYMTAB) {
+			for (const i of 0 ... 5) { shift(at + 32 + 8 * i) }
+		} else if (cmd == LC_DATA_IN_CODE || cmd == LC_LINKER_OPTIMIZATION_HINT) {
+			shift(at + 8)
+		}
+	}
+	const section = pad("__bober_line", 16) + pad("__DATA", 16) + le(address, 8) + le(size as u64, 8)
+		+ le(offset + 80, 4) + le(3, 4) + le(tail + 80, 4) + le(code.length as u64, 4)
+		+ le(0x10000000, 4) + zeros(12) // S_ATTR_NO_DEAD_STRIP
+	return out.slice(0, header as u64) + section + out.slice(header as u64, end) + zeros((offset - end) as i32)
+		+ block + relocations + zeros(((added - (tail - end)) as i32) - relocations.length) + bytes.slice(end as i32, bytes.length)
 }
 
 /// The load commands of the Mach-O file bytes, read from the file name, of filetype: each its cmd and where it is.

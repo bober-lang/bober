@@ -160,7 +160,7 @@ static void begin(uint32_t id, void **at) {
 /// walk of frames stops at, where the app's own frames start; what the bottom was, which bober_call_out takes. Traps
 /// on a thread that runs no Bober, whose heap is none.
 void **bober_call_in(void) {
-  if (!h_.lets) bober_trap("Bober was called on a thread other than the one that called bober_init", 0, -1);
+  if (!h_.lets) bober_trap("Bober was called on a thread other than the one that called bober_init");
   void **was = h_.bottom;
   if (!was) h_.bottom = *(void ***)__builtin_frame_address(0);
   return was;

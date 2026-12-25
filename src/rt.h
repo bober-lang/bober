@@ -31,8 +31,7 @@ void bober_freeze(void);
 /// Registers the program's top-level let initializer, run by each spawned isolate before its entry function.
 void bober_set_lets_init(void (*fn)(void));
 /// Starts fn in a new isolate on a new OS thread with the exported arguments; returns a handle for bober_spawn_join.
-uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs, const char *file,
-                           int32_t at);
+uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs);
 /// Parks the calling fiber until the spawned isolate finishes, then imports its result, throw or trap message:
 /// returns 0 (result in out), 1 (thrown in err) or 2 (trap message in trap_out).
 int32_t bober_spawn_join(uint64_t handle, void *out, void *err, void *trap_out);
@@ -59,14 +58,14 @@ typedef struct { uint64_t head; const char *bytes; void *ref; } bober_string;
 /// A value as a union holds it: its type's tag, its bits and its ref.
 typedef struct { uint64_t tag, bits; void *ref; } bober_union;
 
-// The stack. A function that can trap takes the module's source path and the byte offset in it last.
+// The stack. Locations come from the image's DWARF line tables.
 
-/// Prints what and, given a file, where, and exits, or in a test fails just that test.
-_Noreturn void bober_trap(const char *what, const char *file, int32_t at);
+/// Reports what with its stack and exits, or in a test fails just that test.
+_Noreturn void bober_trap(const char *what);
 /// As bober_trap, of a call of the system that failed, by which what could not be done: errno says why.
-_Noreturn void bober_trap_errno(const char *what, const char *file, int32_t at);
+_Noreturn void bober_trap_errno(const char *what);
 /// Traps as an assert that failed, with how, a string, saying how.
-_Noreturn void bober_fail(const uint8_t *how, const char *file, int32_t at);
+_Noreturn void bober_fail(const uint8_t *how);
 /// Whether this process runs the running test's next subtest, which it asks before evaluating its name: not if one of
 /// the processes running the test with it claimed it.
 int32_t bober_claim(void);
@@ -76,17 +75,11 @@ void bober_subtest(const char *name, uint64_t f);
 /// processes of the tests of programs started after share, so that no more run at once: a program takes one to
 /// initialize its module, which its first test then runs by: how many it made.
 int32_t bober_jobs(int32_t n);
-/// Notes that the running test is at the statement at its source position at, which a trap elsewhere says it was called
-/// at.
-void bober_mark(int32_t at);
 /// Notes that the tests did what else their results may depend on than their code and the regular files they read, as
 /// call C whose import is not @Deterministic (src/lower.bob), so that they are run again (src/io.c, which does so too).
 void bober_taint(void);
-/// Raises a value as a union holds it, its tag, bits and ref, noting where it was first thrown and the code showing it;
-/// returns if nothing catches it, for the thrower to call bober_uncaught.
-void bober_throw(int64_t tag, int64_t bits, void *ref, const char *file, int32_t at, void *show);
-/// Traps with the value nothing caught, as shown, a string, where it was first thrown.
-_Noreturn void bober_uncaught(const uint8_t *shown);
+/// Raises a value as a union holds it, preserving the original return address pc (null on the first throw).
+void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show);
 
 /// The program's argument i, 0 its name, null past the last.
 const char *bober_arg(int32_t i);

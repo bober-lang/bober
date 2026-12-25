@@ -111,7 +111,7 @@ static void sift(Fiber *f, long i) {
 static void ready(Fiber *f, int key, int first) {
   if (f->dropped || f->at) return;
   if (fb.n == fb.room && !(fb.ready = realloc(fb.ready, (fb.room = 2 * fb.room + 16) * sizeof *fb.ready)))
-    bober_trap("out of memory", 0, -1);
+    bober_trap("out of memory");
   f->key = key, f->order = first ? -++fb.nth : ++fb.nth;
   sift(f, fb.n++);
 }
@@ -129,12 +129,12 @@ static void next(void) {
   bober_signals_deliver();
   if (fb.hosted) {
     if (fb.running == &fb.first)
-      bober_trap("code the host's event loop calls cannot wait; start it with `async`", 0, -1);
+      bober_trap("code the host's event loop calls cannot wait; start it with `async`");
     to(&fb.first);
     return;
   }
   while (!fb.n)
-    if (!bober_io_wait()) bober_trap("deadlock: every fiber is waiting and nothing can wake one", 0, -1);
+    if (!bober_io_wait()) bober_trap("deadlock: every fiber is waiting and nothing can wake one");
   Fiber *f = take();
   if (f != fb.running) to(f);
 }
@@ -152,13 +152,13 @@ static void begin(void) {
 
 void bober_fiber(uint64_t f) {
   Fiber *n = calloc(1, sizeof *n);
-  if (!n) bober_trap("out of memory", 0, -1);
+  if (!n) bober_trap("out of memory");
   if (fb.spare) n->stack = fb.spare, fb.spare = 0;
   else {
     n->stack = bober_os_reserve(STACK);
-    if (!n->stack) bober_trap_errno("cannot start a fiber: mmap failed", 0, -1);
+    if (!n->stack) bober_trap_errno("cannot start a fiber: mmap failed");
     // The guard faults, so that a fiber that overflows its stack stops rather than writes over the one below.
-    if (bober_os_protect(n->stack, GUARD, false)) bober_trap_errno("cannot start a fiber: mprotect failed", 0, -1);
+    if (bober_os_protect(n->stack, GUARD, false)) bober_trap_errno("cannot start a fiber: mprotect failed");
   }
   void **top = (void **)(n->stack + STACK);
 #if defined(__aarch64__)
@@ -204,16 +204,16 @@ void bober_yield(int8_t nice) {
 /// Traps unless the running fiber is the first, hosting.
 static void hosting(void) {
   if (!fb.hosted || fb.running != &fb.first)
-    bober_trap("bober_host_* functions work only on the fiber that called bober_host_open", 0, -1);
+    bober_trap("bober_host_* functions work only on the fiber that called bober_host_open");
 }
 
 int bober_host_open(void) {
   if (fb.hosted || fb.running != &fb.first)
-    bober_trap("bober_host_open was called twice, or inside an `async` call", 0, -1);
+    bober_trap("bober_host_open was called twice, or inside an `async` call");
   if (__atomic_load_n(&bober_logical, __ATOMIC_RELAXED) >= 0)
-    bober_trap("bober_host_open does not work in tests, whose time is simulated", 0, -1);
+    bober_trap("bober_host_open does not work in tests, whose time is simulated");
   int queue = bober_io_queue();
-  if (queue < 0) bober_trap("bober_host_open cannot create an event queue", 0, -1);
+  if (queue < 0) bober_trap("bober_host_open cannot create an event queue");
   fb.hosted = 1;
   return queue;
 }

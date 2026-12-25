@@ -125,7 +125,15 @@ struct Block {
 	u32 info = 0, info2 = 0;
 };
 
+struct Location {
+	u32 line, column;
+};
+
 struct Module {
+	/// The source of each Bober function and the position of each call in it.
+	std::unordered_map<u32, std::string> sources;
+	std::unordered_map<u32, Location> locations;
+	Location location{};
 	std::vector<Type> types{1};
 	std::vector<Value> vals{1};
 	std::vector<Block> blocks{1};

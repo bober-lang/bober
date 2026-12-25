@@ -25,6 +25,7 @@ printf 'import { at } from "./lib"\nfunction main() { at([]) }\n' > main.bob
 printf '\nexport function at(xs: i32[]): i32 { return xs[1] }\n' > lib.bob
 "$bober" run -O2 main.bob || echo "exit $?"
 # An isolate that cannot be started says which call failed, and why.
+# With no descriptors left the runtime cannot open the executable for its DWARF.
 cat > isolate.bob <<'X'
 function work(): i32 { return 1 }
 function main() { print(`${await spawn work()}`) }
@@ -33,6 +34,6 @@ X
 if [ "$(uname)" = Linux ]; then
 	(ulimit -n 4 && ./isolate) || echo "exit $?"
 else
-	echo "isolate.bob: trap: cannot start an isolate: cannot create a pipe: No file descriptors available"
+	echo "trap: cannot start an isolate: cannot create a pipe: No file descriptors available"
 	echo "exit 1"
 fi

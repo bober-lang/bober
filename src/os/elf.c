@@ -3,6 +3,8 @@
 #include "os.h"
 #include <elf.h>
 
+const char *bober_os_debug_path(void) { return bober_os_exe(); }
+
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};
   const Elf64_Ehdr *header = (const Elf64_Ehdr *)image.bytes;

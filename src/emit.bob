@@ -299,8 +299,6 @@ class Emitter {
 	/// The module's string constants, by text and whether a C string, and the function values made.
 	private strs: HashMap[string, Value] | null = null
 	private cstrs: HashMap[string, Value] | null = null
-	/// The globals holding the positions of the decls sites are relative to, by decl.
-	private poses = new HashMap[i32, Value]()
 	private thunks: HashMap[string, Value] | null = null
 	/// By type, the instance of builtin/'s equal for it, as Uses names them.
 	private equals = new HashMap[i32, i32]()
@@ -393,9 +391,9 @@ class Emitter {
 	private unwind: Block = 0
 	private forwards = new HashMap[Block, [Block, Value]]()
 	private pos = -1
-	private debug = false
 	/// Top-level function decls spawned from this module, whose entry/join wrappers are defined after normal decls.
-	private spawns: i32[] = []
+	private spawns: [i32, Value, Value, Module, i32][] = []
+	private trapSites = 0
 
 	constructor(p: Program, m: i32, b: Backend, o: Options, facts: Facts) {
 		this.p = p
@@ -403,7 +401,6 @@ class Emitter {
 		this.path = p.modules[m].sourcePath
 		this.named = symbolPath(p, m)
 		this.src = p.modules[m]
-		this.debug = b.debugs()
 		this.b = b
 		this.o = o
 		this.facts = facts
@@ -454,12 +451,13 @@ class Emitter {
 		b.attr(lets, -1, "willreturn", 0)
 		declare("freeze", v, [])
 		declare("set_lets_init", v, [ptr])
-		declare("spawn_start", i64, [ptr, ptr, ptr, i64, ptr, i32])
+		declare("spawn_start", i64, [ptr, ptr, ptr, i64])
 		declare("spawn_join", i32, [i64, ptr, ptr, ptr])
-		b.attr(declare("trap", v, [ptr, ptr, i32]), -1, "noreturn", 0)
-		b.attr(declare("fail", v, [this.ref, ptr, i32]), -1, "noreturn", 0)
-		declare("throw", v, [i64, i64, this.ref, ptr, i32, ptr])
-		b.attr(declare("report", v, [this.ref, ptr, i32, ptr]), -1, "noreturn", 0)
+		b.attr(declare("trap", v, [ptr]), -1, "noreturn", 0)
+		b.attr(declare("trap_string", v, [ptr]), -1, "noreturn", 0)
+		b.attr(declare("fail", v, [this.ref]), -1, "noreturn", 0)
+		declare("throw", v, [i64, i64, this.ref, ptr, ptr])
+		b.attr(declare("report", v, [this.ref, ptr, ptr]), -1, "noreturn", 0)
 		declare("guard", v, [ptr, i32])
 		declare("pending", ptr, [])
 		declare("discard", v, [ptr])
@@ -468,7 +466,7 @@ class Emitter {
 		declare("start", v, [i32, ptr, i32])
 		declare("call_in", ptr, [])
 		declare("call_out", v, [ptr])
-		declare("test", v, [ptr, ptr, ptr])
+		declare("test", v, [ptr, ptr])
 		declare("tested", i32, [])
 		declare("personality", i32, [])
 		declare("taint", v, [])
@@ -487,10 +485,6 @@ class Emitter {
 
 	run() {
 		const p = this.p
-		// With units, the glue defines every position, as one a unit defined would be gone with it.
-		for (const d of this.src.roots.filter(d => this.keys.length > 0 || p.decls[d].code() != null)) {
-			this.base(d)
-		}
 		for (const d of this.decls) {
 			const c = p.decls[d].code()
 			if (c != null) {
@@ -598,10 +592,12 @@ class Emitter {
 
 	/// Defines the spawn wrappers named so far.
 	private spawned() {
-		this.src = this.p.modules[this.m]
-		for (const d of this.spawns) {
-			this.defineSpawn(d)
+		for (const [d, entry, join, src, pos] of this.spawns) {
+			this.src = src
+			this.pos = pos
+			this.defineSpawn(d, entry, join)
 		}
+		this.src = this.p.modules[this.m]
 		this.spawns = []
 	}
 
@@ -672,6 +668,7 @@ class Emitter {
 		const x = this.p.decls[d]
 		const f = this.accessor(d)
 		this.fn = f
+		this.wrapperScope(f)
 		this.unwind = 0
 		this.enter()
 		const start = this.label()
@@ -706,6 +703,7 @@ class Emitter {
 		}
 		const f = this.initializer(c)
 		this.fn = f
+		this.wrapperScope(f)
 		this.unwind = 0
 		this.enter()
 		const start = this.label()
@@ -751,6 +749,7 @@ class Emitter {
 		const flag = if (lets) this.letSlot(`bober.inited.let.${this.named}`, this.i1)
 			else b.global(`bober.inited.const.${this.named}`, b.constInt(this.i1, 0), true, 0)
 		const f = b.function(`bober.init.${phase}.${this.named}`, b.fn(this.void, []), false)
+		this.wrapperScope(f)
 		this.fn = f
 		this.unwind = 0
 		this.start(b.block(f))
@@ -816,7 +815,7 @@ class Emitter {
 			const x = p.decls[d]
 			if (tests && x.kind == decl.Test) {
 				this.rt("test",
-					[this.cstr(this.name(d)), this.cstr(this.path),
+					[this.cstr(this.name(d)),
 						b.function(this.symbolOf(d), b.fn(this.void, []), this.onlyHere(true))])
 			} else if (!tests && x.kind == decl.Function && this.name(d) == "main") {
 				const c = this.callee(d)
@@ -1048,10 +1047,7 @@ class Emitter {
 		const p = this.p
 		const b = this.b
 		this.pos = c.pos[i]
-		if (this.debug && this.pos >= 0) {
-			const [line, col] = this.src.lineCol(this.pos)
-			b.line(line, col)
-		}
+		this.locate()
 		if ((o == op.Add || o == op.Concat) && this.grow(i, if (o == op.Add) 2 else n)) {
 			return i + 1
 		}
@@ -1094,7 +1090,7 @@ class Emitter {
 			case op.Try: this.try(i)
 			case op.Catch: this.catch(n, c.b(i))
 			case op.Finally: this.finally()
-			case op.Throw: this.raise(this.cast(this.pop(), this.any), [...this.site(), this.showing(n)])
+			case op.Throw: this.raise(this.cast(this.pop(), this.any), [b.constZero(this.ptr), this.showing(n)])
 			case op.Br: this.branch(n)
 			case op.BrIf:
 				const yes = this.cond()
@@ -1119,7 +1115,7 @@ class Emitter {
 			case op.Spawn: this.spawn(n)
 			case op.CallRef:
 				const xs = this.popN(n)
-				this.callRef(this.pop(), xs)
+				this.callRef(this.pop(), xs, i + 1 < c.ops.length && c.ops[i + 1] == op.Unreachable)
 			case op.Drop: this.stack.pop()
 			case op.Local:
 				const t = c.locals[n].type
@@ -1168,13 +1164,7 @@ class Emitter {
 				} else {
 					this.put(this.global(d), this.pop(), t)
 				}
-			case op.Int:
-				if (c.ops[i + 1] == op.Call && this.isLang(c.a(i + 1), "mark")) {
-					this.push(this.position(), n) // a test's statement's, which is this op's
-				} else {
-					this.known(c, i)
-				}
-			case op.False, op.True, op.Null, op.Float, op.Str, op.Const: this.known(c, i)
+			case op.Int, op.False, op.True, op.Null, op.Float, op.Str, op.Const: this.known(c, i)
 			case op.Missing: this.push(b.constZero(this.ll(n)), n)
 			case op.Member, op.Field: this.field(this.stack.pop(), this.fieldName(o, n))
 			case op.SetMember, op.SetField:
@@ -1642,28 +1632,26 @@ class Emitter {
 	}
 
 	private payload(p: Value): [Value, Value[]] {
-		const t = this.b.struct([this.unionTy, this.ptr, this.i32, this.ptr])
+		const t = this.b.struct([this.unionTy, this.ptr, this.ptr])
 		return [this.ir().load(this.unionTy, p, false),
 			[this.ir().load(this.ptr, this.ir().field(t, p, 1), false),
-				this.ir().load(this.i32, this.ir().field(t, p, 2), false),
-				this.ir().load(this.ptr, this.ir().field(t, p, 3), false)]]
+				this.ir().load(this.ptr, this.ir().field(t, p, 2), false)]]
 	}
 
-	/// Throws the union value u from its site: where it is thrown and the code showing it; if nothing catches it, traps
-	/// showing it by that code.
+	/// Throws u with its original return PC (null on first throw) and the code showing it if uncaught.
 	private raise(u: Value, site: Value[]) {
 		this.rt("throw", [this.tagOf(u), this.bitsOf(u), this.refOf(u), ...site])
 		this.report(u, site, this.b.constZero(this.ptr))
 	}
 
 	private report(u: Value, site: Value[], exception: Value) {
-		const shown = this.call(this.b.fn(this.stringTy, [this.unionTy]), site[2], [u])
+		const shown = this.call(this.b.fn(this.stringTy, [this.unionTy]), site[1], [u])
 		const text = this.refOf(this.cast({ v: shown, t: kind.String }, this.any))
 		this.diagnostic(text, site, exception)
 	}
 
 	private diagnostic(text: Value, site: Value[], exception: Value) {
-		this.rt("report", [text, site[0], site[1], exception], false)
+		this.rt("report", [text, site[0], exception], false)
 		this.ir().unreachable()
 		this.dead = true
 	}
@@ -1833,6 +1821,7 @@ class Emitter {
 			const pointer = k == kind.Union || k == kind.String
 			cft.params.push([if (pointer) c.ULong else this.cType(p, this.p.kind(p) == kind.Embed), ""])
 		}
+		// Leave the C bridge unscoped so LLVM gives its inlined call the caller's location.
 		const f = b.function(sym, ft, true)
 		const here = b.here()
 		const dead = this.dead
@@ -1888,10 +1877,7 @@ class Emitter {
 		}
 		b.at(here)
 		this.dead = dead
-		if (this.pos >= 0) {
-			const [line, col] = this.src.lineCol(this.pos)
-			b.line(line, col)
-		}
+		this.locate()
 		return f
 	}
 
@@ -1913,6 +1899,7 @@ class Emitter {
 		}
 		const fn = b.function(this.p.cName(d), signature(b, cft), false)
 		attrs(b, fn, cft)
+		this.wrapperScope(fn)
 		b.personality(fn, this.rts.get("personality")!)
 		this.fn = fn
 		this.unwind = 0
@@ -2146,6 +2133,11 @@ class Emitter {
 			this.intrinsic(this.name(d), env, p.subst(p.b(x.type), env))
 			return
 		}
+		// Keep the caller's location even when LLVM inlines the builtin and its C bridge.
+		if (this.isLang(d, "trap")) {
+			this.stop("trap_string", this.spill(this.cast(this.pop(), kind.String), this.stringTy))
+			return
+		}
 		if (this.appends(d)) {
 			return
 		}
@@ -2249,27 +2241,56 @@ class Emitter {
 		}
 		const [entryFn, joinFn] = this.spawnWrappers(d)
 		const handle = this.rt("spawn_start",
-			[entryFn, argsBuf, givenBuf, this.i64Const(n), ...this.site()], false)
+			[entryFn, argsBuf, givenBuf, this.i64Const(n)], false)
 		this.push(this.closure(joinFn, [handle], this.desc(1)), this.p.type(kind.Func, 0, f.ret))
 	}
 
 	/// Declares the local entry and join wrapper functions for spawning decl d, queuing them for defineSpawn.
 	private spawnWrappers(d: i32): [Value, Value] {
 		const f = this.callee(d)
-		const entryName = `${f.sym}.spawn.entry`
-		const joinName = `${f.sym}.spawn.join`
+		// A trapped isolate has no caller on its stack. Give each spawn of trap its own
+		// entry with the spawning op's DWARF location.
+		let name = f.sym
+		if (this.isLang(d, "trap")) {
+			this.trapSites++
+			name = `bober.trap.${this.trapSites}`
+		}
+		const entryName = `${name}.spawn.entry`
+		const joinName = `${name}.spawn.join`
 		const had = this.b.named(entryName) != 0
 		const entryFn = this.b.function(entryName,
 			this.b.fn(this.i32, [this.ptr, this.ptr, this.ptr, this.ptr]), true)
 		const joinFn = this.b.function(joinName, this.codeType(f.ret, []), true)
 		if (!had) {
-			this.spawns.push(d)
+			this.spawns.push([d, entryFn, joinFn, this.src, this.pos])
 		}
 		return [entryFn, joinFn]
 	}
 
+	/// Set the line for this op, also when returning to it after emitting a thunk.
+	private locate() {
+		if (this.pos >= 0) {
+			const [line, col] = this.src.lineCol(this.pos)
+			this.b.line(line, col)
+		} else {
+			this.b.line(0, 0)
+		}
+	}
+
+	/// Without a scope LLVM drops the locations of code inlined into generated functions.
+	private wrapperScope(f: Value) {
+		if (this.b.debugs()) {
+			this.b.debugFunction(f, "", this.path, 0, this.b.debugSignature([]))
+		}
+	}
+
 	/// Starts emitting wrapper function f, of no code of its own.
-	private wrapping(f: Value) {
+	private wrapping(f: Value, atSite = false) {
+		if (atSite) {
+			this.b.debugFunction(f, "", this.src.sourcePath, 0, this.b.debugSignature([]))
+		} else {
+			this.wrapperScope(f)
+		}
 		this.fn = f
 		this.unwind = 0
 		this.val = false
@@ -2281,16 +2302,15 @@ class Emitter {
 
 	/// Defines the entry (runs f in the spawned isolate, catching throws) and join (awaits the isolate in the parent)
 	/// wrappers for decl d.
-	private defineSpawn(d: i32) {
+	private defineSpawn(d: i32, entryFn: Value, joinFn: Value) {
 		const b = this.b
 		const f = this.callee(d)
 		this.fnDecl = d
-		this.pos = this.p.decls[d].pos
-		const [entryFn, joinFn] = this.spawnWrappers(d)
-		const errTy = b.struct([this.unionTy, this.ptr, this.i32, this.ptr])
+		const trap = this.isLang(d, "trap")
+		const errTy = b.struct([this.unionTy, this.ptr, this.ptr])
 		const i8 = b.int(8)
 		// 1. Entry: i32 (ptr args, ptr given, ptr out, ptr err)
-		this.wrapping(entryFn)
+		this.wrapping(entryFn, trap)
 		b.personality(entryFn, this.rts.get("personality")!)
 		this.enter()
 		const estart = this.label()
@@ -2316,31 +2336,17 @@ class Emitter {
 			this.start(done)
 			args.push(this.ir().load(this.ll(t), q, false))
 		}
-		const pad = this.label()
-		this.unwind = pad
-		const r = this.callByValue(f, args, (this.p.decls[d].mods & Extern) == 0)
-		this.unwind = 0
-		const void = this.result(f.ret) == this.void
-		const rv = if (void) ({ v: this.bool(false), t: kind.Null as i32 }) else this.heap({ v: r, t: this.own(f.ret) })
-		const outU = this.cast(rv, this.any)
-		const valTy = b.struct([this.unionTy, this.ptr, this.i64])
-		const [hLay, hSize] = if (void) [b.constZero(this.ptr), this.i64Const(-1)] else this.classHint(f.ret)
-		const outP = b.param(entryFn, 2)
-		this.ir().store(outU, outP, false)
-		this.ir().store(hLay, this.ir().field(valTy, outP, 1), false)
-		this.ir().store(hSize, this.ir().field(valTy, outP, 2), false)
-		this.ir().ret(b.constInt(this.i32, 0))
-		this.start(pad)
-		const [eu, site] = this.landing()
-		const ep = b.param(entryFn, 3)
-		this.ir().store(eu, ep, false)
-		this.ir().store(site[0], this.ir().field(errTy, ep, 1), false)
-		this.ir().store(site[1], this.ir().field(errTy, ep, 2), false)
-		this.ir().store(site[2], this.ir().field(errTy, ep, 3), false)
-		this.ir().ret(b.constInt(this.i32, 1))
+		if (trap) {
+			this.locate()
+			this.stop("trap_string", this.spill(args[0], this.stringTy))
+		} else {
+			this.spawnResult(d, f, args, entryFn, errTy)
+		}
 		b.at(this.entry)
 		b.br(estart)
+
 		// 2. Join closure: (ref env) => R
+		const void = this.result(f.ret) == this.void
 		this.wrapping(joinFn)
 		this.enter()
 		const jstart = this.label()
@@ -2361,10 +2367,9 @@ class Emitter {
 		}
 		this.start(errBlk)
 		const errU = this.ir().load(this.unionTy, errSlot, false)
-		const eFile = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 1), false)
-		const eAt = this.ir().load(this.i32, this.ir().field(errTy, errSlot, 2), false)
-		const eShow = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 3), false)
-		this.raise(errU, [eFile, eAt, eShow])
+		const pc = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 1), false)
+		const show = this.ir().load(this.ptr, this.ir().field(errTy, errSlot, 2), false)
+		this.raise(errU, [pc, show])
 		this.start(trapBlk)
 		this.langCall("throwTrap", [this.ir().load(this.stringTy, trapSlot, false)])
 		this.ir().unreachable()
@@ -2372,13 +2377,42 @@ class Emitter {
 		b.br(jstart)
 	}
 
+	/// Runs f in a spawned isolate and exports its return value or exception.
+	private spawnResult(d: i32, f: Callee, args: Value[], entryFn: Value, errTy: IrType) {
+		const b = this.b
+		const pad = this.label()
+		this.unwind = pad
+		const r = this.callByValue(f, args, (this.p.decls[d].mods & Extern) == 0)
+		this.unwind = 0
+		const void = this.result(f.ret) == this.void
+		const rv = if (void) ({ v: this.bool(false), t: kind.Null as i32 }) else this.heap({ v: r, t: this.own(f.ret) })
+		const outU = this.cast(rv, this.any)
+		const valTy = b.struct([this.unionTy, this.ptr, this.i64])
+		const [hLay, hSize] = if (void) [b.constZero(this.ptr), this.i64Const(-1)] else this.classHint(f.ret)
+		const outP = b.param(entryFn, 2)
+		this.ir().store(outU, outP, false)
+		this.ir().store(hLay, this.ir().field(valTy, outP, 1), false)
+		this.ir().store(hSize, this.ir().field(valTy, outP, 2), false)
+		this.ir().ret(b.constInt(this.i32, 0))
+		this.start(pad)
+		const [eu, site] = this.landing()
+		const ep = b.param(entryFn, 3)
+		this.ir().store(eu, ep, false)
+		this.ir().store(site[0], this.ir().field(errTy, ep, 1), false)
+		this.ir().store(site[1], this.ir().field(errTy, ep, 2), false)
+		this.ir().ret(b.constInt(this.i32, 1))
+	}
+
 	/// Pushes the result of calling the function value f with xs.
-	private callRef(f: V, xs: V[]) {
+	private callRef(f: V, xs: V[], neverReturns = false) {
 		const ps = this.p.items(f.t)
 		const res = this.p.b(f.t)
 		const ft = this.codeType(res, ps)
 		const code = this.captured(f.v, 0, this.ptr)
 		const r = this.call(ft, code, [f.v, ...this.args(xs, ps)])
+		if (neverReturns) {
+			this.b.attr(r, -1, "nomerge", 0) // before LLVM resolves a call through a value such as trap
+		}
 		this.pushResult(this.returned(r, res), res)
 	}
 
@@ -2423,7 +2457,7 @@ class Emitter {
 			const [u, site] = this.landing()
 			this.ir().store(u, into.v, false)
 			this.written(into.v, this.unionTy)
-			for (const i of 0 ... 2) {
+			for (const i of 0 ... 1) {
 				this.ir().store(site[i], this.gep(into.v, into.t, 3 + i), false)
 			}
 			this.ir().store(this.bool(true), threw, false)
@@ -2436,7 +2470,7 @@ class Emitter {
 			const from = this.pop()
 			const kept = (i: i32, t: IrType) => this.ir().load(t, this.gep(from.v, from.t, i), false)
 			this.raise(this.ir().load(this.unionTy, from.v, false),
-				[kept(3, this.ptr), kept(4, this.i32), kept(5, this.ptr)])
+				[kept(3, this.ptr), kept(4, this.ptr)])
 			this.push(this.bool(false), ret)
 			return
 		}
@@ -2603,7 +2637,13 @@ class Emitter {
 	/// A call of the runtime's function name.
 	private rt(name: string, args: Value[], unwinds: bool = true): Value {
 		const f = this.rts.get(name)!
-		return this.call(this.b.valueType(f), f, args, unwinds)
+		const call = this.call(this.b.valueType(f), f, args, unwinds)
+		// Different trap sites must retain distinct PCs even when the arguments are identical.
+		if (name == "trap" || name == "trap_string" || name == "fail" || name == "throw" || name == "report"
+			|| name == "spawn_start") {
+			this.b.attr(call, -1, "nomerge", 0)
+		}
+		return call
 	}
 
 	/// v, of type t, stored at at, or if 0, in a scratch slot.
@@ -2716,7 +2756,13 @@ class Emitter {
 			return have
 		}
 		const thunk = b.function(sym, this.codeType(f.ret, f.params), true)
+		const trap = this.isLang(d, "trap")
 		this.aside(thunk, () => {
+			// Leave the thunk unscoped so a call through a function value keeps its caller's line.
+			if (trap) {
+				this.stop("trap_string", this.spill(b.param(thunk, 1), this.stringTy))
+				return
+			}
 			const args = if (bound) [this.captured(b.param(thunk, 0), 1, this.ref)] else [] as Value[]
 			for (const i of 0 ... f.params.length - 1) {
 				args.push(b.param(thunk, (i + 1) as u32))
@@ -2727,7 +2773,7 @@ class Emitter {
 			} else {
 				b.ret(this.returning(r, f.ret))
 			}
-		})
+		}, !trap)
 		const v = if (bound) thunk else this.closure(thunk, [], this.desc(this.idOf(sym)))
 		thunks.set(sym, v)
 		return v
@@ -2796,7 +2842,7 @@ class Emitter {
 	}
 
 	/// Emits by emit the code of fn, a thunk, then goes on with what was being emitted.
-	private aside[E](fn: Value, emit: () => void throws E) throws E {
+	private aside[E](fn: Value, emit: () => void throws E, scoped = true) throws E {
 		const outer = this.fn
 		const entry = this.entry
 		const unwind = this.unwind
@@ -2804,11 +2850,13 @@ class Emitter {
 		const dead = this.dead
 		const free = this.free
 		const busy = this.busy
+		if (scoped) { this.wrapperScope(fn) }
 		this.fn = fn
 		this.unwind = 0
 		this.enter()
 		emit()
 		this.b.at(here)
+		this.locate()
 		this.fn = outer
 		this.entry = entry
 		this.unwind = unwind
@@ -4848,36 +4896,9 @@ class Emitter {
 
 	/// Calls rt.c's function name, which traps with what at the site.
 	private stop(name: string, what: Value) {
-		this.rt(name, [what, ...this.site()], false)
+		this.rt(name, [what], false)
 		this.ir().unreachable()
 		this.dead = true
-	}
-
-	/// The source path and position of the op being emitted, as rt.c's functions that trap take them.
-	private site(): Value[] { return [this.cstr(this.src.sourcePath), this.position()] }
-
-	/// The position of the op being emitted, or -1: its offset in the decl it is in, added to that decl's position,
-	/// which the global <symbol>:pos holds, so that a function's code is the same wherever in its source it is.
-	private position(): Value {
-		if (this.pos < 0) {
-			return this.b.constInt(this.i32, -1)
-		}
-		const d = this.p.based(this.fnDecl)
-		return this.ir().binary("add", this.ir().load(this.i32, this.base(d), false),
-			this.b.constInt(this.i32, this.pos - this.p.decls[d].pos))
-	}
-
-	/// The global <symbol>:pos holding the position of decl d, which its module defines, and a copy elsewhere reaches.
-	private base(d: i32): Value {
-		const found = this.poses.get(d)
-		if (found != null) {
-			return found
-		}
-		const x = this.p.decls[d]
-		const name = `${this.symbolOf(d)}:pos`
-		return put(this.poses, d,
-			if (x.module == this.m && this.unit == 0) this.b.literal(name, this.b.constInt(this.i32, x.pos))
-				else this.b.extern(name, this.i32))
 	}
 
 	// The stack and the blocks.

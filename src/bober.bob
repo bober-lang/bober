@@ -33,7 +33,7 @@ import { arch, cross, host, platformOf, sysroot, target, targetName, targets, tr
 import { chr, codePoint, lower as lowercase, parseInt, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
-import { Bodies, Reached, abi, header, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
+import { Bodies, Reached, abi, header, locations, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
 	writeUnit } from "./bc/file"
 import { Module, Program } from "./bc/program"
 import { show } from "./bc/show"
@@ -41,7 +41,7 @@ import { glue, includesOf } from "./c/bind"
 import { link, object } from "./c/bobcc"
 import { cache } from "./cache"
 import { decompile, doc, ls } from "./doc"
-import { Facts, Options, Tune, emit, emitUnits, entry, learn, symbolPath } from "./emit"
+import { Facts, Options, Tune, emit, emitUnits, entry, learn, listed, symbolPath } from "./emit"
 import { Ignore, TypeError, check, checking, deflation, loads, lowered as always, normal } from "./check"
 import { imageArgs, linkage, linkerArgs, probe } from "./cmake"
 import { CompileError, Unkept, bug } from "./error"
@@ -56,7 +56,7 @@ import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashe
 import { archive as appleArchive, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
 import { elf } from "./link/elf"
-import { defines, macho, named } from "./link/macho"
+import { defines, keepLines, macho, named } from "./link/macho"
 import { x64 } from "./link/x64"
 import { Bytes, le, store, u } from "./link/bytes"
 import { stamp, stamped, storer } from "./link/keep"
@@ -361,9 +361,14 @@ function limits(options: string): string {
 export const machine = if (arch == "arm64") arm64 else x64
 export const format = if (target.format == "macho") macho else elf
 
-/// Links the objects and linker options args into the executable out by bobcc's link, folding identical code; throws a CompileError if it fails.
-export function ld(args: string[], out: string) {
-	if (link(sysroot, ["--icf=all", ...args, ...target.program(out)], out) != 0) {
+/// Links a standalone program. Keep PCs of identical code with different DWARF locations distinct.
+export function ld(args: string[], out: string, generated = 0) {
+	if (target.format == "macho") {
+		for (const path of args.slice(0, generated)) {
+			save(path, keepLines(path, readFile(path)))
+		}
+	}
+	if (link(sysroot, [...args, ...target.program(out)], out) != 0) {
 		throw new CompileError(`cannot link ${out}`)
 	}
 }
@@ -673,7 +678,6 @@ function command(c: Command): i32 {
 				return 0
 			}
 			unsetenv("BOBER_BUILD") // this build's, not of a bober the program runs
-			setenv("BOBER_HOME", fromCString(getcwd(0, 0)), 1) // where its traps find their modules
 			chdir(here ?? ".") // the program runs where bober was started
 			if (c.compile.mllvm.length > 0) {
 				shutdown()
@@ -753,15 +757,13 @@ function command(c: Command): i32 {
 				c.compile.Og = true // the level a program is debugged at
 				// The image itself, not a pin, which the launcher removes, as lldb reads it by its path.
 				const argv = [...build(source(c.args[0]), false, c.compile, false), ...c.args.slice(1, c.args.length)]
-				const home = fromCString(getcwd(0, 0)) // as run's
 				unsetenv("BOBER_BUILD")
 				chdir(here ?? ".")
 				if (c.launch) {
-					const env = [`BOBER_HOME=${home}`]
+					const env: string[] = []
 					print(encode({ program: argv[0], args: argv.slice(1, argv.length), cwd: rooted("."), env: env }))
 					return 0
 				}
-				setenv("BOBER_HOME", home, 1)
 				// The embedded driver sets up the program directly for dbg, leaving lldb's own CLI alone.
 				const lldb = if (c.o.length > 0) ["bober", "-b"] else ["bober"]
 				for (const o of c.o) {
@@ -2633,7 +2635,11 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 			}
 			continue
 		}
-		const version = unitVersion(p, m, bc, `${signatures(p, m, bodies!)[0]}${told}${facts!.version.get(m) ?? ""}`)
+		// Bodies count positions from their declaration. DWARF also depends on where a copied
+		// declaration and its members now appear in their source.
+		const lines = locations(p, listed(p, p.modules[m].copies))
+		const code = combine(signatures(p, m, bodies!)[0], lines)
+		const version = unitVersion(p, m, bc, `${code}${told}${facts!.version.get(m) ?? ""}`)
 		const opt = `${path}^R${version}`
 		if (lacks(opt, [`${path}^R`])) {
 			made.push(opt)
@@ -3110,13 +3116,6 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 		const base = `${k}${if (glue) "^G" else ""}@${if (glue) combine(v, glueOf(p, m, names, bodies)) else v}.`
 		const lines = locations(p, if (glue) [...ds, ...p.modules[m].inits] else ds)
 		const name = `${base}${base64.encode(le(lines, 8), "url", "raw")}.${by}`
-		if (!llvm) {
-			for (const held of l!.holds(key(name))) {
-				if (held != name && startsWith(held, base) && endsWith(held, ".O1")) {
-					l!.renameVersion(held, name)
-				}
-			}
-		}
 		const need = lacks(name)
 		named.set(k, [name, marks, need])
 		return need
@@ -3232,24 +3231,6 @@ function madeAt(units: string[], spec: string, by: string[]): bool {
 /// The maker of the units a build at f's level makes (apart): TPDE, O1; LLVM, O2; or LLVM for a debugger, Og.
 function maker(f: Compile): string { return if (f.Og) "Og" else if (f.O2) "O2" else "O1" }
 
-function locations(p: Program, decls: i32[]): u64 {
-	let digest: u64 = 0
-	for (const index of decls) {
-		const item = p.decls[index]
-		const code = item.code()
-		if (code != null) {
-			const source = p.modules[item.module]
-			for (const pos of code.pos) {
-				if (pos >= 0) {
-					const [line, column] = source.lineCol(pos)
-					digest = combine(combine(digest, line), column)
-				}
-			}
-		}
-	}
-	return digest
-}
-
 /// The hash of what decls ds of module m's unit are as mono made them: of each, its type, mods, code as emit reads it
 /// and what mono decides of the types it reaches (Module.decides).
 function content(p: Program, m: i32, ds: i32[], bodies: Bodies): u64 {
@@ -3265,8 +3246,8 @@ function content(p: Program, m: i32, ds: i32[], bodies: Bodies): u64 {
 	return h
 }
 
-/// The hash of what module m's glue holds but its decls (content): the marks names it names, its decls' positions, as
-/// it defines those of its roots, of which its tests and main are, its inits and the modules they initialize first.
+/// The hash of what module m's glue holds but its decls (content): the marks it names, its roots and decls,
+/// its inits and the modules they initialize first.
 function glueOf(p: Program, m: i32, names: string[], bodies: Bodies): u64 {
 	const x = p.modules[m]
 	let h = combine(content(p, m, x.inits, bodies), hash(names.join(" ")))
@@ -3382,7 +3363,7 @@ function executable(p: Program, mains: i32[], links: string[], at: string, main:
 		save(objects[objects.length - 1], l.sections("bober_obj", `${p.modules[m].path}^R`)[0])
 	}
 	remove(at)
-	ld([...objects, ...links], exe)
+	ld([...objects, ...links], exe, objects.length)
 	return exe
 }
 
@@ -3410,7 +3391,8 @@ function library(p: Program, mains: i32[], links: string[], at: string, main: st
 	remove(`${out}.init.o`)
 	const l = new Linker(machine, format, new Bytes(mapFile(at)))
 	for (const m of program(p, mains)) {
-		objects.push([`${name(main)}.${m}.o`, l.sections("bober_obj", `${p.modules[m].path}^R`)[0]])
+		const member = `${name(main)}.${m}.o`
+		objects.push([member, keepLines(member, l.sections("bober_obj", `${p.modules[m].path}^R`)[0])])
 	}
 	remove(at)
 	for (const file of links) {

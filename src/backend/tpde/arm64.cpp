@@ -37,6 +37,7 @@ struct A64 : tpde::a64::CompilerA64<Adaptor, A64, bober::Base, ConfigA64>,
 	void finish_func(u32 func_idx) {
 		u32 start = func_start_off;
 		Arch::finish_func(func_idx);
+		this->lineTable(func_idx, start);
 		this->stackmap(func_idx, start);
 	}
 

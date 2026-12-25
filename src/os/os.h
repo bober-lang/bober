@@ -71,7 +71,7 @@ static inline int64_t bober_ns(int64_t s, int64_t n) { return s * 1000000000 + n
 // The program's debug info, for traces (src/trace.h).
 
 typedef struct { const uint8_t *bytes; size_t size; } bober_data;
-typedef struct { bober_data lines, strings; uintptr_t slide; } bober_debug;
+typedef struct { bober_data lines, strings; uintptr_t slide; bool blocks; } bober_debug;
 
 static inline bober_data bober_slice(bober_data data, size_t offset, size_t size) {
   if (offset > data.size || size > data.size - offset) return (bober_data){0};
@@ -85,6 +85,8 @@ static inline const char *bober_text(bober_data data, size_t offset) {
 
 /// Given to, a symbol of a function: its address as loaded, and its name, 0 if malformed.
 typedef void bober_symbol(void *to, uintptr_t start, const char *name);
+/// File to map for standalone traces, or NULL to read the loaded image directly.
+const char *bober_os_debug_path(void);
 /// Where the DWARF lines and their strings are in image, the running program's file or the image's this is linked in,
 /// and how far it is loaded from its addresses; calls found with to and each function's symbol.
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to);

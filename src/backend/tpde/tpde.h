@@ -141,6 +141,10 @@ TpdeValueRef TpdeBuildInvoke(TpdeModuleRef m, TpdeTypeRef fnType, TpdeValueRef f
 /// Where an invoke unwinds to, catching typeinfo's C++ exceptions, or all for a null pointer; it gives no value.
 TpdeValueRef TpdeBuildLandingPad(TpdeModuleRef m, TpdeValueRef typeinfo);
 
+/// The source of fn and the location of subsequent calls in its DWARF line program.
+void TpdeSource(TpdeModuleRef m, TpdeValueRef fn, const char *path);
+void TpdeLine(TpdeModuleRef m, unsigned line, unsigned column);
+
 /// Has the collector walk the frames of the module's functions: each ref live across a call is kept in the frame, which
 /// the stack maps of section bober_maps say where, as src/gc.c reads them.
 void TpdeSetCollected(TpdeModuleRef m);

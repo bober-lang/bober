@@ -153,6 +153,7 @@ u32 inst(Module &m, Value v, Run succs = {}) {
 	v.local = m.sym(b.fn).nlocal++;
 	b.succs = succs;
 	b.last = m.vals.size();
+	if (v.op == Op::Call || v.op == Op::Invoke) m.locations.emplace(b.last, m.location);
 	m.vals.push_back(v);
 	return b.last;
 }
@@ -410,7 +411,12 @@ TpdeBasicBlockRef TpdeAppendBasicBlock(TpdeModuleRef m, TpdeValueRef fn) {
 	m->sym(fn).blocks.n++;
 	return m->blocks.size() - 1;
 }
-void TpdePositionAtEnd(TpdeModuleRef m, TpdeBasicBlockRef b) { m->cur = b; }
+void TpdeSource(TpdeModuleRef m, TpdeValueRef fn, const char *path) { m->sources[fn] = path; }
+void TpdeLine(TpdeModuleRef m, unsigned line, unsigned column) { m->location = {line, column}; }
+void TpdePositionAtEnd(TpdeModuleRef m, TpdeBasicBlockRef b) {
+	if (m->blocks[m->cur].fn != m->blocks[b].fn) m->location = {};
+	m->cur = b;
+}
 TpdeBasicBlockRef TpdeGetInsertBlock(TpdeModuleRef m) { return m->cur; }
 TpdeValueRef TpdeGetBasicBlockTerminator(TpdeModuleRef m, TpdeBasicBlockRef b) {
 	u32 last = m->blocks[b].last;
