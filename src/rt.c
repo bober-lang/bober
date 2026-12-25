@@ -165,12 +165,7 @@ static void altStack(void) {
 static void fault(int sig, siginfo_t *info, void *c) {
   uintptr_t sp = bober_os_sp(c), at = (uintptr_t)info->si_addr;
   bool overflow = at - sp + (1 << 16) < 1 << 17;  // within a frame of sp
-#ifdef __APPLE__
-  bool constant = sig == SIGBUS;
-#else
-  bool constant = sig == SIGSEGV && info->si_code == SEGV_ACCERR;
-#endif
-  if (bober_frozen((void *)at) || constant && !overflow) {  // a T[n] const's elements are read-only data
+  if (bober_frozen((void *)at) || bober_os_denied(sig, info) && !overflow) {  // a T[n] const's elements are read-only data
     const char *what = "trap: cannot change the data of a top-level `const`; it is read-only";
     size_t n = strlen(what);
     memcpy(msg, what, n + 1);

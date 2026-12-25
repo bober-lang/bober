@@ -36,7 +36,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 #define PAGE BOBER_PAGE
 #define PAGES (1 << 20)  // of address space, 64 GiB at most
@@ -202,8 +201,8 @@ void bober_gc_start(void **at) {
   int64_t n = bober_heap_size;
   if (n % PAGE || n > (int64_t)PAGES * PAGE)
     fputs("gc: bober_heap_size is not a multiple of the page size, or over 64 GiB\n", stderr), abort();
-  cards = mmap(0, CARDS + n + n / 64 + n / 128, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-  if (cards == MAP_FAILED) fputs("out of memory\n", stderr), exit(1);
+  cards = bober_os_reserve(CARDS + n + n / 64 + n / 128);
+  if (!cards) fputs("out of memory\n", stderr), exit(1);
   heap = (char *)cards + CARDS;
   // Above 4 GiB, so that a number below 2^32 a packed union holds in its refs' word is no ref ([Unions]).
   if ((uintptr_t)heap >> 32 == 0) fputs("gc: the system placed the heap below 4 GiB\n", stderr), abort();
@@ -257,25 +256,20 @@ static uint32_t take(int n, int kind) {
   return h_.owned = p;
 }
 
-#ifndef MADV_HUGEPAGE  // macOS, which pages the heap as it will
-#define MADV_HUGEPAGE 0
-#define MADV_NOHUGEPAGE 0
-#endif
-
 /// How the heap is paged: of huge pages while 2 MiB or more are reserved, a fault per 2 MiB of them, not per 4 KiB;
-/// not once it collects, as of all a long run allocates it pays more than it gains; as the system will before (0).
-static int advice;
+/// not once it collects, as of all a long run allocates it pays more than it gains; as the system will before.
+static enum { NONE, HUGE, SMALLS } advice;
 
 static void advise(int a) {
-  if (a != advice) madvise(heap, bober_heap_size, advice = a);
+  if (a != advice) bober_os_huge(heap, bober_heap_size, (advice = a) == HUGE);
 }
 
 /// Frees n pages from p, zeroing them and their bits: several by mapping them anew (src/rt.h), advised as the heap is,
 /// lest they be a mapping of their own. The caller takes them off its isolate's.
 static void release(uint32_t p, int n) {
   if (n > 1) {
-    mmap(at(p), (int64_t)n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    if (advice) madvise(at(p), (int64_t)n * PAGE, advice);
+    bober_os_renew(at(p), (int64_t)n * PAGE);
+    if (advice) bober_os_huge(at(p), (int64_t)n * PAGE, advice == HUGE);
   } else memset(at(p), 0, pages[p].used);  // no more, lest it take memory for what was never written
   memset(&refs[word(at(p)) / 64], 0, (int64_t)n * PAGE / 64);
   memset(&marks[cell(at(p)) / 64], 0, (int64_t)n * PAGE / 128);
@@ -643,7 +637,7 @@ static void collect(enum Collection kind) {
   pthread_mutex_lock(&page_mu);
   allocated += h_.young, collections++, majors += !h_.minor;
   pthread_mutex_unlock(&page_mu);
-  if (advice) advise(MADV_NOHUGEPAGE);
+  if (advice) advise(SMALLS);
   h_.young = h_.reserved = 0;
   PROBE(gc_end, h_.olds);
 }
@@ -668,7 +662,7 @@ void bober_freeze(void) {
     for (char *h = at(p); pages[p].class >= 2 * CLASSES && h + size <= end; h += size)
       ((int64_t *)h)[1] = -1;  // a string's buffer, used up to past its end, so that none appends to it
     for (int i = 0; i < n; i++) pages[p + i].kind = FROZEN;
-    mprotect(at(p), (int64_t)n * PAGE, PROT_READ);
+    bober_os_protect(at(p), (int64_t)n * PAGE, true);
   }
   frozen_top = top;
   void **bottom = h_.bottom;
@@ -736,7 +730,7 @@ void bober_reserve(int64_t n) {
   if (h_.young + n <= h_.reserved) return;  // within what was reserved before, as bober's first 512 MiB
   if (h_.young > every) collect(AUTOMATIC);
   h_.reserved = h_.young + n;
-  if (n >= 2 << 20 && !advice) advise(MADV_HUGEPAGE);
+  if (n >= 2 << 20 && !advice) advise(HUGE);
 }
 
 /// Counts n bytes less as allocated (src/rt.h), lest mapping a large file collect.

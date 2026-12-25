@@ -1,54 +1,15 @@
 //! macOS's and iOS's src/os/os.h.
 
-#include "os.h"
+#include "posix.c"
+#include "kqueue.c"
 #include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <signal.h>
 #include <stdlib.h>
-#include <sys/event.h>
 #include <sys/ucontext.h>  // <ucontext.h> is an #error without _XOPEN_SOURCE
-#include <time.h>
-
-int bober_os_queue(void) { return kqueue(); }
-
-int bober_os_watch(int q, int fd, int how) {  // close forgets it; adding again looks again
-  struct kevent k[2];
-  EV_SET(&k[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
-  EV_SET(&k[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0);
-  return how == DEL ? 0 : kevent(q, k, 2, 0, 0, 0);
-}
-
-int bober_os_watch_in(int q, int fd) {
-  struct kevent k;
-  EV_SET(&k, fd, EVFILT_READ, EV_ADD, 0, 0, 0);
-  return kevent(q, &k, 1, 0, 0, 0);
-}
-
-int bober_os_watch_child(int q, int pid) {
-  struct kevent k;
-  EV_SET(&k, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
-  return kevent(q, &k, 1, 0, 0, 0) < 0 ? -1 : pid;
-}
-
-void bober_os_unwatch_child(int q, int pid) {
-  struct kevent k;
-  EV_SET(&k, pid, EVFILT_PROC, EV_DELETE, 0, 0, 0);
-  kevent(q, &k, 1, 0, 0, 0);
-}
-
-int bober_os_wait(int q, bober_event *to, int n, long ms) {
-  struct kevent e[256];
-  struct timespec t = {ms / 1000, ms % 1000 * 1000000};
-  int k = kevent(q, 0, 0, e, n < 256 ? n : 256, ms < 0 ? 0 : &t);
-  if (k < 0) return errno == EINTR ? 0 : -1;
-  for (int i = 0; i < k; i++)
-    to[i] = (bober_event){(int)e[i].ident,
-                          e[i].filter == EVFILT_PROC ? ENDED : e[i].filter == EVFILT_WRITE ? WRITES : READS};
-  return k;
-}
 
 int bober_os_stat(const char *path, bool link, bober_info *to) {
   return (link ? lstat : stat)(path, (struct stat *)to);
@@ -92,6 +53,10 @@ uintptr_t bober_os_sp(void *c) {
   return ((ucontext_t *)c)->uc_mcontext->__ss.__rsp;
 #endif
 }
+
+bool bober_os_denied(int sig, const siginfo_t *info) { return sig == SIGBUS; }
+
+void bober_os_huge(void *p, size_t size, bool huge) {}  // it pages the heap as it will
 
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};

@@ -14,7 +14,6 @@
 #include "os/os.h"
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 #define STACK (1 << 20)  // of address space, committed as used
 #define GUARD (1 << 16)  // at its bottom, more than a frame takes, so that none steps over it
@@ -88,7 +87,7 @@ static void to(Fiber *f) {
   off(f), onto(f, &fb.ran);
   bober_switch(&self->sp, f->sp);
   if (fb.dead) {
-    if (fb.spare) munmap(fb.dead->stack, STACK);
+    if (fb.spare) bober_os_release(fb.dead->stack, STACK);
     else fb.spare = fb.dead->stack;
     free(fb.dead), fb.dead = 0;
   }
@@ -156,10 +155,10 @@ void bober_fiber(uint64_t f) {
   if (!n) bober_trap("out of memory", 0, -1);
   if (fb.spare) n->stack = fb.spare, fb.spare = 0;
   else {
-    n->stack = mmap(0, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (n->stack == MAP_FAILED) bober_trap_errno("cannot start a fiber: mmap failed", 0, -1);
+    n->stack = bober_os_reserve(STACK);
+    if (!n->stack) bober_trap_errno("cannot start a fiber: mmap failed", 0, -1);
     // The guard faults, so that a fiber that overflows its stack stops rather than writes over the one below.
-    if (mprotect(n->stack, GUARD, PROT_NONE)) bober_trap_errno("cannot start a fiber: mprotect failed", 0, -1);
+    if (bober_os_protect(n->stack, GUARD, false)) bober_trap_errno("cannot start a fiber: mprotect failed", 0, -1);
   }
   void **top = (void **)(n->stack + STACK);
 #if defined(__aarch64__)
@@ -261,10 +260,10 @@ void bober_fibers_reset(void) {
   while (fb.ran.next != &fb.ran || fb.idle.next != &fb.idle) {
     Fiber *f = (Fiber *)(fb.ran.next != &fb.ran ? fb.ran.next : fb.idle.next);
     off(f);
-    if (f != &fb.first) munmap(f->stack, STACK), f->dropped = 1;
+    if (f != &fb.first) bober_os_release(f->stack, STACK), f->dropped = 1;
   }
-  if (fb.dead) munmap(fb.dead->stack, STACK), free(fb.dead), fb.dead = 0;
-  if (fb.spare) munmap(fb.spare, STACK), fb.spare = 0;
+  if (fb.dead) bober_os_release(fb.dead->stack, STACK), free(fb.dead), fb.dead = 0;
+  if (fb.spare) bober_os_release(fb.spare, STACK), fb.spare = 0;
   free(fb.ready);
   fb.running = &fb.first, fb.first.at = fb.first.nice = 0, fb.ready = 0, fb.n = fb.room = 0;
   fb.hosted = 0;

@@ -1,9 +1,11 @@
 //! What the run time asks of the system that POSIX does not say alike everywhere: a file here for each kernel, linux.c
-//! of Linux and Android, darwin.c of macOS and iOS, and for each format of object files, elf.h and macho.h. All else is
-//! in src/*.c, with no #if of an operating system but io.c's, which has the kernel's file.
+//! of Linux and Android, darwin.c of macOS and iOS, freebsd.c, made of the parts some share, posix.c, kqueue.c and elf.c;
+//! and for each format of object files, elf.h and macho.h. All else is in src/*.c, with no #if of an operating system but
+//! io.c's, which has the kernel's file.
 
 #pragma once
 #include "../rt.h"
+#include <signal.h>
 #include <stdbool.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -12,6 +14,17 @@
 #else
 #include "elf.h"
 #endif
+
+/// size bytes of zeros, which take memory only once written, or 0 if there are none.
+void *bober_os_reserve(size_t size);
+/// Makes size bytes at p, whole pages of those reserved, zeros that take no memory again.
+void bober_os_renew(void *p, size_t size);
+/// Gives back what was reserved.
+void bober_os_release(void *p, size_t size);
+/// Has whole pages of those reserved only be read, or not even that: 0, or -1 if it cannot.
+int bober_os_protect(void *p, size_t size, bool read);
+/// Asks for huge pages at p, or for none, where the system can be asked.
+void bober_os_huge(void *p, size_t size, bool huge);
 
 /// A queue of events, or -1.
 int bober_os_queue(void);
@@ -47,6 +60,8 @@ int bober_os_threads(void);
 long bober_os_entropy(void *p, long n);
 /// The stack pointer of the ucontext_t a signal handler is given.
 uintptr_t bober_os_sp(void *context);
+/// Whether signal sig is of an access that its page, though there, does not allow, as a write to constants.
+bool bober_os_denied(int sig, const siginfo_t *info);
 
 static inline const char *bober_kind(unsigned mode) {
   return S_ISREG(mode) ? "file" : S_ISDIR(mode) ? "directory" : S_ISLNK(mode) ? "symlink" : "other";
