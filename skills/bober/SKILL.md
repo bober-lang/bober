@@ -128,8 +128,12 @@ Interfaces embed the same way: `interface Labeled { ...Shape, ...Named }`.
 Functions and constants import straight from C headers (not everything is supported):
 
 ```bober
-import { labs } from "stdlib.h"
+import { labs } from "stdlib.h" @Deterministic
+// expect-lint: nondeterministic
+import { getpid } from "unistd.h"
 ```
+
+`@Deterministic` says that what the functions return depends only on their arguments, so tests that call them are cached. For others, `bober check` warns unless a comment expects the warning. `// expect-lint: name`, with the name a warning ends with, works above any import, declaration, member or statement.
 
 ## Testing
 

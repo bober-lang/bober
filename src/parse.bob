@@ -4,6 +4,7 @@ import { comma, isBlank, isSpace, lf, rbrace, rbracket, rparen, semicolon, slash
 import { endsWith, indexOf, partitionPoint, startsWith } from "../std/algo"
 import * as hint from "../std/compiler/hint"
 import { max } from "../std/math"
+import { trim } from "../std/string"
 import { Keyword, Kind, Lexer, Loc, SyntaxError, Tok, assigns, bom, isIdentChar } from "./lex"
 import { Type } from "./type"
 
@@ -58,6 +59,26 @@ export class Node {
 	}
 }
 
+/// What starts a comment that expects a warning.
+export const expecting = "// expect-lint:"
+
+/// A comment `// expect-lint: name` or `// expect-lint: name, why` ([Warnings]).
+export class Expectation {
+	at: ...Loc
+	/// The warning it expects.
+	name: string
+	/// Where the token after it starts, and the construct it covers ends, -1 if it covers none.
+	from = -1
+	to = -1
+	/// Whether what it covers has the warning.
+	met = false
+
+	constructor(at: Loc, name: string) {
+		this.at = { ...at }
+		this.name = name
+	}
+}
+
 export class Parser {
 	private l: Lexer
 	private shape: Shape = ""
@@ -67,6 +88,10 @@ export class Parser {
 	comments: Tok[] = []
 	/// Per comment, the position of the token of the construct doc took it for, else -1.
 	docs: i32[] = []
+	/// The comments expecting warnings, in order.
+	expectations: Expectation[] = []
+	/// The blocks and bodies of classes and interfaces parsed after the first of those, from where to where each is.
+	private bodies: [i32, i32][] = []
 	readonly src: string
 	private header: bool
 	/// Whether only imports have come so far.
@@ -142,14 +167,62 @@ export class Parser {
 		return startsWith(text, "///") && !startsWith(text, "////")
 	}
 
+	/// Notes the comment c, which expects a warning.
+	private expectation(c: Tok) {
+		const text = this.l.text(c)
+		const why = indexOf(text, ",")
+		const name = trim(text.slice(expecting.length, if (why < 0) text.length else why))
+		const e = new Expectation(c.loc, name)
+		if (leads(this.src, c.loc.pos)) {
+			e.from = ahead(this.src, c.loc.end())
+		}
+		this.expectations.push(e)
+	}
+
+	/// Has the comments expecting warnings right before the construct at from, just parsed, cover it.
+	private cover(from: i32) {
+		let i = this.expectations.length - 1
+		while (i >= 0 && this.expectations[i].at.pos >= from) {
+			i--
+		}
+		while (i >= 0 && this.expectations[i].from == from) {
+			this.expectations[i].to = this.end
+			i--
+		}
+	}
+
+	/// Notes where the block or body n is, if a comment before expects a warning, which none in it is.
+	private enclose(n: Node) {
+		if (this.expectations.length > 0) {
+			this.bodies.push([n.t.loc.pos, n.end])
+		}
+	}
+
+	/// Whether a comment expects the warning name at pos: covers a construct it is in, and in no block or body in that.
+	expects(name: string, pos: i32): bool {
+		let found = false
+		for (const e of this.expectations) {
+			if (e.name == name
+				&& e.from <= pos
+				&& pos < e.to
+				&& !this.bodies.some(b => e.from <= b[0] && b[0] < pos && pos < b[1])) {
+				e.met = true
+				found = true
+			}
+		}
+		return found
+	}
+
 	/// The next of the file's imports and then declarations, or null at its end.
 	parse(): Node | null throws SyntaxError {
 		let t: Node | null = null
 		while (t == null && this.recover(() => {
 			const k = this.peek().kind
 			if (k != "eof") {
+				const from = this.peek().loc.pos
 				this.imports = this.imports && k == "import"
 				t = if (this.imports) this.imp() else this.top()
+				this.cover(from)
 				this.term()
 			}
 			return false
@@ -177,6 +250,7 @@ export class Parser {
 				this.comments.pop()
 				this.docs.pop()
 			}
+			this.expectations = this.expectations.filter(e => e.at.pos < to)
 			this.end = to
 			this.shape = ""
 			this.result = false
@@ -192,8 +266,12 @@ export class Parser {
 	private peek(want: Kind = "ident"): Tok {
 		let t = this.l.peek(want)
 		while (t.kind == "comment") {
-			this.comments.push(this.l.next())
+			const c = this.l.next()
+			this.comments.push(c)
 			this.docs.push(-1)
+			if (startsWith(this.l.text(c), expecting)) {
+				this.expectation(c)
+			}
 			t = this.l.peek(want)
 		}
 		return t
@@ -409,7 +487,11 @@ export class Parser {
 			if (k == "}" || k == "eof") {
 				return false
 			}
+			const from = this.peek().loc.pos
 			n.parts!.push(this.prop(kind == "members"))
+			if (kind == "members") {
+				this.cover(from)
+			}
 			if (this.peek().kind != "}" && !this.eat(",") && !this.eat(";") && !this.peek().nl) {
 				throw this.unseparated(kind, n)
 			}
@@ -417,6 +499,9 @@ export class Parser {
 		}
 		while (if (kind == "members") this.recover(step) else step()) {}
 		this.close(n)
+		if (kind == "members") {
+			this.enclose(n)
+		}
 		this.shape = ""
 		return n
 	}
@@ -521,11 +606,14 @@ export class Parser {
 			if (ends(this.peek().kind)) {
 				return false
 			}
+			const from = this.peek().loc.pos
 			n.parts!.push(this.stmt())
+			this.cover(from)
 			this.term()
 			return true
 		})) {}
 		n.end = this.peek().loc.pos
+		this.enclose(n)
 	}
 
 	/// # Statements

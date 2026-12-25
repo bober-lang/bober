@@ -89,6 +89,28 @@ Use a blank line to group statements, declarations, fields, or comments. The for
 
 `bober run --help -v` lists all options.
 
+## Warnings
+
+`bober check` prints errors and warnings. Warnings do not stop a build, and only those of your own package are shown, not those of its dependencies. Those you can accept end with their name:
+
+```
+main.bob:1:24: warning: tests that call functions of unistd.h are not cached; … [nondeterministic]
+```
+
+To accept a warning, put a comment that expects it above the import, declaration, member or statement it is in. A reason after a comma is optional. Each comment names one warning; use several for more:
+
+```ts
+// expect-lint: nondeterministic
+import { getpid } from "unistd.h"
+
+function main() {
+    // expect-lint: deprecated, the new one lacks hex
+    print(parseOld("ff"))
+}
+```
+
+The comment does not reach into the blocks inside what it is above, so one above a function covers its signature, not its body. If the warning goes away, `bober check` asks you to remove the comment.
+
 ## Deterministic and Fast Testing
 
 Tests are built into the language (`test` blocks and value-diffing `assert`) and run in a deterministic virtual environment by default. Clocks use logical time, so sleeping or waiting on a timeout never burns wall-clock time: once all fibers are parked, time jumps straight to the next deadline. TCP and UDP sockets run in-process over an embedded lwIP loopback stack driven by that same logical clock, so network and HTTP tests do not touch OS sockets or collide on ports. Randomness (including `std/crypto/random`) is seeded deterministically, environment variables are hidden, and each test gets its own temporary directory.
@@ -110,7 +132,7 @@ Native tests share a cache across filtered and full runs. Bober reuses a passing
 Bober includes a built-in [C11 frontend](src/c/) that parses C headers directly and compiles C dependencies against a bundled musl sysroot on Linux (or the system SDK on macOS):
 
 ```bober
-import { labs } from "stdlib.h"
+import { labs } from "stdlib.h" @Deterministic
 
 function main() {
     print(labs(-42))

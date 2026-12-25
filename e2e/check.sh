@@ -15,6 +15,27 @@ function task() { throw new ApiError() }
 X
 "$bober" check schedules.bob tasks.bob
 
+# A dependency's warnings are left to it; a use of what it deprecates is this package's, and may be expected.
+mkdir app lib
+echo '{ "name": "@local/lib" }' > lib/bober.pkg
+echo '{ "name": "@local/app", "deps": { "@local/lib": "../lib" } }' > app/bober.pkg
+cat > lib/lib.bob <<'X'
+class LibError {}
+export function fail() { throw new LibError() }
+export function old(): i32 @Deprecated { return 1 }
+X
+cat > app/main.bob <<'X'
+import { old } from "@local/lib"
+function main() {
+	// expect-lint: deprecated, there is no other
+	print(old())
+	print(old())
+}
+X
+(cd app && "$bober" check)
+echo both
+"$bober" check app/main.bob lib/lib.bob
+
 cat > errors.bob <<'X'
 const a: i32 = "bad"
 const b: i32 = "bad"

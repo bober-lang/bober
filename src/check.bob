@@ -326,11 +326,13 @@ function cDecl(path: string, name: string, fn: bool): string {
 
 /// What a use of a declaration or member tagged @Deprecated or @Experimental from outside its module is warned of.
 class Warning {
+	lint: Lint
 	msg: string
 	/// Its module's path.
 	path: string
 
-	constructor(msg: string, path: string) {
+	constructor(lint: Lint, msg: string, path: string) {
+		this.lint = lint
 		this.msg = msg
 		this.path = path
 	}
@@ -430,6 +432,12 @@ type Reading = "type" | "value" | "either"
 /// An edit to a module's source: what it does, and the text that replaces what the location spans.
 export type Fix = [string, Loc, string]
 
+/// The warnings a comment may expect ([Warnings]), by name.
+export type Lint = "deprecated" | "experimental" | "nondeterministic" | "unreachable" | "switch" | "errors"
+	| "toString" | "equality" | "redundant" | "redact"
+const lints: string[] = ["deprecated", "experimental", "nondeterministic", "unreachable", "switch", "errors",
+	"toString", "equality", "redundant", "redact"]
+
 export class TypeError {
 	path: string
 	msg: string
@@ -437,21 +445,24 @@ export class TypeError {
 	/// Where loc starts, from 1.
 	line = 1
 	col = 1
-	/// Whether it is only a warning, which does not stop a build.
+	/// Whether it is only a warning, which does not stop a build, and its name, if a comment may expect it.
 	warning: bool
+	lint: Lint | null
 	/// An edit that fixes it, if one is known.
 	fix: Fix | null
 
-	constructor(path: string, loc: Loc, msg: string, warning = false, fix: Fix | null = null) {
+	constructor(path: string, loc: Loc, msg: string, warning: Lint | bool = false, fix: Fix | null = null) {
 		this.path = path
 		this.loc = { ...loc }
 		this.msg = msg
-		this.warning = warning
+		this.warning = warning != false
+		this.lint = if (warning instanceof bool) null else warning
 		this.fix = fix
 	}
 
 	toString(): string {
-		return `${this.path}:${this.line}:${this.col}: ${if (this.warning) "warning: " else ""}${this.msg}`
+		return `${this.path}:${this.line}:${this.col}: ${if (this.warning) "warning: " else ""}${this.msg}${
+			if (this.lint == null) "" else ` [${this.lint}]`}`
 	}
 }
 
@@ -485,7 +496,8 @@ export class TypeError {
 /// import any top-level declaration by name.
 ///
 /// The one tag of an import is `@Deterministic` (builtin/tag.bob), of a C header's or C file's: what its functions give
-/// depends on their arguments alone, so a test may call them and still be cached ([Tests and assertions]); or
+/// depends on their arguments alone, so a test may call them and still be cached ([Tests and assertions]); one of C
+/// functions without it is a warning; or
 /// `@TypeScript`, of another's: its names are those of a package's TypeScript typings (src/dts.bob); or `@Embed`, of a
 /// file of any other kind, by `import x from "p" @Embed`, which declares `x` a `const` string of the file's bytes.
 /// `@Embed["deflate"]` holds them deflated in the program, inflated as it starts, into a string of the size they had,
@@ -563,7 +575,8 @@ export class TypeError {
 class Modules {
 	errors: TypeError[] = []
 	private next: Checked
-	/// Whether an error is reported, after which nothing more is handed on to next, whose work would be dropped.
+	/// Whether an error is reported, after which nothing more is handed on to next, whose work would be dropped, but if
+	/// handsOnFailed.
 	failed = false
 	/// The packages of the build by name, once an import names one (src/graph.bob), and the files read to find them.
 	private packages: HashMap[Identity, Dir] | null = null
@@ -780,7 +793,7 @@ class Modules {
 		for (const [id, ms] of m.info) {
 			info.set(id, ms)
 		}
-		if (!this.failed) {
+		if (!this.failed || handsOnFailed) {
 			for (const h of m.handed) {
 				h(this.next)
 			}
@@ -799,7 +812,7 @@ class Modules {
 		if (this.keep) {
 			this.loaded.get(path)!.handed.push(h)
 		}
-		if (!this.failed) {
+		if (!this.failed || handsOnFailed) {
 			h(this.next)
 		}
 	}
@@ -816,6 +829,7 @@ class Modules {
 		p.recovered = if (handsOnFailed) [] else null
 		const c = new Checker(m, src, p, this)
 		c.check()
+		c.expected()
 		m.done = true
 		this.handOn(path, n => n.done(path, p))
 		stableSort(c.errors, (a, b) => a.loc.pos < b.loc.pos)
@@ -1578,8 +1592,60 @@ class Checker {
 		}
 	}
 
+	/// Leaves out the warnings that comments expect, and warns of a comment that covers nothing or whose warning is not
+	/// there, unless an error, of an imported module too, may have kept that from being found.
+	///
+	/// ## Warnings
+	///
+	/// A warning does not stop a program from being built. `bober check` prints those of the package it checks, not of
+	/// the packages that one depends on. Those a comment may expect end with their name:
+	///
+	/// - `deprecated`, `experimental`: a use of what another module tags so ([Classes and interfaces]).
+	/// - `nondeterministic`: an import of C functions not tagged `@Deterministic` ([Modules]).
+	/// - `unreachable`: code that never runs ([Functions]).
+	/// - `switch`: a `switch` without a case for a member of its operand's type ([switch]).
+	/// - `errors`: an error neither caught nor listed ([try, throw]), or function types whose errors differ
+	///   ([Function types]).
+	/// - `toString`: a thrown class without one ([Jumps]).
+	/// - `equality`: functions, or strings joined of arrays, compared by `==` or `!=` ([Binary operators]).
+	/// - `redundant`: a `!` after what is never null ([Unary operators]).
+	/// - `redact`: a `@Redact` without effect ([Type aliases]).
+	///
+	/// A comment `// expect-lint: name`, or `// expect-lint: name, why`, on its own line, leaves out the warnings of that
+	/// name in the import, declaration, member or statement right after it, but not in the blocks and class bodies inside
+	/// that. It is itself warned of if there is none, so that it does not outlive what it was for. A comment
+	/// names one warning; several may follow each other.
+	///
+	/// ```
+	/// // expect-lint: nondeterministic
+	/// import { getpid } from "unistd.h"
+	///
+	/// function main() {
+	///   // expect-lint: deprecated, the new one lacks hex
+	///   print(parseOld("ff"))
+	/// }
+	/// ```
+	expected() {
+		if (this.p.expectations.length == 0) {
+			return
+		}
+		this.errors = this.errors.filter(e => e.lint == null || !this.p.expects(e.lint, e.loc.pos))
+		for (const e of this.p.expectations) {
+			if (!lints.includes(e.name)) {
+				this.report(e.at, `there is no warning \`${e.name}\`; the warnings are ${lints.join(", ")}`, true)
+			} else if (this.modules.failed) {
+				continue
+			} else if (e.to < 0) {
+				this.report(e.at, "this comment expects a warning of nothing; put it on its own line, right above an import, "
+					+ "a declaration, a member or a statement", true)
+			} else if (!e.met) {
+				this.report(e.at, `there is no \`${e.name}\` warning here; remove this comment`, true)
+			}
+		}
+	}
+
 	/// Infers the errors of the functions that do not list theirs, then warns of each type another lets escape but does
-	/// not list, once, where it first escapes, but in a test file; it is not added to its errors, so no caller is warned
+	/// not list, once, where it first escapes and no comment expects it ([Warnings]), but in a test file; it is not added to its errors, so no caller is warned
 	/// of it again ([try, throw]). Then all are listed, so that no module checked after notes its calls of them (thrown).
 	private escapes() {
 		this.propagate(this.throwing.filter(source => !source.listed && !source.solved))
@@ -1587,18 +1653,23 @@ class Checker {
 		for (const [source, at, known] of this.pendingFutures) {
 			if (!tests && source.types.some(error => !known.some(listed => error.fits(listed)))) {
 				this.report(at,
-					"cannot infer the errors of this call, as they depend on themselves; list them in the function's `throws`", true)
+					"cannot infer the errors of this call, as they depend on themselves; list them in the function's `throws`", "errors")
 			}
 		}
 		for (const e of this.throwing.filter(e => e.listed && !tests)) {
 			const known = [...e.types]
 			for (const s of e.sites) {
 				for (const t of s.escaping()) {
+					if (this.p.expectations.length > 0
+						&& !e.types.some(u => t.fits(u))
+						&& this.p.expects("errors", s.at.pos)) {
+						continue
+					}
 					if (add(known, t)) {
 						const list = `${if (e.types.length == 0) " throws " else " | "}${show(t)}`
 						const fix: Fix | null = if (e.end < 0) null else [`List ${show(t)}`, Loc.at(e.end, 0), list]
 						this.report(s.at,
-							`\`${show(t)}\` is not caught here; catch it or list it in the function's \`throws\``, true, fix)
+							`\`${show(t)}\` is not caught here; catch it or list it in the function's \`throws\``, "errors", fix)
 					}
 				}
 			}
@@ -1845,6 +1916,7 @@ class Checker {
 		if (listed) {
 			const tests = endsWith(this.m.path, ".test.bob")
 			const visible = if (tests) m.tops else m.exports
+			let calls = false
 			for (const i of 0 ... names.length - 1) {
 				const b = visible.get(texts[i])
 				const p = what.parts![i]
@@ -1856,7 +1928,13 @@ class Checker {
 						q.ref = b
 					}
 					this.declareTop(this.text(alias), alias, b)
+					calls = calls || !b.isType && b.type?.kind == "function"
 				}
+			}
+			if (c && tag == "" && calls && !this.ofC && !runtime(m.path)) {
+				this.report(s.loc, `tests that call functions of ${spec} are not cached; tag the import `
+					+ "`@Deterministic` if what they return depends only on their arguments, "
+					+ "or write `// expect-lint: nondeterministic` above it", "nondeterministic")
 			}
 		} else if (embed) {
 			what.ref = m.exports.get("value")!
@@ -3002,7 +3080,7 @@ class Checker {
 		if (index >= 0) {
 			this.report(start(written[index]),
 				if (n.kind == "type") "`@Redact` on a type alias has no effect without `@Distinct`"
-					else "`@Redact` has no effect here; tag a class or a `@Distinct` type instead", true)
+					else "`@Redact` has no effect here; tag a class or a `@Distinct` type instead", "redact")
 		}
 	}
 
@@ -3013,11 +3091,11 @@ class Checker {
 		for (const i of 0 ... ts.length - 1) {
 			const t = ts[i]
 			if (t == tagTypes.get("Experimental")) {
-				return new Warning("experimental", this.m.path)
+				return new Warning("experimental", "experimental", this.m.path)
 			}
 			if (t.generic != null && t.generic == tagTypes.get("Deprecated")) {
 				const e = if (es[i].kind == "index") es[i].parts![1] else null
-				return new Warning(`deprecated${this.deprecation(e)}`, this.m.path)
+				return new Warning("deprecated", `deprecated${this.deprecation(e)}`, this.m.path)
 			}
 		}
 		return null
@@ -3098,7 +3176,7 @@ class Checker {
 	/// Reports a warning of w at a use of name, unless it is in w's module.
 	private warn(w: Warning | null, at: Loc, name: string) {
 		if (w != null && w.path != this.m.path) {
-			this.report(at, `\`${name}\` is ${w.msg}`, true)
+			this.report(at, `\`${name}\` is ${w.msg}`, w.lint)
 		}
 	}
 
@@ -3305,7 +3383,7 @@ class Checker {
 		let reported = false
 		for (const p of n.parts!) {
 			if (!open && !reported) {
-				this.report(start(p), "unreachable code", true)
+				this.report(start(p), "unreachable code", "unreachable")
 				reported = true
 			}
 			open = this.stmt(p) && open
@@ -3742,7 +3820,7 @@ class Checker {
 		const named = ms.slice(0, if (ms.length > 5) 4 else ms.length).map(m => `\`${show(m)}\``)
 		const last = if (named.length < ms.length) `${ms.length - named.length} others` else named.pop()
 		const list = if (named.length == 0) last else `${named.join(", ")} and ${last}`
-		this.report(at, `this \`switch\` has no case for ${list}; add one, or \`default: {}\` if nothing is to be done`, true)
+		this.report(at, `this \`switch\` has no case for ${list}; add one, or \`default: {}\` if nothing is to be done`, "switch")
 	}
 
 	/// Whether p's value, checked, is known when compiling ([Reflection]), that of each part holding a Type taken as
@@ -4084,7 +4162,7 @@ class Checker {
 				const ts = thrown.widen(true).alternatives()
 				for (const c of ts.filter(c => c.kind == "class" && c.member("toString") == null)) {
 					this.report(n.t.loc,
-						`\`${show(c)}\` has no \`toString\`; printing the error shows only its fields`, true)
+						`\`${show(c)}\` has no \`toString\`; printing the error shows only its fields`, "toString")
 				}
 				this.thrown(n.t.loc, new Errors(ts, true), ts)
 			case "assert":
@@ -5031,7 +5109,7 @@ class Checker {
 			}
 			if (l != Null && r != Null && functional(l) && functional(r)) {
 				this.report(n.t.loc,
-					"functions are equal only if they are the same function with equal captured values", true)
+					"functions are equal only if they are the same function with equal captured values", "equality")
 			}
 			if (!chained && n.kind != "chain" && l == String && r == String) {
 				const x = this.arrayJoin(a)
@@ -5040,7 +5118,7 @@ class Checker {
 					const test = `${if (op == "!=") "!" else ""}${x[2]}.equals(${y[2]})`
 					this.report(n.t.loc,
 						`joined strings can be equal for different arrays; to compare the elements, use \`${test}\``,
-						true)
+						"equality")
 				}
 			}
 			if (!l.isNumber() || !r.isNumber()) {
@@ -5420,7 +5498,7 @@ class Checker {
 				else if (assigned) "may be null; check for null first"
 				else "may be null; check for null first, or read it with `?.`"}`)
 		} else if (n.kind == "postfix" && !o.hasNull()) {
-			this.report(n.t.loc, `\`${this.source(a)}\` is never null, so \`!\` does nothing`, true,
+			this.report(n.t.loc, `\`${this.source(a)}\` is never null, so \`!\` does nothing`, "redundant",
 				["Remove !", n.t.loc, ""])
 		}
 		const t = switch (n.kind) {
@@ -6989,7 +7067,7 @@ class Checker {
 		}
 		const fits = v.fits(t)
 		if (fits && !endsWith(this.m.path, ".test.bob") && !v.fitsStrictly(t)) {
-			this.report(at, `expected ${show(t)}, got ${show(v)}, whose thrown errors differ`, true)
+			this.report(at, `expected ${show(t)}, got ${show(v)}, whose thrown errors differ`, "errors")
 		}
 		return fits
 	}
@@ -7112,12 +7190,12 @@ class Checker {
 	}
 
 	/// Reports each error once, as what is checked when first needed, or stopped by a missing name, is checked again.
-	private report(at: Loc, msg: string, warning = false, fix: Fix | null = null) @hint.Cold {
+	private report(at: Loc, msg: string, warning: Lint | bool = false, fix: Fix | null = null) @hint.Cold {
 		const key = `${at.pos} ${msg}`
 		if (!this.reported.has(key)) {
 			this.reported.add(key)
 			this.errors.push(new TypeError(this.m.path, at, msg, warning, fix))
-			this.modules.failed = this.modules.failed || !warning && !handsOnFailed
+			this.modules.failed = this.modules.failed || warning == false
 		}
 	}
 
