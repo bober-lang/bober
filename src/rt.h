@@ -150,8 +150,10 @@ uint64_t bober_random(void);
 long bober_entropy(unsigned char *p, long n);
 /// The time in ns since a fixed point, which nothing sets back or forward: for deadlines. In tests, bober_logical: it
 /// starts at 1, as 0 is none to deadlines. Once no isolate runs and no socket is ready, a wait moves it to the
-/// soonest deadline or network timer (src/net.h). A pending child wait or file operation keeps the isolate running.
-/// Waiting for data another process or isolate sends through the kernel does not.
+/// soonest deadline or network timer (src/net.h). A pending file operation or child wait keeps the isolate running,
+/// as does waiting for a pipe whose other end a program started has; the isolate's own deadlines still come during that
+/// wait for a pipe, or for a child with a timeout, after as much real time. Waiting for other data another process or
+/// isolate sends through the kernel does not.
 int64_t bober_mono(void);
 /// The logical time in tests, which the end of a subtest sets back to where it began, for isolates that still run too;
 /// -1 elsewhere. A subtest takes none of what runs around it: a deadline set outside it, by a fiber or an isolate
@@ -270,15 +272,24 @@ long bober_io_name(int fd, int peer, char *host);
 int bober_io_ip(const char *text, unsigned char *ip);
 /// The text of the n, 4 or 16, bytes of an IP into text.
 void bober_io_ip_text(const unsigned char *ip, int n, char *text);
-/// Starts the program file, found in PATH unless it holds a /, with the null-ended argv and the process's environment,
-/// its output and errors to the file out unless it is null: its pid. If detached, as a daemon: in a process group of its
-/// own, which the terminal's signals do not reach, reading /dev/null, and by a child that ends at once, so that init
-/// is its parent, which waits for it: 0.
-long bober_io_start(const char *file, char *const *argv, const char *out, int detached);
-/// Waits for the process pid, parking only the calling fiber: its exit status, or 128 + the signal that ended it.
-long bober_io_reap(long pid);
-/// Waits for what bober_io_start starts, for boot/interp.c.
-long bober_io_run(const char *file, char *const *argv, const char *out);
+/// Makes a pipe: what is written to fds[1] can be read from fds[0].
+long bober_io_pipe(int *fds);
+/// Starts the program file, found in PATH unless it holds a /, with the null-ended argv, in the directory dir unless
+/// null: its pid. Its environment is the process's with the changes of the null-ended env, each NAME=value, or NAME to
+/// leave it out. Its input, output and errors are fds[0] to fds[2], each this process's own if < 0; those that this
+/// process opened block once it started, as programs expect, and are the caller's to close. If detached, as a daemon:
+/// in a process group of its own, which the terminal's signals do not reach, reading /dev/null if not fds[0], and by a
+/// child that ends at once, so that init is its parent, which waits for it: 0.
+long bober_io_start(const char *file, char *const *argv, const char *dir, char *const *env, const int *fds,
+                    int detached);
+/// Waits for the process pid, parking only the calling fiber, up to timeout ns, 0 for no limit: its exit status, or 128
+/// + the signal that ended it. In tests, logical time stands still meanwhile; with a timeout, this isolate's
+/// deadlines come as in real time, but not other isolates'.
+long bober_io_reap(long pid, long timeout);
+/// Kills the process pid, a child of this one, unless its status was taken.
+long bober_io_kill(long pid);
+/// Runs file with argv to its end, for boot/interp.c: what bober_io_reap gives.
+long bober_io_run(const char *file, char *const *argv);
 
 // Signals, by their index in SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2 and SIGWINCH, each a bit of a mask.
 // While one is subscribed to, it does nothing but come to each subscription; one of SIGINT, SIGQUIT and SIGTERM that

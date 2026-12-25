@@ -120,10 +120,14 @@ static void note(const char *path) {
   pthread_mutex_unlock(&test_mu);
 }
 
-int64_t bober_mono(void) {
+static int64_t real(void) {
   struct timespec t;
+  return clock_gettime(CLOCK_MONOTONIC, &t), t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+int64_t bober_mono(void) {
   int64_t l = logical();
-  return l >= 0 ? l : (clock_gettime(CLOCK_MONOTONIC, &t), t.tv_sec * 1000000000 + t.tv_nsec);
+  return l >= 0 ? l : real();
 }
 
 /// A wait on the parked fiber's stack. The heap orders deadlines by subtest depth, time and then parking order.
@@ -134,17 +138,19 @@ typedef struct Wait {
   void (*cancel)(struct Wait *);
   bool done;
 } Wait;
-typedef struct FdWait { Wait wait; int fd, write; struct FdWait *next; } FdWait;
+typedef struct FdWait { Wait wait; int fd, write; struct FdWait *next; int64_t ahead; } FdWait;  // ahead: as a Child's
 /// A descriptor's, by way, read then write: who waits, in order, and whether it was ready since a call would block;
-/// whether the kernel watches it.
+/// whether the kernel watches it; of a pipe's end, 1 + the other while that is open here, and whether a program has it.
 typedef struct {
   FdWait *waits[2];
   struct Job *tail;  // last read or write sharing this file's current offset
   void *buffer;      // unmanaged storage of a prelude readFile
-  char ready[2], watched, file, regular, locked, temporary;
+  char ready[2], watched, file, regular, locked, temporary, given;
+  int other;
 } Fd;
-/// A child's registration, kept off the stack so a trap can forget it even after unwinding the wait.
-typedef struct Child { struct Child *next; Wait *wait; pid_t pid; int id; } Child;
+/// A child's registration, kept off the stack so a trap can forget it even after unwinding the wait. If timed, its wait
+/// has a deadline, set when real time was ahead of logical time by ahead.
+typedef struct Child { struct Child *next; Wait *wait; pid_t pid; int id; bool timed; int64_t ahead; } Child;
 
 typedef enum {
   FILE_SYNC, FILE_READ, FILE_WRITE, FILE_WRITE_AT, FILE_OPEN, FILE_CLASSIFY, FILE_CLOSE,
@@ -199,6 +205,8 @@ static _Thread_local Io io;  // this isolate's
 // outstanding hands the children back to it, so their exit statuses get collected after the fibers are gone.
 static int main_wake = -1;
 static Child *abandoned;
+/// Held to write while a descriptor is not yet CLOEXEC, and to read while a program starts, which would inherit it.
+static pthread_rwlock_t spawning = PTHREAD_RWLOCK_INITIALIZER;
 
 /// The signals one subscribes to, by index, which std/process's Sig names in this order.
 static const int signals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH};
@@ -278,14 +286,21 @@ static void events(long ms) {
   if (io.polling) check_children(-1);
 }
 
+/// Makes fds a pipe, non-blocking and CLOEXEC: 0 or -errno.
+static long new_pipe(int *fds) {
+  pthread_rwlock_wrlock(&spawning);
+  long r = pipe(fds) ? -errno : 0;
+  for (int i = 0; i < 2 && !r; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC), fcntl(fds[i], F_SETFL, O_NONBLOCK);
+  pthread_rwlock_unlock(&spawning);
+  return r;
+}
+
 /// The write end of this isolate's wakeup pipe, created and watched on first use.
 int bober_io_wake_fd(void) {
   int err;
   ready_io();
   if (io.wake[1] < 0) {
-    if (bober_io_queue() < 0 || pipe(io.wake) < 0) return -1;
-    for (int i = 0; i < 2; i++)
-      if (fcntl(io.wake[i], F_SETFD, FD_CLOEXEC) < 0 || fcntl(io.wake[i], F_SETFL, O_NONBLOCK) < 0) goto fail;
+    if (bober_io_queue() < 0 || new_pipe(io.wake) < 0) return -1;
     if (bober_os_watch_in(io.q, io.wake[0]) < 0) goto fail;
     if (!io.spawned) main_wake = io.wake[1];
   }
@@ -706,6 +721,15 @@ static void finish_jobs(bool cancel) {
   }
 }
 
+long bober_io_pipe(int *fds) {
+  long r = new_pipe(fds);
+  if (r) return r;
+  ready_io();
+  io.fds = fit(io.fds, &io.nfds, fds[0] > fds[1] ? fds[0] : fds[1], sizeof *io.fds);
+  io.fds[fds[0]] = (Fd){.other = 1 + fds[1]}, io.fds[fds[1]] = (Fd){.other = 1 + fds[0]};
+  return 0;
+}
+
 long bober_io_ready(int fd, int write, long timeout) {
   ready_io();
   if (fd < 0) return 0;
@@ -715,10 +739,11 @@ long bober_io_ready(int fd, int write, long timeout) {
   // One the kernel cannot watch, as a file or one closed, is always ready: the call on it tells.
   if (net < 0 && (!f->watched || f->ready[write])) {
     if (io.q < 0 && (io.q = bober_os_queue()) < 0) return -errno;
-    if (watch(fd, f->watched ? MOD : ADD)) return errno == EPERM || errno == EBADF ? 0 : -errno;
+    // Nor can kqueue one of a pipe whose other end is closed, by EPIPE.
+    if (watch(fd, f->watched ? MOD : ADD)) return errno == EPERM || errno == EBADF || errno == EPIPE ? 0 : -errno;
     f->watched = 1, f->ready[write] = 0;
   }
-  FdWait w = {{.cancel = cancel_fd}, fd, write};
+  FdWait w = {{.cancel = cancel_fd}, fd, write, .ahead = f->given ? real() - bober_mono() : 0};
   FdWait **p = &f->waits[write];
   while (*p) p = &(*p)->next;
   *p = &w;
@@ -755,6 +780,24 @@ static int idle(long until, long before) {
   return !io.idle || io.waiting != before;
 }
 
+/// How many ms of real time what programs do keeps logical time from soonest, the soonest deadline: -1 for till a fiber
+/// is ready. While one is waited for without a timeout, logical time stands still; while one is with a timeout, or a
+/// pipe of one is, this isolate's deadlines come as in real time, and other isolates' not till it idles.
+static long programs_ms(long soonest) {
+  long ns = 0, t = real();
+  for (Child *c = io.children; c; c = c->next) {
+    if (!c->timed || !soonest) return -1;
+    if (soonest - (t - c->ahead) > ns) ns = soonest - (t - c->ahead);
+  }
+  for (long i = 0; i < io.nfds; i++)
+    for (int way = 0; way < 2 && io.fds[i].given; way++)
+      for (FdWait *w = io.fds[i].waits[way]; w; w = w->next) {
+        if (!soonest) return -1;
+        if (soonest - (t - w->ahead) > ns) ns = soonest - (t - w->ahead);
+      }
+  return ns / 1000000 + (ns % 1000000 > 0);
+}
+
 int bober_io_wait(void) {
   ready_io();
   if (bober_spawn_poll()) return 1;
@@ -766,12 +809,16 @@ int bober_io_wait(void) {
   long ms = !soonest ? -1 : soonest <= t ? 0 : (soonest - t - 1) / 1000000 + 1;
   events(logical() >= 0 ? 0 : ms > INT_MAX ? INT_MAX : ms);
   if (bober_spawn_poll()) return 1;
-  // A child or file I/O keeps this isolate running, so logical time stands still. Otherwise it idles till its soonest
-  // deadline or the timer of the network, or with neither, till a spawn ends, or with none, never.
+  // A child or file I/O keeps this isolate running, so logical time stands still, but see programs_ms.
+  // Otherwise it idles till its soonest deadline or the timer of the network, or with neither, till a spawn ends, or
+  // with none, never.
   if (logical() >= 0) {
     long timer = NETWORK ? bober_net.poll() : 0;
     if (io.waiting == before) {
-      if ((io.children || io.jobs || ring_busy()) && (!soonest || soonest > t)) return events(-1), 1;
+      if (!soonest || soonest > t) {
+        long hold = io.jobs || ring_busy() ? -1 : programs_ms(soonest);
+        if (hold) return events(hold > INT_MAX ? INT_MAX : hold), 1;
+      }
       if (timer && (!soonest || timer < soonest)) soonest = timer;
       if (soonest == LONG_MAX) soonest = 0;
       if (!soonest && !spawns) return 0;
@@ -943,7 +990,7 @@ const char *bober_io_kind(long r) {
   case EMSGSIZE: return "TooLarge";
   case EINVAL: return "InvalidInput";
   case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM: return "OutOfResources";
-  case EPROTONOSUPPORT: case EAFNOSUPPORT: return "Unsupported";
+  case EPROTONOSUPPORT: case EAFNOSUPPORT: case ENOTSUP: return "Unsupported";
   default: return "Other";
   }
 }
@@ -1001,6 +1048,7 @@ long bober_io_close(int fd) {
   // The kernel forgets fd, which it would not for a dup's sake.
   if ((unsigned)fd < io.nfds) {
     if (io.fds[fd].watched) watch(fd, DEL);
+    if (io.fds[fd].other) io.fds[io.fds[fd].other - 1].other = 0;
     bool file = io.fds[fd].file, locked = io.fds[fd].locked;
     io.fds[fd] = (Fd){0};
     if (file) {
@@ -1370,40 +1418,103 @@ static void check_children(int id) {
   }
 }
 
-long bober_io_start(const char *file, char *const *argv, const char *out, int detached) {
+/// How long the name of e is, a NAME=value or a NAME, and whether one of env, null-ended, has the same.
+static size_t name_length(const char *e) { return strcspn(e, "="); }
+static bool named(char *const *env, const char *e) {
+  size_t n = name_length(e);
+  while (*env && (name_length(*env) != n || memcmp(*env, e, n))) env++;
+  return *env;
+}
+
+/// The process's environment with changes, as bober_io_start takes them, the last of a name counting, or null if there
+/// is no memory; its strings are theirs.
+static char **changed(char *const *changes) {
   extern char **environ;
+  size_t n = 1;
+  for (char *const *e = environ; e && *e; e++) n++;
+  for (char *const *e = changes; *e; e++) n++;
+  char **env = malloc(n * sizeof *env), **to = env;
+  if (!env) return 0;
+  for (char *const *e = environ; e && *e; e++)
+    if (!named(changes, *e)) *to++ = *e;
+  for (char *const *e = changes; *e; e++)
+    if (strchr(*e, '=') && !named(e + 1, *e)) *to++ = *e;
+  *to = 0;
+  return env;
+}
+
+long bober_io_start(const char *file, char *const *argv, const char *dir, char *const *env, const int *fds,
+                    int detached) {
   taint(PROCESS);
+  char **vars = changed(env);
+  if (!vars) return -ENOMEM;
   posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  if (out)
-    posix_spawn_file_actions_addopen(&fa, 1, out, O_WRONLY | O_CREAT | O_TRUNC, 0666),
-        posix_spawn_file_actions_adddup2(&fa, 1, 2);
   posix_spawnattr_t at;
-  posix_spawnattr_init(&at);
-  if (detached)
-    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0),
-        posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP), posix_spawnattr_setpgroup(&at, 0);
-  pid_t pid;
-  int err;
-  if (!detached) err = posix_spawnp(&pid, file, &fa, &at, argv, environ);
-  else if (!(pid = fork())) _exit(posix_spawnp(&pid, file, &fa, &at, argv, environ));
-  else err = pid < 0 ? errno : reap(pid, 0), pid = 0;
-  posix_spawnattr_destroy(&at);
-  posix_spawn_file_actions_destroy(&fa);
+  posix_spawn_file_actions_init(&fa), posix_spawnattr_init(&at);
+  // low: dups of those up to 2, as an action before may replace one, and one in its place already stays CLOEXEC
+  int err = 0, low[3] = {-1, -1, -1}, was[3] = {-1, -1, -1};  // was: the flags of those made to block
+  if (detached && fds[0] < 0) err = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+  for (int i = 0; i < 3 && !err; i++) {
+    int fd = fds[i];
+    if (fd < 0) continue;
+    if (fcntl(fd, F_GETFD) & FD_CLOEXEC) was[i] = fcntl(fd, F_GETFL), fcntl(fd, F_SETFL, was[i] & ~O_NONBLOCK);
+    if (fd <= 2 && (fd = low[i] = fcntl(fd, F_DUPFD_CLOEXEC, 3)) < 0) err = errno;
+    if (!err) err = posix_spawn_file_actions_adddup2(&fa, fd, i);
+  }
+  if (dir && !err) err = bober_os_spawn_in(&fa, dir);
+  sigset_t broken;  // which src/rt.c ignores, as a program started would then too
+  sigemptyset(&broken), sigaddset(&broken, SIGPIPE), posix_spawnattr_setsigdefault(&at, &broken);
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGDEF | (detached ? POSIX_SPAWN_SETPGROUP : 0));
+  posix_spawnattr_setpgroup(&at, 0);
+  pid_t pid = 0;
+  if (!err) {
+    pthread_rwlock_rdlock(&spawning);
+    if (!detached) err = posix_spawnp(&pid, file, &fa, &at, argv, vars);
+    else if (!(pid = fork())) _exit(posix_spawnp(&pid, file, &fa, &at, argv, vars));
+    else err = pid < 0 ? errno : reap(pid, 0), pid = 0;
+    pthread_rwlock_unlock(&spawning);
+  }
+  posix_spawnattr_destroy(&at), posix_spawn_file_actions_destroy(&fa);
+  for (int i = 0; i < 3; i++)
+    if (low[i] >= 0) close(low[i]);
+  free(vars);
+  for (int i = 2; i >= 0 && err; i--)  // backwards, as one may be given twice
+    if (was[i] >= 0) fcntl(fds[i], F_SETFL, was[i]);
+  // If it failed too, as macOS's kernel may hold them for a moment after that.
+  for (int i = 0; i < 3; i++) {
+    if ((unsigned)fds[i] >= io.nfds || !io.fds[fds[i]].other) continue;
+    Fd *other = &io.fds[io.fds[fds[i]].other - 1];
+    for (int way = 0; way < 2 && !other->given; way++)
+      for (FdWait *w = other->waits[way]; w; w = w->next) w->ahead = real() - bober_mono();  // which waited before
+    other->given = 1;
+  }
   return err ? -err : pid;
 }
 
-long bober_io_reap(long pid) {
-  if (bober_io_queue() < 0) return -errno;
-  Wait w = {0};
-  Child *c = malloc(sizeof *c);
-  if (!c) return -ENOMEM;
-  *c = (Child){.wait = &w, .pid = pid};
-  long r = register_child(c);
-  return r == BOBER_IO_AGAIN ? park(&w, 0) : r;
+/// Forgets the child waited for by w, whose deadline came: another wait may take its status.
+static void cancel_child(Wait *w) {
+  Child **p = &io.children;
+  while ((*p)->wait != w) p = &(*p)->next;
+  forget_child(p);
 }
 
-long bober_io_run(const char *file, char *const *argv, const char *out) {
-  long pid = bober_io_start(file, argv, out, 0);
+long bober_io_reap(long pid, long timeout) {
+  if (bober_io_queue() < 0) return -errno;
+  Wait w = {.cancel = cancel_child};
+  Child *c = malloc(sizeof *c);
+  if (!c) return -ENOMEM;
+  *c = (Child){.wait = &w, .pid = pid, .timed = timeout, .ahead = timeout ? real() - bober_mono() : 0};
+  long r = register_child(c);
+  return r == BOBER_IO_AGAIN ? park(&w, timeout) : r;
+}
+
+long bober_io_kill(long pid) {
+  siginfo_t i;  // once its status is taken, the pid may be another's
+  if (waitid(P_PID, pid, &i, WEXITED | WNOHANG | WNOWAIT)) return errno == ECHILD ? 0 : -errno;
+  return kill(pid, SIGKILL) ? -errno : 0;
+}
+
+long bober_io_run(const char *file, char *const *argv) {
+  long pid = bober_io_start(file, argv, 0, (char *[]){0}, (int[]){-1, -1, -1}, 0);
   return pid < 0 ? pid : reap(pid, 0);
 }

@@ -1,6 +1,7 @@
-//! The memory of src/os/os.h by mmap, a part of each kernel's file.
+//! What src/os/os.h has that the kernels share, a part of each one's file: memory by mmap, and spawning.
 
 #include "os.h"
+#include <errno.h>
 #include <sys/mman.h>
 
 #ifndef MAP_NORESERVE  // FreeBSD, which sets no memory aside for a mapping
@@ -16,3 +17,11 @@ void *bober_os_reserve(size_t size) { return map(0, size, 0); }
 void bober_os_renew(void *p, size_t size) { map(p, size, MAP_FIXED); }
 void bober_os_release(void *p, size_t size) { munmap(p, size); }
 int bober_os_protect(void *p, size_t size, bool read) { return mprotect(p, size, read ? PROT_READ : PROT_NONE); }
+
+int bober_os_spawn_in(posix_spawn_file_actions_t *a, const char *path) {
+#if defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+  return ENOTSUP;  // Android has it since API 34; iOS spawns nothing
+#else
+  return posix_spawn_file_actions_addchdir_np(a, path);
+#endif
+}

@@ -1,7 +1,8 @@
-import { readFile, remove, writeFile } from "./fs"
+import { chmod, mkdirAll, readFile, remove, removeAll, writeFile } from "./fs"
 import { Signal } from "../builtin/fiber"
+import { pipe, readAll, stderr } from "./io"
 import { parseInt } from "./string"
-import { Process, Signals, daemon, raise, run, signals, start, yield } from "./process"
+import { Command, Process, Signals, daemon, raise, run, signals, start, yield } from "./process"
 import { monotonic, second, sleep } from "./time"
 
 test "exit status" {
@@ -86,6 +87,177 @@ test "a daemon leads a process group of its own, and is not its starter's child"
 	remove(out)
 	assert daemon(["build/none"]) throws new IoError("NotFound", "run", "build/none")
 	assert start(["sh", "-c", "kill -0 -$$ 2> /dev/null"]).wait() != 0
+}
+
+/// What sh prints and its errors, running script as set has it, and its exit status.
+function sh(script: string, set: (c: Command) => void = _ => {}): [string, string, i32] throws IoError {
+	const c = new Command(["sh", "-c", script])
+	const [out, toOut] = pipe()
+	const [err, toErr] = pipe()
+	c.stdout = toOut
+	c.stderr = toErr
+	set(c)
+	const texts = [async readAll(out), async readAll(err)]
+	const status = c.run()
+	const got: [string, string, i32] = [await texts[0], await texts[1], status]
+	out.close()
+	err.close()
+	return got
+}
+
+test "output and errors by pipes, each more than one holds" {
+	const [out, err, status] = sh("head -c 300000 /dev/zero; head -c 200000 /dev/zero >&2; exit 3")
+	assert out.length == 300000 && err.length == 200000 && status == 3
+}
+
+test "input by a pipe, and from a file" {
+	const [r, w] = pipe()
+	const [text, to] = pipe()
+	const c = new Command(["cat"])
+	c.stdin = r
+	c.stdout = to
+	const p = c.start()
+	const got = async readAll(text)
+	w.write("a")
+	w.write(sh("head -c 200000 /dev/zero")[0])
+	w.close()
+	assert (await got).length == 200001 && p.wait() == 0
+	const path = "build/process.test.in"
+	writeFile(path, "from a file")
+	assert sh("cat", c => { c.stdin = path })[0] == "from a file"
+	remove(path)
+}
+
+test "one program's output is the next's input" {
+	const [r, w] = pipe()
+	const [text, to] = pipe()
+	const a = new Command(["yes"]) // which the end of the next ends, as SIGPIPE is not ignored in it
+	a.stdout = w
+	const b = new Command(["head", "-n", "2"])
+	b.stdin = r
+	b.stdout = to
+	const first = a.start()
+	assert b.run() == 0 && readAll(text) == "y\ny\n"
+	assert first.wait() == 128 + 13
+}
+
+test "output and errors to one pipe or path, and to each other's place" {
+	const [r, w] = pipe()
+	assert run(["sh", "-c", "echo a; echo b >&2; echo c"], w) == 0
+	assert readAll(r) == "a\nb\nc\n"
+	const [out, err] = sh("sh -c 'echo a; echo b >&2' 3>&1 1>&2 2>&3")
+	assert out == "b\n" && err == "a\n"
+	const c = new Command(["true"])
+	c.stdout = stderr
+	assert c.run() == 0 && c.run() == 0 // stderr is not closed by it
+}
+
+test "a File given is closed here, also if the program is not started" {
+	const [r, w] = pipe()
+	assert run(["build/none"], w) throws new IoError("NotFound", "run", "build/none")
+	assert readAll(r) == ""
+	const fd = w.h.raw()
+	assert run(["true"], w) throws new IoError("BadResource", "run", `${fd}`)
+}
+
+test "the environment, changed" {
+	const show = "echo ${A-none} ${B-none} ${HOME:+home}"
+	assert sh(show, c => { c.env = [["A", "1"], ["B", "x=y"]] })[0] == "1 x=y home\n"
+	assert sh(show, c => { c.env = [["A", "1"], ["A", "2"], ["HOME", null]] })[0] == "2 none\n"
+	assert sh(show, c => { c.env = [["A", "1"], ["A", null]] })[0] == "none none home\n"
+	assert sh(show, c => { c.env = [["A", ""]] })[0] == "none home\n"
+	assert sh(show, c => { c.env = [["A=B", "1"]] }) throws new IoError("InvalidInput", "run", "A=B")
+}
+
+test "the directory it runs in, which a path of a program is of" {
+	mkdirAll("build/process.test.dir")
+	writeFile("build/process.test.dir/x", "#!/bin/sh\necho x\n")
+	chmod("build/process.test.dir/x", 0o755)
+	assert sh("basename $(pwd); ./x", c => { c.cwd = "build/process.test.dir" })[0] == "process.test.dir\nx\n"
+	const c = new Command(["./x"])
+	c.cwd = "build/process.test.dir"
+	c.stdout = "/dev/null"
+	assert c.run() == 0
+	c.cwd = "build/none"
+	assert c.run() throws new IoError("NotFound", "chdir", "build/none")
+	c.cwd = "build"
+	assert c.run() throws new IoError("NotFound", "run", "./x")
+	removeAll("build/process.test.dir")
+}
+
+test "a program that runs past its timeout is killed" {
+	const c = new Command(["sleep", "60"])
+	const t = monotonic()
+	const [r, w] = pipe()
+	c.stdout = w
+	const text = async readAll(r)
+	assert c.run(second / 10) throws new IoError("TimedOut", "run", "sleep")
+	assert monotonic() == t + second / 10 && await text == ""
+	assert new Command(["true"]).run(60 * second) == 0 && monotonic() == t + second / 10
+}
+
+test "a wait that timed out can be followed by another, and kill by one" {
+	const [r, w] = pipe()
+	const c = new Command(["sh", "-c", "read x; exit 5"])
+	c.stdin = r
+	const p = c.start()
+	assert p.wait(second / 100) throws new IoError("TimedOut", "wait", `${p.pid}`)
+	w.close()
+	assert p.wait() == 5
+	p.kill() // nothing, as its pid may be another's
+	const q = start(["sleep", "60"])
+	q.kill()
+	q.kill()
+	assert q.wait() == 128 + 9
+}
+
+test "a timer comes while a program prints nothing, and what it prints then" {
+	const [r, w] = pipe()
+	const t = monotonic()
+	const p = start(["sh", "-c", "sleep 0.3; echo done"], w)
+	const text = async readAll(r)
+	sleep(second / 10)
+	assert monotonic() == t + second / 10
+	assert await text == "done\n" && p.wait() == 0
+}
+
+test "a program's output comes before a later timer, also if it was waited for before the program started" {
+	const log: string[] = []
+	const [r, w] = pipe()
+	const text = async (() => { log.push(readAll(r)) })()
+	sleep(second) // so that logical time is ahead of real time
+	const p = start(["sh", "-c", "sleep 0.1; echo a; sleep 0.1; echo b"], w)
+	sleep(60 * second)
+	log.push("timer")
+	await text
+	assert log.join(" ") == "a\nb\n timer" && p.wait() == 0
+}
+
+test "a pipe whose other end is closed is ready to read" {
+	const [r, w] = pipe()
+	w.close()
+	assert r.h.ready(0) && r.read(1) == null
+}
+
+test "a start that fails leaves a pipe's end others write to as it was" {
+	const [r, w] = pipe()
+	const text = async readAll(r)
+	const c = new Command(["true"])
+	c.stdout = w
+	c.cwd = "build/none" // which parks, while the other fiber writes more than the pipe holds
+	const written = async (() => { try { w.write(String.fromBytes(new u8[](1 << 20))) } catch (e: IoError) {} })()
+	assert c.run() throws new IoError("NotFound", "chdir", "build/none")
+	await written
+	assert (await text).length > 0
+}
+
+test "a timer sooner than a program's timeout comes while it runs" {
+	const t = monotonic()
+	const p = start(["sleep", "0.3"])
+	const waited = async p.wait(60 * second)
+	sleep(second / 10)
+	assert monotonic() == t + second / 10
+	assert await waited == 0
 }
 
 /// Logs name once go wakes it, as nice as nice.

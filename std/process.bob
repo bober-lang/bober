@@ -2,6 +2,8 @@
 
 import * as io from "../builtin/io"
 import * as sys from "../builtin/sys"
+import { open } from "./fs"
+import { File } from "./io"
 import { bober_exit, bober_signals_close, bober_signals_next, bober_signals_raise, bober_signals_watch,
 	bober_yield } from "../src/rt.h"
 
@@ -20,23 +22,113 @@ export function exit(status: u8): never {
 }
 
 /// Runs the program argv[0], found in PATH unless it is a path, with the arguments after it, and waits for it: its exit
-/// status, or 128 + the signal that ended it. Its output and errors go to the file out, if given.
-export function run(argv: string[], out: string | null = null): i32 throws IoError { return sys.run(argv, out) }
+/// status, or 128 + the signal that ended it. Its output and errors go to out, if given, as a Command's stdout does.
+export function run(argv: string[], out: Stdio = null): i32 throws IoError { return command(argv, out).run() }
 /// Starts argv as run does, without waiting for it, as Go's Cmd.Start.
-export function start(argv: string[], out: string | null = null): Process throws IoError {
-	return new Process(sys.start(argv, out))
-}
+export function start(argv: string[], out: Stdio = null): Process throws IoError { return command(argv, out).start() }
 /// Starts argv as start does, as a daemon: in a process group of its own, which Ctrl-C or a hangup of the terminal does
 /// not reach, reading nothing, and not this program's child but init's, which waits for it.
-export function daemon(argv: string[], out: string | null = null) throws IoError { sys.start(argv, out, true) }
+export function daemon(argv: string[], out: Stdio = null) throws IoError { command(argv, out).daemon() }
+
+function command(argv: string[], out: Stdio): Command {
+	const c = new Command(argv)
+	c.stdout = out
+	c.stderr = out
+	return c
+}
+
+/// What a program reads or writes: this program's own, for null; the file at a path, of this
+/// program's directory, made or emptied if written to; or a File, as an end of std/io's pipe, which is closed here once
+/// the program has it or could not be started, unless it is std/io's stdin, stdout or stderr.
+export type Stdio = string | File | null
+
+/// A program to run, as Go's exec.Cmd. To read what it prints while it runs:
+///
+///     const [r, w] = pipe()
+///     const c = new Command(["tc", "-s", "qdisc"])
+///     c.stdout = w
+///     const text = async readAll(r)
+///     const status = c.run(5 * second)
+///     print(await text)
+///     r.close()
+export class Command {
+	/// The program, found in this program's PATH unless it is a path, then of cwd, and its arguments.
+	argv: string[]
+	/// The directory it runs in, this program's if null.
+	cwd: string | null = null
+	/// Variables of its environment, else this program's: each a name and its value, or null to leave it out.
+	env: [string, string | null][] = []
+	stdin: Stdio = null
+	stdout: Stdio = null
+	/// Its errors, which may go to the same path or File as stdout.
+	stderr: Stdio = null
+
+	constructor(argv: string[]) { this.argv = argv }
+
+	/// Runs it to its end: its exit status, or 128 + the signal that ended it. Past timeout ns, 0 for no limit, it is
+	/// killed, but not what it started, and TimedOut thrown.
+	run(timeout: i64 = 0): i32 throws IoError {
+		const p = this.start()
+		try {
+			return p.wait(timeout)
+		} catch (e: IoError) {
+			if (e.kind != "TimedOut") {
+				throw e
+			}
+		}
+		p.kill()
+		p.wait()
+		throw new IoError("TimedOut", "run", this.argv[0])
+	}
+
+	/// Starts it, without waiting for it.
+	start(): Process throws IoError { return new Process(this.begin(false)) }
+
+	/// Starts it as the function daemon does; it reads stdin if given.
+	daemon() throws IoError { this.begin(true) }
+
+	private begin(detached: bool): i64 throws IoError {
+		const given = [this.stdin, this.stdout, this.stderr]
+		const files = given.map(s => if (s instanceof File) s else null)
+		try {
+			const env: string[] = []
+			for (const [name, value] of this.env) {
+				if (name == "" || name.some(c => c == 0x3d)) {
+					throw new IoError("InvalidInput", "run", name)
+				}
+				env.push(if (value == null) name else `${name}=${value}`)
+			}
+			for (const i of 0 ... 2) {
+				const s = given[i]
+				if (s instanceof string) {
+					files[i] = if (i == 2 && s == given[1]) files[1] else open(s, if (i == 0) "r" else "w")
+				}
+			}
+			return sys.start(this.argv, this.cwd, env, files.map(f => f?.h), detached)
+		} finally {
+			// Those given first: closing the file of a path parks, and a pipe's end the program has blocks meanwhile.
+			for (const f of [...given.map(s => if (s instanceof File) s else null), ...files]) {
+				if (f != null && !f.h.isStandard()) {
+					try {
+						f.close()
+					} catch (e: IoError) {} // which would lose the program started
+				}
+			}
+		}
+	}
+}
 
 /// A program started, which its wait waits for, once.
 export class Process {
 	/// Its process id.
 	readonly pid: i64
 	constructor(pid: i64) { this.pid = pid }
-	/// Waits for it to exit: what run gives.
-	wait(): i32 throws IoError { return sys.wait(this.pid) }
+	/// Waits for it to exit: what run gives. After timeout ns, 0 for no limit, it throws TimedOut, the program running
+	/// on, to be waited for again.
+	wait(timeout: i64 = 0): i32 throws IoError { return sys.wait(this.pid, timeout) }
+	/// Ends it at once, which it cannot prevent, but not what it started; wait still gives its status. If it was waited
+	/// for already, nothing.
+	kill() throws IoError { sys.kill(this.pid) }
 }
 
 /// The value of the environment variable name, null if it is unset, as Go's os.LookupEnv.

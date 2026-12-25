@@ -2149,14 +2149,14 @@ static void *run(void *unused) {
   exit(isint(r.k) ? (int)r.i : 0);
 }
 
-long bober_io_run(const char *file, char *const *argv, const char *out);
+long bober_io_run(const char *file, char *const *argv);
 
 /// Stands in for src/backend/llvm/lld.cpp by running the system's linker args[0], ld.lld or ld64.lld, since the
 /// system's libLLVM has no LLD.
 int bober_lld(int n, const char **args) {
   const char *argv[n + 1];
   memcpy(argv, args, n * sizeof *args), argv[n] = 0;
-  return bober_io_run(args[0], (char *const *)argv, 0);
+  return bober_io_run(args[0], (char *const *)argv);
 }
 
 void *LLVMCreateTargetMachine(void *, const char *, const char *, const char *, int, int, int);

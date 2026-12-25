@@ -6,6 +6,7 @@
 #pragma once
 #include "../rt.h"
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -41,6 +42,9 @@ void bober_os_unwatch_child(int q, int id);
 typedef struct { int id; enum { READS = 1, WRITES = 2, ENDED = 4 } what; } bober_event;
 /// Up to n events, waiting up to ms for one, -1 for no limit: how many, 0 once interrupted.
 int bober_os_wait(int q, bober_event *to, int n, long ms);
+
+/// Has the program spawned with a run in the directory path: 0 or an errno, ENOTSUP where it cannot.
+int bober_os_spawn_in(posix_spawn_file_actions_t *a, const char *path);
 
 /// What the kernel says of a file, which only the kernel's file here reads, room for struct statx and any struct stat.
 typedef struct { int64_t words[32]; } bober_info;
