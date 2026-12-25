@@ -106,6 +106,8 @@ export function stretch(stretches: [string, u64, u64][], at: u64): u64 {
 export type Format = {
 	headers: u64,
 	symbol: u64,
+	/// Mach-O needs debug sections outside the symbol and string tables, before __LINKEDIT.
+	separateDebug: bool,
 	bindsAnywhere: bool,
 	start: string,
 	tables: bool,
@@ -155,12 +157,11 @@ const Symbols: u8 = 8
 /// The sections of each segment, by kind, in order; and of a kept image's, where the Zero ones are a segment of their
 /// own, as each before the last has room after it: addresses no file holds, for what later links add; and the Unwind
 /// ones the first, with the headers, where Mach-O's unwinder reads them one after another. An image with a full region
-/// is linked anew. Last, two regions no loader maps: of the symbol table's entries, and of the Kept sections, what a
-/// kept image keeps (save) and the runs of the Debug sections, whose room, the most, is past the file's end. A kept
-/// image's sections of a bound name are in a run of their region, of a 16th of its room, that they are laid out in as
-/// others in theirs, where its holes are zeros.
-const regions: u8[][] = [[Code], [Const, Unwind], [Data, Init, Thread, Zero], [Symbols], [Kept, Debug]]
-const keptRegions: u8[][] = [[Unwind], [Code], [Const], [Data, Init, Thread], [Zero], [Symbols], [Kept, Debug]]
+/// is linked anew. The last two regions hold the symbol table and the Kept sections, including the linker's state.
+/// Debug runs share the latter unless the format needs a separate region before the tables. A kept image's sections
+/// of a bound name have a run of their own, of a 16th of their region's room, where holes are zeros.
+const regions: u8[][] = [[Code], [Const, Unwind], [Data, Init, Thread, Zero]]
+const keptRegions: u8[][] = [[Unwind], [Code], [Const], [Data, Init, Thread], [Zero]]
 /// Of a region's room; of the symbol table's, which has the head too, of some 7 MiB of entries and 1 of head measured;
 /// and of the Kept region's. An image's bytes stay below 2 GiB, so a mapped region's room is as much as its content,
 /// but no more than room nor less than an 8th of it, two runs: it fills, and the image is linked anew, of its rooms
@@ -368,7 +369,9 @@ export class Linker {
 		this.machine = machine
 		this.format = format
 		this.keep = kept != null
-		this.regions = if (kept != null) keptRegions else regions
+		const mapped = if (kept != null) keptRegions else regions
+		this.regions = if (format.separateDebug) [...mapped, [Debug], [Symbols], [Kept]]
+			else [...mapped, [Symbols], [Kept, Debug]]
 		this.code = this.regions.map(r => r[0]).indexOf(Code)
 		this.sink = sink ?? new Sink()
 		this.owns = sink == null
@@ -382,7 +385,8 @@ export class Linker {
 			&& t[1] & (t[1] - 1) == 0
 			&& t[0] <= kept!.length
 			&& t[1] <= (kept!.length - t[0]) / (12 + size / 2)
-		if (s == null || !fits(s.names, entry) || !fits(s.units, unitEntry) || s.units[2] == 0) {
+		if (s == null || s.regions.length != this.regions.length || !fits(s.names, entry)
+			|| !fits(s.units, unitEntry) || s.units[2] == 0) {
 			if (this.keep && this.owns) {
 				// The code's up to its first island, if any.
 				const lanes = [Code, Const, Data, Kept]
@@ -1398,8 +1402,10 @@ export class Linker {
 			const fresh = this.state.regions.length == r
 			if (fresh) {
 				this.state.regions.push(new Region(if (r == 0) base else this.state.regions[r - 1].cap))
-				// One no loader maps starts with zeros, a symbol table's first entry and a string table's first byte.
-				this.state.regions[r].top += if (regions[r][0] >= Kept) this.format.symbol else 0
+				// Reserve the symbol table's first entry and the string table's first byte.
+				if (regions[r][0] == Symbols || regions[r][0] == Kept) {
+					this.state.regions[r].top += this.format.symbol
+				}
 			}
 			const region = this.state.regions[r]
 			// Before it, the run of the rebases, of the pointers of the data, and of the unwinder's table, made once there
@@ -1456,13 +1462,14 @@ export class Linker {
 					}
 				}
 			}
-			if (r == regions.length - 1) {
+			if (regions[r].includes(Debug)) {
 				this.index(region)
 				end = region.top
 			}
 			if (fresh) {
 				const of = if (regions[r][0] == Symbols) tableRoom
 					else if (regions[r][0] == Kept) keptRoom
+					else if (regions[r][0] == Debug) room / 16 // each run already reserves room to grow
 					else min(room, max(region.top - region.start, room / 8))
 				region.cap = alignUp(region.top + (if (this.keep) of else 0), image.page)
 			}
@@ -1593,10 +1600,10 @@ export class Linker {
 		return run
 	}
 
-	/// The runs of the Debug sections, those of the last region, as no Kept section's name is bound.
+	/// Only Debug sections have runs in their region, as no Kept section's name is bound.
 	private debugRuns(): [string, Region][] {
-		const last = this.state.regions[this.regions.length - 1]
-		return this.state.runs.filter(e => e[1].start >= last.start)
+		const region = this.state.regions[this.regions.map(r => r.includes(Debug)).indexOf(true)]
+		return this.state.runs.filter(e => e[1].start >= region.start && e[1].start < region.cap)
 	}
 
 	/// The run of the Debug sections of name x, if any.

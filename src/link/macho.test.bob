@@ -6,7 +6,7 @@ import { CompileError } from "../error"
 import { arm64 } from "./arm64"
 import { Bytes, big, le, mapped, pad, sha256, u, zeros } from "./bytes"
 import { Linker } from "./link"
-import { defines, keepLines, macho } from "./macho"
+import { defines, macho } from "./macho"
 import { Call, Code, Data, Debug, Desc, Fixup, Global, Image32, Image64, Local, Object, Section, Sink, Symbol, Thread,
 	Unwind, Weak } from "./object"
 
@@ -115,34 +115,6 @@ test "arm64's compact unwind of a frame record is made an FDE of its rules, and 
 		&& b.length == 24 + 48
 }
 
-test "Mach-O leaves debugger offsets local and gives each archive member aligned runtime DWARF" {
-	const unsigned = le(1 | 3 << 25, 4)
-	const relocs = le(16, 4) + unsigned + le(4, 4) + le(4 | 2 << 25, 4)
-	const line = le(20, 4) + le(2, 4) + zeros(5) + "\x00\x09\x02" + le(4, 8)
-	const obj = le(0xfeedfacf, 4) + le(0x01000007, 4) + zeros(4) + le(1, 4) + le(2, 4) + le(408, 4) + zeros(8)
-		+ le(0x29, 4) + le(16, 4) + le(504, 4) + le(8, 4) // LC_DATA_IN_CODE
-		+ le(0x19, 4) + le(392, 4) + zeros(24) + le(44, 8) + le(440, 8) + le(44, 8) + zeros(8) + le(4, 4) + zeros(4)
-		+ header("__text", "__TEXT", 0, 8, 440, 2, 0, 0, 0x80000400)
-		+ header("__debug_info", "__DWARF", 0, 8, 448, 0, 0, 0, 0x02000000)
-		+ header("__debug_line", "__DWARF", 0, 24, 456, 2, 488, 2, 0x02000000)
-		+ header("__debug_line_str", "__DWARF", 0, 4, 480, 0, 0, 0, 0x02000000)
-		+ zeros(16) + line
-	let linked = ""
-	for (const names of ["a\x00b\x00", "c\x00d\x00"]) {
-		const table = le(4, 4) + le(4, 2) + le(1, 2)
-		const kept = keepLines("a.o", obj + names + zeros(4) + relocs + table)
-		assert u(kept, 40, 4) == 640 && kept.slice(640, 648) == table
-		assert kept.slice(280, 440) == header("__debug_line", "__DWARF", 16, 24, 536, 2, 624, 2, 0x02000000)
-			+ header("__debug_line_str", "__DWARF", 40, 4, 560, 0, 0, 0, 0x02000000)
-		assert kept.slice(536, 564) == line + names && kept.slice(624, 640) == relocs
-		assert kept.slice(440, 520) == header("__bober_line", "__DATA", 48, 40, 568, 3, 608, 1, 0x10000000)
-		assert kept.slice(608, 616) == le(24, 4) + unsigned && u(kept, 592, 8) == 4
-		linked = kept.slice(568, 608) + linked
-	}
-	assert u(linked, 0, 4) == 40 && u(linked, 40, 4) == 40
-	assert linked[32 + (u(linked, 8, 4) as i32)] == "d"[0] && linked[72 + (u(linked, 48, 4) as i32)] == "b"[0]
-}
-
 test "an object's __DWARF,__debug_* sections are Debug ones, of an address and an offset in another, as ELF's" {
 	// An UNSIGNED of 2^n bytes of section k, at 0.
 	const unsigned = (k: u64, n: u64) => zeros(4) + le(k | n << 25, 4)
@@ -202,7 +174,7 @@ test "an x86-64 FDE's code is found among sections of __DWARF, each at 0" {
 	assert o.sections[3].kind == Unwind && f.at == 24 && o.symbols[f.symbol].section == 0 && f.addend == 12
 }
 
-test "a written dylib's Debug runs are sections of __DWARF, of addresses after __LINKEDIT's but none of the file" {
+test "a written dylib's Debug runs are file-backed sections of __DWARF before __LINKEDIT" {
 	// A compile unit of DWARF 5, of 12 bytes, of the abbreviations at 0.
 	const info = le(8, 4) + le(5, 2) + "\x01\x08" + zeros(4)
 	const o = object("a.o", [section("text", Code), section(".debug_abbrev", Debug, "\x00"),
@@ -219,21 +191,44 @@ test "a written dylib's Debug runs are sections of __DWARF, of addresses after _
 	const linkedit = indexOf(d, pad("__LINKEDIT", 16)) - 8
 	const dwarf = indexOf(d, pad("__DWARF", 16)) - 8
 	const at = u(d, dwarf + 24, 8)
-	assert at == u(d, linkedit + 24, 8) + u(d, linkedit + 32, 8) && u(d, dwarf + 32, 8) == u(d, linkedit + 32, 8)
-		&& u(d, dwarf + 40, 8) == 0 && u(d, dwarf + 48, 8) == 0
-	// Each section is at that of its bytes in __LINKEDIT, its offset in the file; the unit's abbreviations follow those
-	// of no unit the run starts with.
+	const from = u(d, dwarf + 40, 8)
+	const size = u(d, dwarf + 48, 8)
+	assert size > 0 && size == u(d, dwarf + 32, 8)
+	assert at + size == u(d, linkedit + 24, 8) && from + size <= u(d, linkedit + 40, 8)
 	let names = ""
 	const runs: string[] = []
 	for (const k of 0 ... (u(d, dwarf + 64, 4) as i32) - 1) {
 		const h = dwarf + 72 + 80 * k
 		const offset = u(d, h + 48, 4)
-		assert u(d, h + 32, 8) == at + offset - u(d, linkedit + 40, 8) && u(d, h + 64, 4) == 0x02000000
+		assert offset >= from && offset + u(d, h + 40, 8) <= from + size
+		assert u(d, h + 32, 8) == at + offset - from && u(d, h + 64, 4) == 0x02000000
 		names += d.slice(h, h + 16)
 		runs.push(d.slice(offset as i32, (offset + u(d, h + 40, 8)) as i32))
 	}
 	assert names == pad("__debug_abbrev", 16) + pad("__debug_info", 16) + pad("__debug_str", 16)
 	assert runs[1] == info.slice(0, 8) + le((runs[0].length - 1) as u64, 4) && runs[2] == "s\x00"
+}
+
+test "a continued dylib keeps line tables outside the symbol and string tables" {
+	const l = new Linker(arm64, macho, new Bytes(), data)
+	const line = le(8, 4) + le(5, 2) + "\x08\x00" + zeros(4)
+	l.add(object("a", [section("text", Code), section(".debug_line", Debug, line)]))
+	const again = new Linker(arm64, macho, new Bytes(mapped(file(l))), data)
+	assert again.objects().join(" ") == "a"
+	again.add(object("b", [section(".debug_line", Debug, line), section(".debug_line_str", Debug, "name")]))
+	const d = file(again)
+	const head = d.slice(0, 0x1000)
+	const dwarf = indexOf(head, pad("__DWARF", 16)) - 8
+	const linkedit = indexOf(head, pad("__LINKEDIT", 16)) - 8
+	const from = u(head, dwarf + 40, 8)
+	const to = from + u(head, dwarf + 48, 8)
+	assert to <= u(head, linkedit + 40, 8)
+	for (const [section, contents] of [["__debug_line", line + line], ["__debug_line_str", "name"]]) {
+		const h = indexOf(head, pad(section, 16) + "__DWARF")
+		const at = u(head, h + 48, 4)
+		const end = at + (contents.length as u64)
+		assert at >= from && end <= to && d.slice(at, end) == contents
+	}
 }
 
 test "a kept dylib's signature hashes each page, of those a continued one has not written the old hashes" {

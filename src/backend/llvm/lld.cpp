@@ -168,6 +168,11 @@ struct Maps : GCMetadataPrinter {
 		os.switchSection(t.isOSBinFormatMachO()
 			? static_cast<MCSection *>(ctx.getMachOSection("__TEXT", "bober_maps", 0, SectionKind::getReadOnly()))
 			: static_cast<MCSection *>(ctx.getELFSection("bober_maps", ELF::SHT_PROGBITS, ELF::SHF_ALLOC)));
+		// x86-64 ld64 needs a symbol, not a section ordinal, as the subtrahend
+		// of each return address minus its map. One local label anchors all maps.
+		if (t.isOSBinFormatMachO() && !arm && !maps.getCSInfos().empty()) {
+			os.emitLabel(ctx.createLinkerPrivateTempSymbol());
+		}
 		auto site = maps.getCSInfos().begin();
 		for (const auto &[fn, info] : maps.getFnInfos()) {
 			std::vector<Call> calls;

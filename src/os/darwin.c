@@ -9,6 +9,7 @@
 #include <mach/mach.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <uuid/uuid.h>
 #include <sys/ucontext.h>  // <ucontext.h> is an #error without _XOPEN_SOURCE
 
 int bober_os_stat(const char *path, bool link, bober_info *to) {
@@ -62,13 +63,11 @@ const char *bober_os_debug_path(void) { return NULL; }
 
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};
-  // The runtime and Bober code link into the same image, possibly an app's framework.
-  // Read standalone line units from loaded memory, where dyld has fixed up their PCs.
-  // The incremental linker instead supplies an fd for its unmapped __DWARF sections.
+  // The incremental launcher supplies the image file. For a standalone binary or framework
+  // only the loaded Mach-O header is needed to identify the image and its code addresses.
   Dl_info info;
   if (!dladdr((void *)bober_os_debug, &info)) return debug;
   const bool loaded = !image.bytes;
-  debug.blocks = loaded;
   if (loaded) {
     const struct mach_header_64 *base = info.dli_fbase;
     image = (bober_data){(const uint8_t *)base, sizeof *base + base->sizeofcmds};
@@ -76,8 +75,6 @@ bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   const struct mach_header_64 *header = (const struct mach_header_64 *)image.bytes;
   if (image.size < sizeof *header || header->magic != MH_MAGIC_64) return debug;
   debug.slide = (uintptr_t)info.dli_fbase;
-  bober_data linkedit = image;
-  size_t linkoff = 0;
   size_t offset = sizeof *header;
   for (unsigned index = 0; index < header->ncmds; index++) {
     const struct load_command *command = (const struct load_command *)bober_slice(image, offset, sizeof *command).bytes;
@@ -86,28 +83,25 @@ bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
     offset += command->cmdsize;
     if (command->cmd == LC_SEGMENT_64 && data.size >= sizeof(struct segment_command_64)) {
       const struct segment_command_64 *segment = (const struct segment_command_64 *)data.bytes;
-      if (!strncmp(segment->segname, "__TEXT", 16)) debug.slide -= segment->vmaddr;
-      if (loaded && !strncmp(segment->segname, "__LINKEDIT", 16)) {
-        linkedit = (bober_data){(const uint8_t *)(debug.slide + segment->vmaddr), segment->filesize};
-        linkoff = segment->fileoff;
+      if (!strncmp(segment->segname, "__TEXT", 16)) {
+        debug.slide -= segment->vmaddr;
+        if (loaded) debug.text = (bober_data){info.dli_fbase, segment->vmsize};
       }
+      if (loaded) continue;
       const struct section_64 *sections = (const struct section_64 *)(segment + 1);
       if (segment->nsects > (data.size - sizeof *segment) / sizeof *sections) break;
       for (unsigned part = 0; part < segment->nsects; part++) {
         const struct section_64 *section = &sections[part];
-        if (loaded) {
-          if (!strncmp(section->sectname, "__bober_line", 16))
-            debug.lines = (bober_data){(const uint8_t *)(debug.slide + section->addr), section->size};
-          continue;
-        }
         bober_data bytes = bober_slice(image, section->offset, section->size);
         if (!strncmp(section->sectname, "__debug_line", 16)) debug.lines = bytes;
         if (!strncmp(section->sectname, "__debug_line_str", 16)) debug.strings = bytes;
       }
-    } else if (command->cmd == LC_SYMTAB && data.size >= sizeof(struct symtab_command)) {
+    } else if (loaded && command->cmd == LC_UUID && data.size >= sizeof(struct uuid_command)) {
+      uuid_unparse_lower(((const struct uuid_command *)command)->uuid, debug.uuid);
+    } else if (!loaded && command->cmd == LC_SYMTAB && data.size >= sizeof(struct symtab_command)) {
       const struct symtab_command *table = (const struct symtab_command *)data.bytes;
-      bober_data strings = bober_slice(linkedit, table->stroff - linkoff, table->strsize);
-      const struct nlist_64 *symbols = (const struct nlist_64 *)bober_slice(linkedit, table->symoff - linkoff,
+      bober_data strings = bober_slice(image, table->stroff, table->strsize);
+      const struct nlist_64 *symbols = (const struct nlist_64 *)bober_slice(image, table->symoff,
           table->nsyms * sizeof *symbols).bytes;
       if (symbols) for (unsigned sym = 0; sym < table->nsyms; sym++)
         if (!(symbols[sym].n_type & N_STAB) && (symbols[sym].n_type & N_TYPE) == N_SECT)

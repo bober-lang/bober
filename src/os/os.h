@@ -75,7 +75,13 @@ static inline int64_t bober_ns(int64_t s, int64_t n) { return s * 1000000000 + n
 // The program's debug info, for traces (src/trace.h).
 
 typedef struct { const uint8_t *bytes; size_t size; } bober_data;
-typedef struct { bober_data lines, strings; uintptr_t slide; bool blocks; } bober_debug;
+typedef struct {
+  bober_data lines, strings;
+  uintptr_t slide;
+  // Standalone Mach-O images have no linked DWARF. Identify their PCs for offline symbolication.
+  bober_data text;
+  char uuid[37];
+} bober_debug;
 
 static inline bober_data bober_slice(bober_data data, size_t offset, size_t size) {
   if (offset > data.size || size > data.size - offset) return (bober_data){0};

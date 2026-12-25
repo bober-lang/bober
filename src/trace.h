@@ -40,12 +40,13 @@ static Trace *capture_trace(uintptr_t boundary) {
 }
 
 // Built on the first trap, then shared read-only by all isolates. Names and paths refer
-// to the mapped image (or to the loaded Mach-O section), which stays live with the index.
+// to the mapped image, which stays live with the index.
 typedef struct { uintptr_t start; const char *name; } TraceSymbol;
 typedef struct { uintptr_t pc; unsigned line, column, file, unit; } TraceRow;
 typedef struct { TraceRow row; uintptr_t end; } TraceRange;
 typedef struct { bober_data paths, strings; } TraceFiles;
 static struct {
+  bober_debug debug;
   TraceSymbol *symbols;
   TraceRange *ranges;
   TraceFiles *files;
@@ -159,7 +160,7 @@ static void trace_location(TraceFrame *frame, TraceRow row, bober_data paths, bo
   }
 }
 
-static void trace_unit(bober_debug debug, bober_data unit) {
+static void trace_unit(bober_data unit) {
   if (trace_read(&unit, 2) != 5 || trace_read(&unit, 1) != 8 || trace_read(&unit, 1)) return;
   size_t length = trace_read(&unit, 4);
   if (length < 6 || length > unit.size) return;
@@ -174,7 +175,7 @@ static void trace_unit(bober_debug debug, bober_data unit) {
   TraceFiles *files = trace_append(trace_index.files, index, sizeof *files);
   if (!files) return;
   trace_index.files = files;
-  files[trace_index.units++] = (TraceFiles){paths, debug.strings};
+  files[trace_index.units++] = (TraceFiles){paths, trace_index.debug.strings};
   TraceRow current = {.line = 1, .file = 1}, previous = {0};
   bool live = false;
   while (program.size) {
@@ -192,7 +193,7 @@ static void trace_unit(bober_debug debug, bober_data unit) {
       if (extension == DW_LNE_set_address && size == 9) {
         uintptr_t address = trace_read(&extra, 8);
         live = address != UINT64_MAX && address != 0;
-        current.pc = debug.slide + address;
+        current.pc = trace_index.debug.slide + address;
       }
       if (extension != DW_LNE_end_sequence) continue;
       end = true;
@@ -247,24 +248,12 @@ static bober_data trace_file(void) {
 }
 
 static void trace_load(void) {
-  bober_debug debug = bober_os_debug(trace_file(), trace_name, NULL);
-  bober_data lines = debug.lines;
+  trace_index.debug = bober_os_debug(trace_file(), trace_name, NULL);
+  bober_data lines = trace_index.debug.lines;
   while (lines.size >= 4) {
-    if (debug.blocks) {
-      // keepLines stores a block length, one DWARF line unit and its own line strings.
-      size_t block = trace_read(&lines, 4);
-      if (block < 8 || block - 4 > lines.size) break;
-      bober_data data = bober_slice(lines, 0, block - 4);
-      size_t length = trace_read(&data, 4);
-      if (length > data.size) break;
-      bober_debug local = {.strings = bober_slice(data, length, data.size - length)};
-      trace_unit(local, bober_slice(data, 0, length));
-      lines = bober_slice(lines, block - 4, lines.size - (block - 4));
-      continue;
-    }
     size_t length = trace_read(&lines, 4);
     if (length > lines.size) break;
-    if (length) trace_unit(debug, bober_slice(lines, 0, length));
+    if (length) trace_unit(bober_slice(lines, 0, length));
     lines = bober_slice(lines, length, lines.size - length);
   }
   if (trace_index.rows) qsort(trace_index.ranges, trace_index.rows, sizeof(TraceRange), trace_by_pc);
@@ -290,13 +279,44 @@ static void trace_resolve(TraceFrame *frame) {
   }
 }
 
+// Only list PCs in this image. The load address and UUID identify them even with ASLR.
+static void trace_addresses(Trace *trace, void *origin, char *message, size_t capacity) {
+  const bober_debug *debug = &trace_index.debug;
+  size_t used = strlen(message);
+  int added = snprintf(message + used, capacity - used, "\n  image %p%s%s", (void *)debug->text.bytes,
+                       *debug->uuid ? " UUID " : "", debug->uuid);
+  if (added < 0 || (size_t)added >= capacity - used) {
+    message[used] = 0;
+    return;
+  }
+  used += added;
+  // A rethrow's original site may be gone from the physical stack.
+  uintptr_t site = origin ? (uintptr_t)origin - 1 : 0;
+  for (int i = origin ? -1 : 0; i < (int)trace->count; i++) {
+    uintptr_t pc = i < 0 ? site : trace->frames[i].pc;
+    if ((i >= 0 && pc == site) || pc - (uintptr_t)debug->text.bytes >= debug->text.size) continue;
+    added = snprintf(message + used, capacity - used, "\n  at %p", (void *)pc);
+    if (added < 0 || (size_t)added >= capacity - used) {
+      message[used] = 0;
+      trace->truncated = true;
+      break;
+    }
+    used += added;
+  }
+  if (trace->truncated && capacity - used >= 7) memcpy(message + used, "\n  ...", 7);
+}
+
 /// Resolve the original throw PC as well as the physical frames. A rethrow across an await or
 /// isolate boundary may no longer have that PC on this stack.
 static void format_trace(Trace *trace, void *origin, const char *what, char *message, size_t capacity) {
   snprintf(message, capacity, "trap: %s", what);
   if (!trace) return;
-  if (origin) trace->frames[trace->count++].pc = (uintptr_t)origin - 1;
   pthread_once(&trace_once, trace_load);
+  if (trace_index.debug.text.size) {
+    trace_addresses(trace, origin, message, capacity);
+    return;
+  }
+  if (origin) trace->frames[trace->count++].pc = (uintptr_t)origin - 1;
   for (unsigned i = 0; i < trace->count; i++) trace_resolve(&trace->frames[i]);
   const TraceFrame *site = origin ? &trace->frames[--trace->count] : 0;
   for (unsigned i = 0; (!site || !site->file) && i < trace->count; i++)

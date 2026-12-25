@@ -44,7 +44,20 @@ test "isolate" {
 function main() { through(1) }
 X
 "$bober" test -O1 -j 1 callback.bob || echo "exit $?"
-"$bober" run -release callback.bob || echo "exit $?"
+status=0
+"$bober" run -release callback.bob > release.log 2>&1 || status=$?
+if [ "$(uname)" = Darwin ]; then
+	# ld64 leaves DWARF in the objects. Check the image identity and both sides of the callback.
+	awk '
+		NR == 1 { ok = $0 == "trap: index out of range" }
+		NR == 2 { ok = ok && /^  image 0x[0-9a-f]+ UUID [0-9a-f-]+$/ && length($4) == 36 }
+		NR > 2 { ok = ok && /^  at 0x[0-9a-f]+$/ }
+		END { exit !(ok && NR >= 5) }
+	' release.log || { cat release.log; exit 1; }
+else
+	printf '%s\n' 'callback.bob:7:15: trap: index out of range' '  at callback.bob:31:26' | diff -u - release.log
+fi
+echo "exit $status"
 
 # A release build used to merge two exports into one LLVM function. Across modules the
 # linker diagnoses the conflict, naming both definitions.
