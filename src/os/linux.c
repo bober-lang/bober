@@ -7,6 +7,7 @@
 #include <linux/fs.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
@@ -117,5 +118,32 @@ uintptr_t bober_os_sp(void *c) {
 }
 
 bool bober_os_denied(int sig, const siginfo_t *info) { return sig == SIGSEGV && info->si_code == SEGV_ACCERR; }
+
+/// What the file at path starts with, up to n - 1 bytes of it, ended by a NUL, in to: whether it is there.
+static bool starts(const char *path, char *to, int n) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  long k = read(fd, to, n - 1);
+  close(fd);
+  to[k > 0 ? k : 0] = 0;
+  return k > 0;
+}
+
+/// The least of the system's memory and the limits, "max" if none, of the process's cgroup and those it is in, as a
+/// container or a service has: of version 2, or where a container sees it as its root, version 1.
+int64_t bober_os_memory(void) {
+  char own[1024], path[1100], b[32];
+  int64_t least = physical();
+  char *in = starts("/proc/self/cgroup", own, sizeof own) ? strstr(own, "0::/") : 0;
+  if (in) in += 3, in[strcspn(in, "\n")] = 0;
+  for (char *up; in; in = up ? (*up = 0, in) : 0) {
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", in);
+    int64_t n = starts(path, b, sizeof b) ? strtoll(b, 0, 10) : 0;
+    if (n > 0 && n < least) least = n;
+    up = strrchr(in, '/');
+  }
+  int64_t n = starts("/sys/fs/cgroup/memory/memory.limit_in_bytes", b, sizeof b) ? strtoll(b, 0, 10) : 0;
+  return n > 0 && n < least ? n : least;
+}
 
 void bober_os_huge(void *p, size_t size, bool huge) { madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE); }

@@ -16,6 +16,10 @@ void *bober_alloc(int64_t n, const bober_layout *l);
 void bober_reserve(int64_t n);
 /// Collects the running isolate's heap now, a major collection if full, otherwise a minor one.
 void bober_collect(int full);
+/// For how many ns the running isolate should have waited before bober_gc_wait, which collects its heap and gives the
+/// memory freed back, is worth its time, if it may wait for up to most; 0 if it is not, as when little was allocated.
+int64_t bober_gc_patience(int64_t most);
+void bober_gc_wait(void);
 /// Counts n bytes less as allocated: of a buffer made next, those that bober_io_map maps a file's over, less what
 /// lets mapping many collect before the heap's addresses run out.
 void bober_unallocated(int64_t n);

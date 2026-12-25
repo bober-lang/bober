@@ -148,3 +148,48 @@ function main() {
 X
 BOBER_GC_EVERY=32MB BOBER_GC_STATS=1 "$bober" run collect.bob 2> stats || { cat stats; exit 1; }
 sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
+# A program that waits gives back what it no longer holds, though too little was allocated to collect; not if told when
+# to collect. Nor does it hold what a collection zeroed while it was busy, just before it waits.
+cat > wait.bob <<'X'
+import { startsWith } from "std/algo"
+import { readFile } from "std/fs"
+import { args } from "std/process"
+import { split } from "std/string"
+import { second, sleep } from "std/time"
+
+let last: u8[] = []
+
+/// The KiB of memory taken but for what is of files, where the system says so in a file.
+function anon(): i64 throws IoError {
+	if (args()[0] == "Linux") {
+		for (const l of split(readFile("/proc/self/status"), "\n")) {
+			if (startsWith(l, "RssAnon")) {
+				let n: i64 = 0
+				for (const c of l) {
+					if (c >= "0" && c <= "9") {
+						n = n * 10 + ((c - "0") as i64)
+					}
+				}
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+function main() throws IoError {
+	for (const _ of 0 ... if (args()[1] == "zeroed") 33000 else 16000) {
+		last = new u8[](1000)
+	}
+	last = []
+	sleep(4 * second)
+	const kib = anon()
+	print(if (kib < 10000) "small" else `${kib} KiB`)
+}
+X
+"$bober" build -release -o wait wait.bob
+./wait "$(uname)" zeroed
+BOBER_GC_STATS=1 ./wait "$(uname)" held 2> stats
+sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
+BOBER_GC_EVERY=32mb BOBER_GC_STATS=1 ./wait "$(uname)" held 2> stats > /dev/null
+sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats

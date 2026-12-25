@@ -44,6 +44,8 @@ void __attribute__((weak)) bober_park(void) { bober_io_wait(); }
 int __attribute__((weak)) bober_spawn_poll(void) { return 0; }
 int __attribute__((weak)) bober_spawn_pending(void) { return 0; }
 _Noreturn void __attribute__((weak)) bober_trap(const char *what) { abort(); }
+int64_t __attribute__((weak)) bober_gc_patience(int64_t most) { return 0; }
+void __attribute__((weak)) bober_gc_wait(void) {}
 
 int64_t bober_logical = -1;
 /// bober_logical, which isolates read while another moves it.
@@ -798,6 +800,12 @@ static long programs_ms(long soonest) {
   return ns / 1000000 + (ns % 1000000 > 0);
 }
 
+/// ns, over 0, in ms rounded up, at most an int's.
+static long in_ms(long ns) {
+  long ms = (ns - 1) / 1000000 + 1;
+  return ms > INT_MAX ? INT_MAX : ms;
+}
+
 int bober_io_wait(void) {
   ready_io();
   if (bober_spawn_poll()) return 1;
@@ -805,10 +813,15 @@ int bober_io_wait(void) {
   if (!io.waiting && !spawns) return 0;
   if (io.q < 0) io.q = bober_os_queue();  // which a wait on a timer alone has not made
   long soonest = due(), t = soonest ? bober_mono() : 0, before = io.waiting;
-  // In ms rounded up, at most an int's; a later deadline is waited for again.
-  long ms = !soonest ? -1 : soonest <= t ? 0 : (soonest - t - 1) / 1000000 + 1;
-  events(logical() >= 0 ? 0 : ms > INT_MAX ? INT_MAX : ms);
+  // A deadline later than an int's ms is waited for again.
+  long ms = logical() >= 0 || soonest && soonest <= t ? 0 : soonest ? in_ms(soonest - t) : -1;
+  // A file's call ends soon, so only what else is waited for leaves time to collect. When it ends none knows but of a
+  // deadline: having waited for as long as the collection takes, it is as likely as not to go on for that long.
+  long rest = ms && !io.jobs && !ring_busy() ? bober_gc_patience(soonest ? soonest - t : LONG_MAX) : 0;
+  long from = rest ? bober_mono() : 0;
+  events(rest ? in_ms(rest) : ms);
   if (bober_spawn_poll()) return 1;
+  if (rest && io.waiting == before && bober_mono() - from >= rest) bober_gc_wait();
   // A child or file I/O keeps this isolate running, so logical time stands still, but see programs_ms.
   // Otherwise it idles till its soonest deadline or the timer of the network, or with neither, till a spawn ends, or
   // with none, never.

@@ -24,6 +24,8 @@ void bober_os_renew(void *p, size_t size);
 void bober_os_release(void *p, size_t size);
 /// Has whole pages of those reserved only be read, or not even that: 0, or -1 if it cannot.
 int bober_os_protect(void *p, size_t size, bool read);
+/// How many bytes of memory the process may take: the system's, or less if it is limited; 0 if unknown.
+int64_t bober_os_memory(void);
 /// Asks for huge pages at p, or for none, where the system can be asked.
 void bober_os_huge(void *p, size_t size, bool huge);
 

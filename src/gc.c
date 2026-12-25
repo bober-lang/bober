@@ -14,7 +14,8 @@
 //! bober_roots; bober_freeze collects it, makes each of its pages FROZEN, read-only and shared by all, and starts
 //! isolate 1, the program's. Each isolate has a copy of its own of the lets, of section bober_lets.
 //!
-//! A minor collection, once 32 MiB are allocated, a big object counted as its pages, neither marks nor frees what is
+//! A minor collection, once 32 MiB are allocated, or 1/256 of the memory if that is less, but 512 KiB at least, a big
+//! object counted as its pages, neither marks nor frees what is
 //! old: its roots are the isolate's lets, the refs the stack maps say the frames of its fibers that ran since the last
 //! collection hold (src/fiber.c), and the refs of its old objects on dirty cards and in the REACH bytes after each. A
 //! card is 512 bytes of the heap, a byte of the 128 MiB before it, which the write barrier sets for each place a ref is
@@ -24,6 +25,12 @@
 //! to four times the bytes live after the last, the more the less of what became old before the last had died by it,
 //! traces from every fiber and marks each old object it reaches in place, freeing those left unmarked onto the free
 //! lists promotion takes from. Each cleans every card.
+//!
+//! The pages a collection frees go back to the system if few were taken for the time since the last (WORTH), else are
+//! zeroed, which is faster. So that a program that allocates little stays small, one also runs while it waits, once
+//! LEAST bytes are allocated and their pages would go back, and the pages zeroed before go back then too, or if there
+//! are LEAST of them, on their own. That is once it has waited for as long as this should take, unless a deadline comes
+//! sooner than that again (src/io.c's bober_io_wait). A major one then does without the 64 MiB.
 //! BOBER_GC_VERIFY=1 checks after each minor's trace that no old object or fiber left still holds a ref to a young
 //! object, as one that a missed barrier hides would.
 
@@ -48,8 +55,8 @@
 
 enum { FREE, YOUNG, OLD, BIG, REST, FROZEN };
 /// A page: its kind, its size class if young or old, or if big that of class 0 of its family, whether it is of a new
-/// big object, the bytes of it used, past which it is zero, the pages of a big object if its first, or else how far
-/// back that is, and the isolate.
+/// big object, the bytes of it used, past which it is zero, or if free those that take memory, the pages of a big
+/// object if its first, or else how far back that is, and the isolate.
 typedef struct { uint8_t kind, class; bool new; uint32_t used, pages, owner; } Page;
 
 char *bober_heap;  // as the write barrier finds it, and the cards before it
@@ -66,6 +73,8 @@ static pthread_mutex_t page_mu = PTHREAD_MUTEX_INITIALIZER;  // of taking and fr
 static uint32_t top = 1;       // the pages ever used, from 1, so that 0 is no page
 static uint32_t hint = 1;      // where the first free page may be
 static uint32_t frozen_top;    // top once bober_freeze froze isolate 0's pages, 0 before
+static int64_t resident;        // the bytes of the free pages that take memory
+static int64_t trimmed;         // when they were last given back
 static uint32_t isolates = 1;  // the last isolate's id: 0 the consts', 1 the program's, then those spawned
 /// The 16 sizes up to 256 bytes, then 4 for each doubling up to SMALL, each paired with its 24-bit fixed-point
 /// reciprocal in 16-byte units so in-page slot rounding is a multiply, never a division; repeated for the 3 families.
@@ -79,7 +88,14 @@ static const struct { uint32_t size, inv; } classes[3 * CLASSES] = { SIZE_CLASSE
 #undef SIZE_CLASSES
 #undef SZ
 static uint8_t classOf[SMALL / 16 + 1];
-static int64_t every = 32 << 20;  // how many bytes allocated collect, BOBER_GC_EVERY
+#define LEAST (512 << 10)  // how many bytes allocated collect at least, and in a wait
+#define MOST (32 << 20)    // and at most
+static int64_t every = LEAST;  // how many do: LEAST until that many are, then the memory's share; or BOBER_GC_EVERY
+static bool told;              // whether BOBER_GC_EVERY says so, and only that collects, not a wait
+/// The ns for each byte of the pages taken since the last collection from which they are given back. Giving one back
+/// and faulting it in again takes some 0.4 ns a byte more than zeroing it, so that this costs under 1% of an isolate's
+/// time.
+#define WORTH 64
 static bool verify;
 static int64_t allocs, allocated, collections, majors;  // in all, for BOBER_GC_STATS, allocs of an isolate once it ends
 
@@ -100,8 +116,12 @@ typedef struct {
   char *spare[3 * CLASSES];      // the old slots of each class free, each linked through its first word
   int64_t reserved;  // what young may reach without a collection, as bober_reserve promised
   int64_t young;     // what has been allocated since the last collection
+  int64_t took;      // the bytes of the pages it took since then
   int64_t olds, kept, major;  // the bytes of old objects, the dead since the last major too, those live after it, and
-                              // how many make the next collection a major one
+                              // how many make the next collection a major one, if over the least (overdue)
+  int64_t last;    // when the last collection ended
+  double pace[2];  // how many ns the last minor collection took for each byte allocated, and the last major for each old
+  bool give;       // whether the pages freed go back to the system
   bool minor, verifying;
   void **bottom;  // the frame pointer of the isolate's entry, where a walk of its first fiber's frames stops; 0 between
                  // calls into a library (bober_call_in)
@@ -151,7 +171,7 @@ static void stats(void) {
 
 /// Starts the running thread's heap, of isolate id, whose entry's frame pointer is at.
 static void begin(uint32_t id, void **at) {
-  h_ = (Heap){.id = id, .major = 2 * every, .bottom = at, .lets = calloc(1, lets_size + 1)};
+  h_ = (Heap){.id = id, .last = bober_mono(), .pace = {1, 1}, .bottom = at, .lets = calloc(1, lets_size + 1)};
   if (!h_.lets) fputs("out of memory\n", stderr), exit(1);
 }
 
@@ -210,6 +230,7 @@ void bober_gc_start(void **at) {
   for (const Let *l = bober_lets; l < bober_lets_end; l++)
     if (l->offset) *l->offset = lets_size, lets_size += (l->size + 15) & ~15;
   const char *e = getenv("BOBER_GC_EVERY");
+  told = e;
   if (e && (every = bytes_in(e)) < 0)
     fprintf(stderr, "invalid BOBER_GC_EVERY \"%s\": use a size like 65536, 64kb or 32mb\n", e), exit(1);
   begin(0, at);
@@ -249,10 +270,14 @@ static uint32_t take(int n, int kind) {
   if (n == 1) hint = p + 1;
   if ((int64_t)(p + n) * PAGE > bober_heap_size) fputs("out of memory\n", stderr), exit(1);
   if (p + n > top) __atomic_store_n(&top, p + n, __ATOMIC_RELEASE);
+  int64_t held = 0;
+  for (int i = 0; i < n; i++) held += pages[p + i].used;
+  if (held) __atomic_store_n(&resident, resident - held, __ATOMIC_RELAXED);
   for (int i = 0; i < n; i++) pages[p + i] = (Page){i ? REST : kind, .pages = i ? i : n, .owner = h_.id};
   next[p] = h_.owned;
   pthread_mutex_unlock(&page_mu);
   if (p + n > h_.end) h_.end = p + n;
+  h_.took += (int64_t)n * PAGE;
   return h_.owned = p;
 }
 
@@ -264,17 +289,43 @@ static void advise(int a) {
   if (a != advice) bober_os_huge(heap, bober_heap_size, (advice = a) == HUGE);
 }
 
-/// Frees n pages from p, zeroing them and their bits: several by mapping them anew (src/rt.h), advised as the heap is,
-/// lest they be a mapping of their own. The caller takes them off its isolate's.
+/// Whether n bytes of pages are worth giving back, for the time since the last collection.
+static bool worth(int64_t n) { return (bober_mono() - h_.last) / WORTH >= n; }
+
+/// Gives n pages from p back by mapping them anew (src/rt.h), advised as the heap is, lest they be a mapping of their
+/// own, so that they are zero.
+static void renew(uint32_t p, int n) {
+  bober_os_renew(at(p), (int64_t)n * PAGE);
+  if (advice) bober_os_huge(at(p), (int64_t)n * PAGE, advice == HUGE);
+  for (int i = 0; i < n; i++) pages[p + i].used = 0;
+}
+
+/// Gives back the free pages that take memory, which collections zeroed, up to 1 MiB in a row at a time, lest it hold
+/// up another isolate that takes one.
+static void trim(void) {
+  for (uint32_t p = 1, end = __atomic_load_n(&top, __ATOMIC_ACQUIRE); p < end;) {
+    pthread_mutex_lock(&page_mu);
+    while (p < end && (pages[p].kind != FREE || !pages[p].used)) p++;
+    int n = 0;
+    int64_t held = 0;
+    for (; p + n < end && n < 16 && pages[p + n].kind == FREE && pages[p + n].used; n++) held += pages[p + n].used;
+    if (n) renew(p, n), __atomic_store_n(&resident, resident - held, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&page_mu);
+    p += n;
+  }
+  __atomic_store_n(&trimmed, bober_mono(), __ATOMIC_RELAXED);
+}
+
+/// Frees n pages from p, zeroing them and their bits: several, or any if they are given back, by renewing them. The
+/// caller takes them off its isolate's.
 static void release(uint32_t p, int n) {
-  if (n > 1) {
-    bober_os_renew(at(p), (int64_t)n * PAGE);
-    if (advice) bober_os_huge(at(p), (int64_t)n * PAGE, advice == HUGE);
-  } else memset(at(p), 0, pages[p].used);  // no more, lest it take memory for what was never written
+  if (n > 1 || h_.give) renew(p, n);
+  else memset(at(p), 0, pages[p].used);  // no more, lest it take memory for what was never written
   memset(&refs[word(at(p)) / 64], 0, (int64_t)n * PAGE / 64);
   memset(&marks[cell(at(p)) / 64], 0, (int64_t)n * PAGE / 128);
   pthread_mutex_lock(&page_mu);
   for (int i = 0; i < n; i++) pages[p + i].kind = FREE;
+  if (pages[p].used) __atomic_store_n(&resident, resident + pages[p].used, __ATOMIC_RELAXED);
   if (p < hint) hint = p;
   pthread_mutex_unlock(&page_mu);
 }
@@ -570,14 +621,19 @@ static void frames(void **fp) {
   }
 }
 
-enum Collection { AUTOMATIC, MINOR, MAJOR, FREEZE };
+enum Collection { AUTOMATIC, WAITING, MINOR, MAJOR, FREEZE };
+
+/// Whether the next collection is a major one, where one of each `least` bytes allocated is.
+static bool overdue(int64_t least) { return h_.olds > h_.major && h_.olds > 2 * least; }
 
 /// Traces from the running isolate's roots, then frees its young pages, the new objects not reached and, in a major,
 /// the old ones; freezing, only from bober_roots. Probes bober:gc_start with the bytes allocated since the last
 /// collection, and bober:gc_end with those old.
 static void collect(enum Collection kind) {
   PROBE(gc_start, h_.young);
-  h_.minor = kind == MINOR || (kind == AUTOMATIC && h_.olds <= h_.major);
+  h_.minor = kind == MINOR || (kind == AUTOMATIC && !overdue(every)) || (kind == WAITING && !overdue(LEAST));
+  int64_t from = bober_mono(), bytes = h_.minor ? h_.young : h_.olds;
+  h_.give = worth(h_.took);
   memset(h_.bumped, 0, sizeof h_.bumped);
   for (const Root *g = bober_roots; !frozen_top && g < bober_roots_end; g++)
     if (g->global) root(g->global, g->layout->size, g->layout);
@@ -632,13 +688,15 @@ static void collect(enum Collection kind) {
     // live: twice live if all of it died, at most four times if little did.
     double dead = h_.olds - live, since = h_.olds - h_.kept;
     int64_t more = dead * 3 <= since ? 3 * live : dead >= since ? live : live * since / dead;
-    h_.kept = h_.olds = live, h_.major = live + more > 2 * every ? live + more : 2 * every;
+    h_.kept = h_.olds = live, h_.major = live + more;
   }
   pthread_mutex_lock(&page_mu);
   allocated += h_.young, collections++, majors += !h_.minor;
   pthread_mutex_unlock(&page_mu);
   if (advice) advise(SMALLS);
-  h_.young = h_.reserved = 0;
+  h_.young = h_.took = h_.reserved = 0;
+  h_.last = bober_mono();
+  if (bytes >= LEAST) h_.pace[!h_.minor] = (double)(h_.last - from) / bytes;
   PROBE(gc_end, h_.olds);
 }
 
@@ -652,6 +710,22 @@ static void drop(void) {
 }
 
 void bober_collect(int full) { collect(full ? MAJOR : MINOR); }
+
+int64_t bober_gc_patience(int64_t most) {
+  int64_t held = __atomic_load_n(&resident, __ATOMIC_RELAXED), last = __atomic_load_n(&trimmed, __ATOMIC_RELAXED);
+  if (told || !frozen_top || (h_.young < LEAST && held < LEAST)) return 0;
+  bool major = overdue(LEAST);
+  // To give back what is held takes some 0.5 ns a byte.
+  int64_t takes = (h_.young < LEAST ? 0 : h_.pace[major] * (major ? h_.olds : h_.young)) + held / 2 + 1;
+  int64_t since = bober_mono() - (h_.last > last ? h_.last : last);
+  int64_t left = (h_.took + held) * WORTH - since, n = left > takes ? left : takes;
+  return most - n > takes ? n : 0;
+}
+
+void bober_gc_wait(void) {
+  if (h_.young >= LEAST) collect(WAITING);
+  if (__atomic_load_n(&resident, __ATOMIC_RELAXED) >= LEAST) trim();
+}
 
 void bober_freeze(void) {
   collect(FREEZE);
@@ -671,6 +745,9 @@ void bober_freeze(void) {
 
 /// Frees the running isolate's heap, as it ends.
 void bober_gc_finish(void) {
+  int64_t bytes = 0;
+  for (uint32_t p = h_.owned; p; p = next[p]) bytes += PAGE;
+  h_.give = worth(bytes);
   for (uint32_t p = h_.owned, n; p; p = n) n = next[p], release(p, pages[p].kind == BIG ? pages[p].pages : 1);
   drop();
 }
@@ -700,11 +777,25 @@ __attribute__((noinline)) static void lay(char *p, int64_t n, const bober_layout
   }
 }
 
+/// Sets every to the memory's share.
+static void share(void) {
+  int64_t n = bober_os_memory() / 256;
+  every = !n || n > MOST ? MOST : n < LEAST ? LEAST : n;
+}
+
+/// Whether so much is allocated that it collects. Only a program that allocates LEAST asks for the memory there is,
+/// which takes a small one a good part of its time.
+static bool full(void) {
+  static pthread_once_t shared = PTHREAD_ONCE_INIT;
+  if (h_.young > every && !told) pthread_once(&shared, share);
+  return h_.young > every;
+}
+
 /// What bober_alloc does but bump: collects, and takes a page or a big object's pages, new. A size over the heap's, as
 /// one that overflowed, is out of memory here, before take counts its pages in an int.
 __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c, const bober_layout *l) {
   if ((uint64_t)size > (uint64_t)bober_heap_size) fputs("out of memory\n", stderr), exit(1);
-  if ((h_.young += size) > every && h_.young > h_.reserved) collect(AUTOMATIC);
+  if ((h_.young += size) > h_.reserved && full()) collect(AUTOMATIC);
   char *h;
   if (size > SMALL) {
     uint32_t p = take((size + PAGE - 1) / PAGE, BIG);
@@ -728,7 +819,7 @@ __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c
 /// Collects now if what was allocated would, so that slow does not while n more bytes are allocated.
 void bober_reserve(int64_t n) {
   if (h_.young + n <= h_.reserved) return;  // within what was reserved before, as bober's first 512 MiB
-  if (h_.young > every) collect(AUTOMATIC);
+  if (full()) collect(AUTOMATIC);
   h_.reserved = h_.young + n;
   if (n >= 2 << 20 && !advice) advise(HUGE);
 }
@@ -744,7 +835,8 @@ static inline void *bump(int64_t n, int c, const bober_layout *l) {
   int big = (uint64_t)size > SMALL;  // a negative size, as one that overflowed, too
   c += big ? 0 : classOf[size / 16];
   Page *g = &pages[h_.bumped[c]];
-  if (__builtin_expect(big || h_.young + size > every || !h_.bumped[c] || g->used + classes[c].size > PAGE, 0))
+  if (__builtin_expect(big || h_.young + size > every && h_.young + size > h_.reserved || !h_.bumped[c] ||
+                       g->used + classes[c].size > PAGE, 0))
     return slow(n, size, c, l);
   h_.young += size;
   char *h = at(h_.bumped[c]) + g->used;

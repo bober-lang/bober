@@ -3,6 +3,7 @@
 #include "os.h"
 #include <errno.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #ifndef MAP_NORESERVE  // FreeBSD, which sets no memory aside for a mapping
 #define MAP_NORESERVE 0
@@ -16,6 +17,10 @@ static void *map(void *at, size_t size, int flags) {
 void *bober_os_reserve(size_t size) { return map(0, size, 0); }
 void bober_os_renew(void *p, size_t size) { map(p, size, MAP_FIXED); }
 void bober_os_release(void *p, size_t size) { munmap(p, size); }
+static int64_t physical(void) {
+  long n = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+  return n > 0 && size > 0 ? (int64_t)n * size : 0;
+}
 int bober_os_protect(void *p, size_t size, bool read) { return mprotect(p, size, read ? PROT_READ : PROT_NONE); }
 
 int bober_os_spawn_in(posix_spawn_file_actions_t *a, const char *path) {
