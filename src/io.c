@@ -1277,7 +1277,7 @@ long bober_io_connected(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n) ? -errno : -err;
 }
 
-long bober_io_listen(const char *net, const char *host, int port, int backlog) {
+long bober_io_listen(const char *net, const char *host, int port, int backlog, int reuse_port) {
   struct sockaddr_storage sa;
   socklen_t n = address(host, port, &sa);
   if (!n) return -EINVAL;
@@ -1286,12 +1286,14 @@ long bober_io_listen(const char *net, const char *host, int port, int backlog) {
   taint(SOCKET_IO);
   long fd = unblocked(socket(sa.ss_family, stream ? SOCK_STREAM : SOCK_DGRAM, 0));
   // A v6 socket takes v4 too, whatever net.ipv6.bindv6only says. SO_REUSEADDR on UDP would let any user share the
-  // port, so only a stream listener has it. SO_REUSEPORT lets the user's sockets share a port, so it is only for one
-  // asked for: port 0 could get one another of them holds.
+  // port, so only a stream listener has it. SO_REUSEPORT is set after port 0 is bound, as before it the kernel could
+  // pick a port another of the user's sockets shares.
   if (fd >= 0 && ((ip && stream && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on))
-                  || (ip && port && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on))
+                  || (ip && reuse_port && port && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on))
                   || (sa.ss_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off))
-                  || bind(fd, (void *)&sa, n) || (stream && listen(fd, backlog))))
+                  || bind(fd, (void *)&sa, n)
+                  || (ip && reuse_port && !port && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on))
+                  || (stream && listen(fd, backlog))))
     return failed(fd);
   return fd;
 }

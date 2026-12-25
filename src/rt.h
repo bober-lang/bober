@@ -255,9 +255,9 @@ long bober_io_list(const char *path, char *buf, unsigned long n);
 long bober_io_dial(const char *net, const char *host, int port);
 /// 0 if fd, ready to write, connected, else the failure.
 long bober_io_connected(int fd);
-/// A socket bound to host and port, an IP's with SO_REUSEPORT unless port 0, and but for "udp" listening, an IP's
+/// A socket bound to host and port, an IP's with SO_REUSEPORT if reuse_port, and but for "udp" listening, an IP's
 /// with SO_REUSEADDR: its descriptor.
-long bober_io_listen(const char *net, const char *host, int port, int backlog);
+long bober_io_listen(const char *net, const char *host, int port, int backlog, int reuse_port);
 /// A connection to the listening fd: its descriptor.
 long bober_io_accept(int fd);
 /// A datagram of up to n bytes into buf, its sender's host into host and port into *port: the bytes.

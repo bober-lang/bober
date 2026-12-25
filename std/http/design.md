@@ -37,7 +37,7 @@ the other. A server runs a handler; a client is one; middleware wraps one; a tes
 | std/http/multipart | streaming parts, `form`, `encode` | 3 |
 | std/compress, std/http/compress | deflate and gzip; `decompress` for a Client, `compress` for a Router | 3 |
 
-Still to come, changing no API: isolates per core; a `Server.close` deadline, which wants a timer op; an h2 write queue,
+Still to come, changing no API: a `Server.close` deadline, which wants a timer op; an h2 write queue,
 as the reader fiber writes its acks itself and a peer that stops reading stalls it until the timeout; a header
 timeout on h2; `file` responses over `splice`; multishot accept and provided buffer rings (`IOSQE_BUFFER_SELECT`), so
 that an idle connection owns no buffer at all, where Go holds a goroutine and a buffer per idle connection.
@@ -71,9 +71,10 @@ a socket.
 
 ## Every core
 
-`listen` sets SO_REUSEPORT, and the spec freezes a top-level `const` with its captures, so a program spawns an isolate
-per core, each calling `serve(app.handle)` on the same frozen router, and nothing is shared that is not frozen. spawn
-is not lowered yet, so this waits.
+The spec freezes a top-level `const` with its captures, so a program spawns an isolate per core, each with a `Server` of
+its own whose `serve(app.handle)` takes the same frozen router, and nothing is shared that is not frozen. Each listens
+on the port by itself, so each `Server` sets `reusePort`, SO_REUSEPORT; Linux spreads the connections over them. It is
+off by default, as with it a second copy of a program would silently take a share of the first's connections.
 
 ## Tests
 

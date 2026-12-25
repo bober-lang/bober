@@ -196,7 +196,7 @@ static long net_listen(const char *net, const char *host, int port) {
   err_t e = udp ? udp_bind(pcb, &ip, port) : tcp_bind(pcb, &ip, port);
   if (e != ERR_OK) return net_close(s->fd, 0), failure(e);
   if (udp) udp_recv(pcb, datagram, s);
-  // A listener on a port another listens on, which a kernel's SO_REUSEPORT would share, is in use: lwIP has one.
+  // A port another listens on is in use even with reuse_port, which a kernel would share: lwIP has one listener.
   else if (!(pcb = tcp_listen_with_backlog_and_err(pcb, TCP_DEFAULT_LISTEN_BACKLOG, &e)))
     return net_close(s->fd, 0), failure(e);
   else s->pcb = pcb, s->listening = 1, tcp_arg(pcb, s), tcp_accept(pcb, accepted);
