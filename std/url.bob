@@ -2,11 +2,11 @@
 
 import { indexOf, lastIndexOf, startsWith } from "./algo"
 
-import { ampersand, digit, dot, equal, isAlphabetic, isAlphanumeric, isHexDigit, minus, percent, plus, question, slash,
-	space, tilde, underscore } from "./ascii"
+import { ampersand, colon, del, digit, dot, equal, isAlphabetic, isAlphanumeric, isDigit, isHexDigit, lbracket, minus,
+	percent, plus, question, slash, space, tilde, underscore, zero } from "./ascii"
 
 import * as encoding from "./encoding"
-import { chr, lower, parseInt } from "./string"
+import { chr, lower, parseInt, split } from "./string"
 import { ParseError } from "./types"
 
 export class Url {
@@ -19,12 +19,14 @@ export class Url {
 	query = new Query()
 	fragment: string | null = null
 
-	/// s as a URI or a relative reference: [scheme:][//authority]path[?query][#fragment], the scheme lowercased. A syntax
-	/// error is at a space or a control or the bad byte of a port; a range error at a port past 65535.
+	/// s as a URI or a relative reference: [scheme:][//authority]path[?query][#fragment], the scheme lowercased. The
+	/// authority is only what RFC 3986 allows, as one read otherwise elsewhere names another host. Path, query and
+	/// fragment may also hold what a URL should escape but often does not, as " or é, all but spaces and controls. A
+	/// syntax error is at the first byte not allowed, or at the [ of a bad IP; a range error at a port past 65535.
 	static parse(s: string): Url throws ParseError @encoding.Unmarshal {
 		const u = new Url()
 		for (const i of 0 ... s.length - 1) {
-			if (s[i] <= space) {
+			if (s[i] <= space || s[i] == del) {
 				throw new ParseError("syntax", i)
 			}
 		}
@@ -44,12 +46,21 @@ export class Url {
 			}
 			const userEnd = lastIndexOf(s.slice(i, authEnd), "@")
 			if (userEnd >= 0) {
-				u.user = s.slice(i, i + userEnd)
-				i += userEnd + 1
+				const at = i + userEnd
+				let bad = component(s, i, at)
+				while (bad < at && s[bad] == colon) {
+					bad = component(s, bad + 1, at)
+				}
+				if (bad < at) {
+					throw new ParseError("syntax", bad)
+				}
+				u.user = s.slice(i, at)
+				i = at + 1
 			}
-			const close = indexOf(s, "]", i)
-			const portAt = indexOf(s, ":", if (close >= 0 && close < authEnd) close else i)
-			const hostEnd = if (portAt >= 0 && portAt < authEnd) portAt else authEnd
+			const hostEnd = if (i < authEnd && s[i] == lbracket) literal(s, i, authEnd) else component(s, i, authEnd)
+			if (hostEnd < authEnd && s[hostEnd] != colon) {
+				throw new ParseError("syntax", hostEnd)
+			}
 			u.host = s.slice(i, hostEnd)
 			if (hostEnd + 1 < authEnd) {
 				u.port = port(s, hostEnd + 1, authEnd)
@@ -72,7 +83,8 @@ export class Url {
 	origin(): string { return `${this.scheme}://${this.host}${if (this.port == null) "" else `:${this.port}`}` }
 
 	/// The authority, user@host:port, is written when any of it is set, so file:///p comes back as file:/p, or as an
-	/// empty // when the path starts with //, which would be taken for one; a path a:b with neither, as ./a:b.
+	/// empty // when the path starts with //, which would be taken for one; a path a:b with neither, as ./a:b. A path p
+	/// after an authority is /p, as it would else extend the host.
 	toString(): string @encoding.Marshal {
 		let s = if (this.scheme == "") "" else `${this.scheme}:`
 		if (this.hasAuthority() || startsWith(this.path, "//")) {
@@ -80,9 +92,11 @@ export class Url {
 			s += `//${user}${this.host}${if (this.port == null) "" else `:${this.port}`}`
 		}
 		// A first segment parse would take for a scheme comes after ./ (RFC 3986 §4.2).
-		const colon = indexOf(this.path, ":")
-		if (s == "" && colon > 0 && isScheme(this.path.slice(0, colon))) {
+		const colonAt = indexOf(this.path, ":")
+		if (s == "" && colonAt > 0 && isScheme(this.path.slice(0, colonAt))) {
 			s = "./"
+		} else if (this.hasAuthority() && this.path != "" && !startsWith(this.path, "/")) {
+			s += "/"
 		}
 		s += this.path
 		const q = this.query.toString()
@@ -187,10 +201,12 @@ export class Query {
 		this.raw = null
 	}
 
-	/// raw, or the pairs encoded, name=value between &s; a pair with an empty value is its name alone.
+	/// raw, or the pairs encoded, name=value between &s; a pair with an empty value is its name alone, or = if that
+	/// is empty too.
 	toString(): string @encoding.Marshal {
 		return this.raw
-			?? this.entries.map(e => if (e[1] == "") escape(e[0]) else `${escape(e[0])}=${escape(e[1])}`).join("&")
+			?? this.entries.map(e => if (e[1] == "" && e[0] != "") escape(e[0]) else `${escape(e[0])}=${escape(e[1])}`)
+				.join("&")
 	}
 }
 
@@ -223,8 +239,7 @@ export function escape(s: string, mode: Mode = "form"): string {
 	for (const ch of s) {
 		if (ch == space && mode == "form") {
 			out += "+"
-		} else if (isAlphanumeric(ch) || ch == minus || ch == dot || ch == underscore || ch == tilde
-			|| ch == slash && mode == "path") {
+		} else if (isUnreserved(ch) || ch == slash && mode == "path") {
 			out += chr(ch)
 		} else {
 			out += `%${chr(hex[ch >> 4])}${chr(hex[ch & 15])}`
@@ -241,6 +256,85 @@ function isScheme(s: string): bool {
 		}
 	}
 	return isAlphabetic(s[0])
+}
+
+function isUnreserved(ch: u8): bool {
+	return isAlphanumeric(ch) || ch == minus || ch == dot || ch == underscore || ch == tilde
+}
+
+/// Where the run of unreserved bytes, sub-delims and %XXs at s[from] ends, to at most.
+function component(s: string, from: i32, to: i32): i32 {
+	let i = from
+	while (i < to) {
+		if (isUnreserved(s[i]) || indexOf("!$&'()*+,;=", s.slice(i, i + 1)) >= 0) {
+			i++
+		} else if (s[i] == percent && i + 2 < to && isHexDigit(s[i + 1]) && isHexDigit(s[i + 2])) {
+			i += 3
+		} else {
+			break
+		}
+	}
+	return i
+}
+
+/// Past the ] of the IPv6 address in brackets at s[from], which ends before to.
+function literal(s: string, from: i32, to: i32): i32 throws ParseError {
+	const close = indexOf(s, "]", from)
+	if (close < 0 || close >= to || !isIpv6(s.slice(from + 1, close))) {
+		throw new ParseError("syntax", from)
+	}
+	return close + 1
+}
+
+/// Whether s is an IPv6 address: 8 groups of up to 4 hex digits, one run of them left out as ::, the last two maybe an
+/// IPv4 address. A zone, as %eth0, is not a URL's.
+function isIpv6(s: string): bool {
+	let groups = 0
+	let gap = startsWith(s, "::")
+	let i = if (gap) 2 else 0
+	while (i < s.length) {
+		const start = i
+		while (i < s.length && isHexDigit(s[i])) {
+			i++
+		}
+		if (i < s.length && s[i] == dot) {
+			if (!isIpv4(s.slice(start, s.length))) {
+				return false
+			}
+			groups += 2
+			break
+		}
+		if (i == start || i - start > 4) {
+			return false
+		}
+		groups++
+		if (i == s.length) {
+			break
+		}
+		if (s[i] != colon || i + 1 == s.length) {
+			return false
+		}
+		i++
+		if (s[i] == colon) {
+			if (gap) {
+				return false
+			}
+			gap = true
+			i++
+		}
+	}
+	return if (gap) groups < 8 else groups == 8
+}
+
+/// Whether s is an IPv4 address: 4 numbers up to 255 without leading zeros.
+function isIpv4(s: string): bool {
+	const parts = split(s, ".")
+	return parts.length == 4 && parts.every(p => {
+		if (p.length == 0 || p.length > 3 || !p.every(isDigit) || p.length > 1 && p[0] == zero) {
+			return false
+		}
+		return p.length < 3 || p <= "255"
+	})
 }
 
 /// The port at s[from] up to to, with errors placed in s.
