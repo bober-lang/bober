@@ -1,0 +1,83 @@
+//! The tree hash that pins an unpacked package archive.
+
+import { sortBy } from "std/algo"
+import { lf } from "std/ascii"
+import { CryptoError } from "std/crypto/error"
+import { sha256 } from "std/crypto/hash"
+import * as hex from "std/encoding/hex"
+import { lstat, readDir, readFile, readLink } from "std/fs"
+import { isAbs, isLocal, join } from "std/fs/path"
+import { less } from "std/functional"
+import { split } from "std/string"
+
+/// Directories may be nested this deep.
+const maxDepth = 256
+
+/// A file that a package cannot contain.
+export class TreeError {
+	readonly path: string
+	readonly reason: string
+
+	constructor(path: string, reason: string) {
+		this.path = path
+		this.reason = reason
+	}
+
+	toString(): string { return `${this.path}: ${this.reason}` }
+}
+
+/// Hash the package at root: the SHA-256 of one "<mode> <hash> <name>\n" line per entry,
+/// sorted by name.
+///
+/// The mode is "d" for a directory, "x" for an executable file, "-" for any other file and "l" for a symbolic link.
+/// The hash is the tree hash of a directory, or the SHA-256 of a file's content or a link's target.
+export function treeHash(root: string): string throws TreeError | IoError | CryptoError { return hashDir(root, "") }
+
+function hashDir(root: string, dir: string, depth: i32 = 0): string throws TreeError | IoError | CryptoError {
+	if (depth > maxDepth) {
+		throw new TreeError(join(root, dir), `over ${maxDepth} directories deep`)
+	}
+	const names = readDir(join(root, dir)).map(e => e.name)
+	sortBy(names, less[string])
+	let lines = ""
+	for (const name of names) {
+		const path = join(dir, name)
+		const file = join(root, path)
+		const info = lstat(file)
+		let mode = "-"
+		let content = ""
+		if (name.some(c => c == lf)) {
+			throw new TreeError(file, "a path with a newline")
+		} else if (info.isDirectory) {
+			mode = "d"
+		} else if (info.isSymlink) {
+			mode = "l"
+			content = readLink(file)
+			if (!staysInside(dir, content)) {
+				throw new TreeError(file, "a symbolic link that may lead out of the tree")
+			}
+		} else if (info.isFile) {
+			mode = if (info.mode & 0o100 != 0) "x" else "-"
+			content = readFile(file)
+		} else {
+			throw new TreeError(file, "not a regular file, a directory or a symbolic link")
+		}
+		const hash = if (info.isDirectory) hashDir(root, path, depth + 1) else hex.encode(sha256(content))
+		lines += `${mode} ${hash} ${name}\n`
+	}
+	return hex.encode(sha256(lines))
+}
+
+/// Whether a link in the directory parent stays in the tree.
+///
+/// ".." may only start the target: after a name it could go up from wherever another link leads.
+function staysInside(parent: string, target: string): bool {
+	let up = true
+	for (const name of split(target, "/")) {
+		if (name == ".." && !up) {
+			return false
+		}
+		up = name == ".."
+	}
+	return !isAbs(target) && isLocal(join(parent, target))
+}

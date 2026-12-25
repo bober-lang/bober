@@ -1,0 +1,183 @@
+import * as fs from "../std/fs"
+import { join } from "../std/fs/path"
+import { Client, Request, Response, Status, json } from "../std/http"
+import { parse as parseVersion } from "../std/semver"
+import { replace } from "../std/string"
+import { Url } from "../std/url"
+import { Signer, source } from "@bober-lang/registry-client/keys"
+import { PackageName } from "@bober-lang/registry-client/package"
+import { Problem, Record } from "@bober-lang/registry-client/protocol"
+import { RegistryClient } from "@bober-lang/registry-client/registry-client"
+import { treeHash } from "@bober-lang/registry-client/tree"
+import { CompileError } from "./error"
+import { readOpt } from "./pkg"
+import { add, keygen, packages, submit, withDep } from "./registry"
+
+const hash = "0123456789012345678901234567890123456789012345678901234567890123"
+const url = "https://acme.com/api-1.2.0.tar.gz"
+
+/// A registry which answers a request by answer, and one for a domain's keys with that of key.
+function registry(key: Signer, answer: (req: Request) => Response): RegistryClient {
+	const client = new Client()
+	client.use((req, _) => if (req.url.toString() == source("acme.com")) new Response(Status.OK, `${key.pub}\n`)
+		else answer(req))
+	return new RegistryClient("https://registry.test", client)
+}
+
+test "withDep adds a package to bober.pkg, whose other text stays" {
+	const at = (text: string, dev = false) => withDep(text, "@b.org/x", [url, hash], dev)
+	const item = `"@b.org/x": ["${url}", "${hash}"]`
+	assert at(`{"name": "@a/app"}`) == `{\n\t"name": "@a/app",\n\t"deps": {\n\t\t${item}\n\t}\n}\n`
+	const c = `{ "z": {"src": "z",\n    "flags": ["-lz"] } }`
+	const text = `{\n  "name": "@a/app",\n  "deps": {\n    "@a/y": "../y"\n  },\n  "c": ${c}\n}\n`
+	const added = `{\n  "name": "@a/app",\n  "deps": {\n    "@a/y": "../y",\n    ${item}\n  },\n  "c": ${c}\n}\n`
+	assert at(text) == added && at(added) == added
+	assert at(replace(added, item, `"@b.org/x": "../x"`)) == added
+	assert at(added, true) == replace(text, "\n}\n", `,\n  "devDeps": {\n    ${item}\n  }\n}\n`)
+	assert at(`{\n\t"name": "@a/app",\n\t"devDeps": { "@b.org/x": "x" }\n}`)
+		== `{\n\t"name": "@a/app",\n\t"deps": {\n\t\t${item}\n\t}\n}\n`
+	assert at(`\n{ "name": "@a/app" }`) == `{\n\t"name": "@a/app",\n\t"deps": {\n\t\t${item}\n\t}\n}\n`
+	assert at(`{"name": }`) throws new CompileError("cannot read bober.pkg: syntax error at byte 9")
+}
+
+test "packages lists the build's, tests' too, each with its url or directory" {
+	const read = (path: string) => switch (path) {
+		case "app/bober.pkg": `{"name": "@a/app", "deps": {"@a/x": "../x"}, "devDeps": {"@a/kit": "../kit",
+			"@a/tool": "../tool", "@a/old": "../old"}}`
+		case "tool/bober.pkg": `{"name": "@a/tool", "deps": {"@a/lib": "../lib"},
+			"c": {"z": {"src": ["https://z/1.tgz", "h"], "cmake": {"version": 6}, "link": []}}}`
+		case "old/bober.pkg": `{"name": "@a/old", "deps": {"@a/lib": "../lib-1"}}`
+		case "lib-1/bober.pkg": `{"name": "@a/lib"}`
+		case "x/bober.pkg": `{"name": "@a/x", "deps": {"@a/lib": "../lib"}}`
+		case "kit/bober.pkg": `{"name": "@a/kit"}`
+		case "lib/bober.pkg": `{"name": "@a/lib"}`
+		default: null
+	}
+	assert `${packages("app", read)}` == `[["@a/kit", "kit"], ["@a/lib", "lib"], ["@a/old", "old"], ["@a/tool", "tool"], ["@a/x", "x"]]`
+}
+
+test "keygen makes a key only its user can read, and overwrites none" {
+	const t = fs.makeTempDir("bober-registry-")
+	const path = join(t, "sub/key")
+	const pub = keygen(path)
+	assert fs.stat(path).mode & 0o777 == 0o600
+	assert fs.readFile(`${path}.pub`) == `${pub}\n`
+	assert Signer.parsePrivateKey(fs.readFile(path)).pub.toString() == pub
+	assert keygen(path) throws new CompileError(`${path} already exists; to make another key, name its file with \`-key\``)
+	fs.remove(path)
+	assert keygen(path) throws new CompileError(`${path}.pub already exists; to make another key, name its file with \`-key\``)
+	assert fs.readFile(`${path}.pub`) == `${pub}\n` && fs.readDir(join(t, "sub")).length == 1
+	fs.removeAll(t)
+}
+
+test "submit publishes what the bober.pkg in the archive says" {
+	const key = new Signer()
+	const t = fs.makeTempDir("bober-registry-")
+	const put = (text: string) => fs.writeFile(`${t}/bober.pkg`, text)
+	const v = parseVersion("1.2.0")
+	let sent: Record | null = null
+	const r = registry(key, req => {
+		assert req.method == "POST" && req.url.toString() == "https://registry.test/packages/@acme.com/api"
+		sent = req.body.json[Record]()
+		return json(sent)
+	})
+	put(`{"name": "@acme.com/api", "description": "An API", "license": "MIT", "keywords": ["api"], "bober": "2026-12-25"}`)
+	assert submit(t, v, url, hash, key, r) == "published @acme.com/api 1.2.0"
+	const got = sent!
+	assert got.version.toString() == "1.2.0" && got.url.toString() == url && got.hash == hash
+	assert got.description == "An API" && got.license == "MIT" && got.keywords == ["api"]
+	assert got.bober?.toString() == "2026-12-25" && key.pub.verifies(new PackageName("@acme.com/api"), got)
+	const why = (u = url) => {
+		try {
+			return submit(t, v, u, hash, key, r)
+		} catch (e: CompileError) {
+			return replace(e.msg, t, "~")
+		}
+	}
+	assert why("http://acme.com/a.tgz")
+		== `cannot publish @acme.com/api 1.2.0: url "http://acme.com/a.tgz": scheme "http", not "https"`
+	put(`{"name": "@local/api"}`)
+	assert why() == "cannot publish @local/api 1.2.0: name \"@local/api\": expected a domain with at least two labels, "
+		+ "such as acme.com"
+	put(`{"name": "@acme.com/api", "bober": "soon"}`)
+	assert why() == `cannot publish @acme.com/api 1.2.0: "bober" in its bober.pkg is "soon", not a date as "2026-12-31"`
+	put(`{"name": "@acme.com/api", "deps": {"@a/x": "x"}}`)
+	assert why() == "~/x has no bober.pkg"
+	r.close()
+	fs.removeAll(t)
+}
+
+test "add lists the newest version, or the one asked for, once the build with it fits together" {
+	const key = new Signer()
+	const t = fs.makeTempDir("bober-registry-")
+	const api = new PackageName("@acme.com/api")
+	const versions: Record[] = []
+	for (const [v, deps] of [["1.2.0", "{}"], ["1.1.0", `{"@acme.com/lib": "lib"}`], ["1.3.0", `{"@a/z": "z"}`]]) {
+		const tree = `${t}/tree`
+		fs.mkdirAll(tree)
+		fs.writeFile(`${tree}/bober.pkg`, `{"name": "@acme.com/api", "deps": ${deps}}`)
+		if (v == "1.3.0") {
+			fs.mkdirAll(`${tree}/z`)
+			fs.writeFile(`${tree}/z/bober.pkg`, `{"name": "@a/z"}`)
+		}
+		const h = treeHash(tree)
+		fs.mkdirAll(`${t}/cache/p`)
+		fs.rename(tree, `${t}/cache/p/${h}`) // as if fetched
+		const r = new Record(parseVersion(v), Url.parse(replace(url, "1.2.0", v)), h)
+		r.signature = key.sign(api, r)
+		versions.push(r)
+	}
+	const client = registry(key, req => switch (req.url.toString()) {
+		case "https://registry.test/packages/@acme.com/api?limit=1": json([versions[0]])
+		case "https://registry.test/packages/@acme.com/api/1.1.0": json(versions[1])
+		case "https://registry.test/packages/@acme.com/api/1.3.0": json(versions[2])
+		default: new Response(Status.NotFound)
+	})
+	fs.mkdirAll(`${t}/app`)
+	const app = `${t}/app/bober.pkg`
+	const real = `${t}/real.pkg` // which writing it leaves a link to
+	fs.writeFile(real, `{\n\t"name": "@a/app"\n}\n`)
+	fs.symlink(real, app)
+	assert add("@acme.com/api", false, client, `${t}/app`, `${t}/cache`) == "added @acme.com/api 1.2.0 to deps"
+	const want = (list: string) => `{\n\t"name": "@a/app",\n\t"${list}": {\n\t\t"@acme.com/api": ["${url}", "${
+		versions[0].hash}"]\n\t}\n}\n`
+	assert fs.readFile(app) == want("deps")
+	assert `${packages(`${t}/app`, readOpt, `${t}/cache`)}` == `[["@acme.com/api", "${url}"]]`
+	assert add("@acme.com/api@1.2.0", false, client, `${t}/app`,
+		`${t}/cache`) throws new CompileError("cannot add @acme.com/api@1.2.0: https://registry.test/packages/@acme.com/api/1.2.0: status 404")
+	assert add("@acme.com/api", true, client, `${t}/app`, `${t}/cache`) == "added @acme.com/api 1.2.0 to devDeps"
+	assert fs.readFile(app) == want("devDeps")
+	assert add("@acme.com/api@1.1.0", false, client, `${t}/app`,
+		`${t}/cache`) throws new CompileError(`${t}/cache/p/${versions[1].hash}/lib has no bober.pkg`)
+	assert fs.readFile(app) == want("devDeps") && fs.readDir(`${t}/app`).length == 1
+	assert fs.lstat(app).isSymlink
+	assert add("@acme.com/api@1.1.0", true, client, `${t}/app`, `${t}/cache`)
+		== `added @acme.com/api 1.1.0 to devDeps\ntests cannot import @acme.com/api: ${t}/cache/p/${versions[1].hash}/lib has no bober.pkg`
+	for (const [d, text] of [["kit", `{"name": "@a/kit", "deps": {"@a/z": "../z"}}`], ["z", `{"name": "@a/z"}`]]) {
+		fs.mkdirAll(`${t}/${d}`)
+		fs.writeFile(`${t}/${d}/bober.pkg`, text)
+	}
+	fs.writeFile(app, `{"name": "@a/app", "devDeps": {"@a/kit": "../kit"}}`)
+	const z = `${t}/cache/p/${versions[2].hash}/z`
+	assert add("@acme.com/api@1.3.0", false, client, `${t}/app`, `${t}/cache`) == "added @acme.com/api 1.3.0 to deps\n"
+		+ `tests cannot import @a/kit: @acme.com/api and @a/kit need different versions of @a/z: ${z} and ${t}/z; list one in your bober.pkg`
+	client.close()
+	fs.removeAll(t)
+}
+
+test "add explains why it cannot add a package, leaving bober.pkg as it was" {
+	const key = new Signer()
+	const was = fs.readFile("bober.pkg")
+	const r = new Record(parseVersion("1.2.0"), Url.parse(url), "x")
+	const client = registry(key, req => if (req.url.path == "/packages/@acme.com/api") json([r])
+		else json(new Problem("no such version"), Status.NotFound))
+	assert add("@acme.com/api@1", false, client) throws new CompileError("1 is not a version; write one as 1.2.0")
+	assert add("@acme/api", false, client) throws new CompileError(
+		`cannot add @acme/api: name "@acme/api": expected a domain with at least two labels, such as acme.com`)
+	assert add("@acme.com/api", false, client) throws new CompileError(
+		`cannot add @acme.com/api: @acme.com/api 1.2.0: hash "x": not 64 lowercase hex digits`)
+	assert add("@acme.com/api@2.0.0", false, client) throws new CompileError(
+		"cannot add @acme.com/api@2.0.0: https://registry.test/packages/@acme.com/api/2.0.0: no such version")
+	assert fs.readFile("bober.pkg") == was
+	client.close()
+}

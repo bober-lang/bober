@@ -54,7 +54,7 @@ static Val thrown, retval;
 static Node *thrownat;
 static int depth, argc_;
 static char **argv_;
-static Mod *mods, *prelude, *strmethods, *arrmethods, *mem, *hash;
+static Mod *mods, *prelude, *strmethods, *arrmethods, *mem, *hash, *absent;
 static Sym *s_length, *s_toString, *s_constructor, *s_main, *s_members, *s_value, *s_kind, *s_name, *s_iter, *s_next, *s_current, *s_fields, *s_declaredFields, *s_elem, *s_tags, *s_base, *s_args, *s_bits, *s_statics, *s_methods, *s_field[4];
 static const char *primnames[] = {"null", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "", "f32", "f64", "",
   "string"};
@@ -1925,10 +1925,12 @@ static void init(void) {
   builtin(mem, "trap", bi_trap);
   hash = alloc(sizeof(Mod));
   builtin(hash, "sha256", bi_sha256);
+  absent = alloc(sizeof(Mod));
   builtin(strmethods, "slice", bi_slice);
   builtin(strmethods, "at", bi_at);
   builtin(strmethods, "copy", bi_copy);
   builtin(strmethods, "some", bi_some);
+  builtin(strmethods, "every", bi_every);
   builtin(arrmethods, "slice", bi_slice);
   builtin(arrmethods, "at", bi_at);
   builtin(arrmethods, "push", bi_push);
@@ -1968,6 +1970,10 @@ static Mod *load(const char *path, Node *site) {
   if (!real) fatal(site, "cannot open ", path);
   if (!strcmp(real, rooted("/builtin/mem.bob"))) return mem;  // its intrinsics have no body
   if (!strcmp(real, rooted("/std/crypto/hash.bob"))) return hash;  // whose C boot does not bind
+  // What only bober pkg uses, as it needs std/http, whose async boot does not parse.
+  if (!strcmp(real, rooted("/vendor/registry-client/keys.bob"))
+    || !strcmp(real, rooted("/vendor/registry-client/protocol.bob"))
+    || !strcmp(real, rooted("/vendor/registry-client/registry-client.bob"))) return absent;
   // What std takes of these is the prelude's.
   if (!strcmp(real, rooted("/builtin/string.bob")) || !strcmp(real, rooted("/builtin/c.bob"))
     || !strcmp(real, rooted("/builtin/array.bob"))
@@ -2092,12 +2098,20 @@ static Mod *module(Mod *m, Str *src, int header) {
       continue;
     }
     int tk = spec->len >= 4 && !memcmp(spec->p + spec->len - 4, ".bob", 4);
-    snprintf(p, sizeof p, "%.*s/%.*s%s", (int)(slash - m->path), m->path, spec->len, spec->p, tk ? "" : ".bob");
+    static const char client[] = "@bober-lang/registry-client/";  // the one package of bober.pkg's deps
+    int skip = sizeof client - 1;
+    if (spec->len > skip && !memcmp(spec->p, client, skip))
+      snprintf(p, sizeof p, "%s%.*s.bob", rooted("/vendor/registry-client/"), spec->len - skip, spec->p + skip);
+    else if (spec->len > 4 && !memcmp(spec->p, "std/", 4))
+      snprintf(p, sizeof p, "%s%.*s.bob", rooted("/"), spec->len, spec->p);
+    else
+      snprintf(p, sizeof p, "%.*s/%.*s%s", (int)(slash - m->path), m->path, spec->len, spec->p, tk ? "" : ".bob");
     Mod *t = load(p, s);
     if (s->as) global(m, s->as, 0, (Val){K_MOD, .m = t});
     if (s->op == '*') for (int j = 0; j < t->n; j++) add(m, t->names[j], t->g[j]);
     for (int j = 0; j < s->n; j++) {
       Global *g = lookup(t, s->v[j]->sym);
+      if (!g && (t == absent || t == hash)) g = global(t, s->v[j]->sym, 0, NUL);  // null, which traps once used
       if (!g) fatal(s->v[j], "no such export: ", s->v[j]->sym->s);
       add(m, s->v[j]->as, g);
     }

@@ -1,0 +1,362 @@
+//! bober pkg: the packages a build is of, and those of the registry, whose client is @bober-lang/registry-client.
+
+import { lastIndexOf, sort, startsWith } from "../std/algo"
+import { isSpace } from "../std/ascii"
+import { CryptoError } from "../std/crypto/error"
+import { Rest, Unknown, decode, quoted } from "../std/encoding/json"
+import * as optarg from "../std/encoding/optarg"
+import { exists, mkdirAll, open, readFile, remove, writeFile } from "../std/fs"
+import { dir as parent, join } from "../std/fs/path"
+import { Version, parse as parseVersion } from "../std/semver"
+import { stderr } from "../std/io"
+import { Date } from "../std/time"
+import { ParseError } from "../std/types"
+import { Url } from "../std/url"
+import { Signer, source } from "@bober-lang/registry-client/keys"
+import { PackageName, PackageNameError } from "@bober-lang/registry-client/package"
+import { Problem, Record } from "@bober-lang/registry-client/protocol"
+import { ClientError, RegistryClient } from "@bober-lang/registry-client/registry-client"
+import { cache, fetched, hashOf } from "./cache"
+import { CompileError } from "./error"
+import { graph, located } from "./graph"
+import { Dir, Hash, Identity, Src, given, here, load, readOpt } from "./pkg"
+import { version as built } from "./update"
+import * as process from "../std/process"
+import { umask } from "sys/stat.h"
+
+/// add, list and publish packages
+export class Pkg @optarg.Cc { command: PkgCommand | null @optarg.Rest = null }
+
+export type PkgCommand = Add | Ls | Keygen | Publish
+
+/// add a package of the registry to bober.pkg, its newest version unless one is given
+export class Add @optarg.Cc {
+	/// add it to devDeps, for tests and tools only
+	dev: bool = false
+	args: string[] @optarg.Rest @optarg.Value["<@domain/name[@version]>"] = []
+}
+
+/// list the packages this one is built with, and where each is from
+export class Ls {}
+
+/// make a key to sign the packages of a domain with
+export class Keygen @optarg.Cc {
+	/// write the private key to this file, and the public one beside it as <file>.pub (default: ~/.config/bober/key)
+	key: string @optarg.Value["<file>"] = ""
+}
+
+/// publish the archive at a url as a version of the package in it
+export class Publish @optarg.Cc {
+	/// sign with this key (default: ~/.config/bober/key)
+	key: string @optarg.Value["<file>"] = ""
+	args: string[] @optarg.Rest @optarg.Value["<version> <url>"] = []
+}
+
+/// The help of bober pkg's command c, else of all.
+export function pkgUsage(c: PkgCommand | null, verbose: bool): string {
+	const commands = PkgCommand
+	for (const M of commands.members) {
+		if (c instanceof M) {
+			return [M.doc, `usage: bober pkg ${optarg.usage[M]()}`, optarg.help[M](verbose)].filter(l => l != "").join("\n\n")
+		}
+	}
+	const all = Pkg
+	return `${all.doc}\n\nusage: bober pkg <command> [args]\n\ncommands:\n${optarg.help[PkgCommand](verbose)}`
+}
+
+/// Runs c; false if its arguments are not of the number it takes.
+export function pkg(c: PkgCommand): bool throws CompileError | IoError {
+	switch (c) {
+		case Add: if (c.args.length == 1) {
+			home()
+			const registry = new RegistryClient()
+			try {
+				print(add(c.args[0], c.dev, registry))
+			} finally {
+				registry.close()
+			}
+			return true
+		}
+		case Ls:
+			home()
+			const rows = packages(".")
+			let width = 0
+			for (const [n] of rows) {
+				width = if (n.length > width) n.length else width
+			}
+			for (const [n, from] of rows) {
+				let line = n
+				while (line.length < width + 2) {
+					line += " "
+				}
+				print(line + from)
+			}
+			return true
+		case Keygen:
+			const path = keyFile(c.key)
+			print(keygen(path))
+			stderr.write(`the private key is in ${path}; add the line above to ${source("<domain>")}, by which `
+				+ "packages named @<domain>/… are verified\n")
+			return true
+		case Publish: if (c.args.length == 2) {
+			const registry = new RegistryClient()
+			try {
+				print(publish(c.args[0], c.args[1], signer(keyFile(c.key)), registry))
+			} finally {
+				registry.close()
+			}
+			return true
+		}
+	}
+	return false
+}
+
+function home() {
+	if (here == null) {
+		throw new CompileError("there is no bober.pkg in this directory or above; make one with `bober init`")
+	}
+}
+
+/// The file of the private key, p if given.
+function keyFile(p: string): string throws CompileError {
+	const user = process.env("HOME") ?? ""
+	if (p == "" && user == "") {
+		throw new CompileError("HOME is not set, so name the file of the key with `-key`")
+	}
+	return if (p != "") given(p) else join(user, ".config/bober/key")
+}
+
+/// Makes a key, private in a new file at path, which only the user can read, and public at path.pub; returns the latter.
+export function keygen(path: string): string throws CompileError | IoError {
+	const shared = `${path}.pub`
+	for (const p of [path, shared]) {
+		if (exists(p)) {
+			throw new CompileError(`${p} already exists; to make another key, name its file with \`-key\``)
+		}
+	}
+	try {
+		const key = new Signer()
+		mkdirAll(parent(path))
+		put(path, key.privateKey(), 0o077)
+		try {
+			put(shared, `${key.pub}\n`, 0o022)
+		} catch (e: IoError) {
+			remove(path) // as half a key is none, and would keep the next from being made
+			throw e
+		}
+		return key.pub.toString()
+	} catch (e: CryptoError) {
+		throw new CompileError(`cannot make a key: ${e}`)
+	}
+}
+
+/// Writes text to a new file at path, from the start without the permissions of mask; one not written whole is removed.
+function put(path: string, text: string, mask: u32) throws IoError {
+	const was = umask(mask)
+	try {
+		const f = open(path, "x")
+		try {
+			f.write(text)
+		} catch (e: IoError) {
+			remove(path)
+			throw e
+		} finally {
+			f.close()
+		}
+	} finally {
+		umask(was)
+	}
+}
+
+function signer(path: string): Signer throws CompileError | IoError {
+	if (!exists(path)) {
+		throw new CompileError(`there is no key at ${path}; make one with \`bober pkg keygen\``)
+	}
+	try {
+		return Signer.parsePrivateKey(readFile(path))
+	} catch (e: CryptoError) {
+		throw new CompileError(`cannot read the key in ${path}: ${e}`)
+	}
+}
+
+/// Publishes the archive at url as version of the package in it, signed with key; returns what it published.
+function publish(version: string, url: string, key: Signer,
+	registry: RegistryClient): string throws CompileError | IoError {
+	const v = versionOf(version)
+	if (!startsWith(url, "https://")) {
+		throw new CompileError(`cannot publish ${url}: a package is fetched from an https:// url`)
+	}
+	const hash = hashOf(url)
+	return submit(fetched([url, hash]), v, url, hash, key, registry)
+}
+
+/// Publishes the package in d, the tree of the archive at url, of the hash.
+export function submit(d: Dir, version: Version, url: string, hash: Hash, key: Signer,
+	registry: RegistryClient): string throws CompileError {
+	const p = load(d)
+	graph(d) // as one whose packages cannot be fetched or do not fit together builds for nobody
+	try {
+		const name = new PackageName(p.name)
+		const r = new Record(version, Url.parse(url), hash)
+		r.description = p.description
+		r.license = p.license
+		r.keywords = p.keywords
+		r.bober = if (p.bober == "") null else date(p.bober)
+		r.check()
+		registry.publish(name, r, key)
+	} catch (e: PackageNameError | Problem | ClientError | ParseError) {
+		throw new CompileError(`cannot publish ${p.name} ${version}: ${
+			if (e instanceof ParseError) `${url} is not a url` else `${e}`}`)
+	}
+	return `published ${p.name} ${version}`
+}
+
+function date(s: string): Date throws Problem {
+	try {
+		return Date.parse(s)
+	} catch (e: ParseError) {
+		throw new Problem(`"bober" in its bober.pkg is ${quoted(s)}, not a date as "2026-12-31"`)
+	}
+}
+
+function versionOf(s: string): Version throws CompileError {
+	try {
+		return parseVersion(s)
+	} catch (e: ParseError) {
+		throw new CompileError(`${s} is not a version; write one as 1.2.0`)
+	}
+}
+
+/// Adds the package spec names, @domain/name or @domain/name@version, to the bober.pkg in d, its archive fetched into
+/// the cache at, once the build without tests is found to fit together; returns what it added, and which devDeps tests
+/// can no longer import with it. Of devDeps itself, it may be one they cannot, as a tool with a CMake project.
+export function add(spec: string, dev: bool, registry: RegistryClient, d: Dir = ".",
+	at: Dir = cache): string throws CompileError | IoError {
+	const i = lastIndexOf(spec, "@")
+	const v = if (i > 0) versionOf(spec.slice(i + 1, spec.length)) else null
+	let r = new Record()
+	let n = ""
+	try {
+		const name = new PackageName(if (i > 0) spec.slice(0, i) else spec)
+		n = name.toString()
+		r = registry.get(name, v)
+	} catch (e: PackageNameError | ClientError) {
+		throw new CompileError(`cannot add ${spec}: ${e}`)
+	}
+	const path = join(d, "bober.pkg")
+	const src: [string, Hash] = [r.url.toString(), r.hash]
+	const text = withDep(readFile(path), n, src, dev)
+	const read = (p: string) => if (p == path) text else readOpt(p)
+	graph(d, read, [], built(), at)
+	const dir = located(src, at)
+	const named = load(dir).name
+	if (named != n) {
+		throw new CompileError(`${dir} should be ${n}, but its bober.pkg is of ${named}`)
+	}
+	let said = `added ${n} ${r.version} to ${if (dev) "devDeps" else "deps"}`
+	for (const [m] of load(d, read).devDeps) {
+		const why = unfit(d, read, [m], at)
+		if (why != null && (m == n || unfit(d, readOpt, [m], at) == null)) {
+			said += `\ntests cannot import ${m}: ${why}`
+		}
+	}
+	writeFile(path, withDep(readFile(path), n, src, dev)) // read again, as fetching may have taken long
+	return said
+}
+
+/// Why the build of the package in d and tests that import its devDeps dev does not fit together, or null if it does.
+function unfit(d: Dir, read: (path: string) => string | null, dev: Identity[], at: Dir): string | null {
+	try {
+		graph(d, read, dev, built(), at)
+		return null
+	} catch (e: CompileError) {
+		return e.msg
+	}
+}
+
+/// The fields of an object, each as it is written.
+class Fields { all: Unknown[] @Rest = [] }
+
+/// The text of a bober.pkg with the package n at src in its deps, or devDeps if dev, and in no other list; what else it
+/// holds stays as it is written.
+export function withDep(text: string, n: Identity, src: [string, Hash], dev: bool): string throws CompileError {
+	const to = if (dev) "devDeps" else "deps"
+	const item = `[${quoted(src[0])}, ${quoted(src[1])}]`
+	const step = indentOf(text)
+	try {
+		const fields: [string, string][] = []
+		for (const [key, raw] of decode[Fields](text).all) {
+			if (key != "deps" && key != "devDeps") {
+				fields.push([key, raw.text])
+				continue
+			}
+			let deps: [string, string][] = decode[Fields](raw.text).all.map(e => [e[0], e[1].text])
+			const was = deps.find(e => e[0] == n)
+			if (key != to) {
+				deps = deps.filter(e => e[0] != n)
+			} else if (was == null) {
+				deps.push([n, item])
+			} else {
+				was[1] = item
+			}
+			if (deps.length > 0) {
+				fields.push([key, object(deps, step, step)])
+			}
+		}
+		if (!fields.some(f => f[0] == to)) {
+			fields.push([to, object([[n, item]], step, step)])
+		}
+		return object(fields, step, "") + "\n"
+	} catch (e: ParseError) {
+		throw new CompileError(`cannot read bober.pkg: ${e.kind} error at byte ${e.at}`)
+	}
+}
+
+/// The JSON object of the fields, a line each, indented a step further than by, that of its last line.
+function object(fields: [string, string][], step: string, by: string): string {
+	return `{\n${fields.map(f => `${by}${step}${quoted(f[0])}: ${f[1]}`).join(",\n")}\n${by}}`
+}
+
+/// What the first field of the object in text is indented by, a tab if it is on the line of the brace.
+function indentOf(text: string): string {
+	let i = 0
+	let start = 0
+	while (i < text.length && (isSpace(text[i]) || text[i] == ("{" as u8))) {
+		i++
+		if (text[i - 1] == ("{" as u8)) {
+			start = 0
+		} else if (text[i - 1] == ("\n" as u8)) {
+			start = i
+		}
+	}
+	return if (start == 0 || start == i) "\t" else text.slice(start, i)
+}
+
+/// The packages the one in d is built with, its tests too, by name: each and its url, or its directory. A devDep that
+/// tests cannot import with those before it, as a tool with a CMake project, is one of them, but not what it depends on.
+export function packages(d: Dir, read: (path: string) => string | null = readOpt,
+	at: Dir = cache): [Identity, string][] throws CompileError {
+	const root = load(d, read)
+	graph(d, read, [], built(), at)
+	const dev: Identity[] = []
+	for (const [n] of root.devDeps) {
+		if (unfit(d, read, [...dev, n], at) == null) {
+			dev.push(n)
+		}
+	}
+	const dirs = graph(d, read, dev, built(), at)
+	const srcs: [Identity, Src][] = [...root.deps, ...root.devDeps] // before others', as root's choice is the build's
+	const names: Identity[] = []
+	for (const [n, dir] of dirs) {
+		if (n != root.name) {
+			names.push(n)
+			srcs.push(...load(dir, read).deps)
+		}
+	}
+	names.push(...root.devDeps.map(e => e[0]).filter(n => !names.includes(n)))
+	sort(names)
+	return names.map(n => {
+		const src = srcs.find(e => e[0] == n)![1]
+		return [n, if (src instanceof string) src else src[0]]
+	})
+}

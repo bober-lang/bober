@@ -1,0 +1,92 @@
+import { PackageName } from "./package"
+import { Instant, Problem, Record, Signature } from "./protocol"
+import { endsWith } from "std/algo"
+import { decode, encode } from "std/encoding/json"
+import { Version } from "std/semver"
+import { Date } from "std/time"
+import { ParseError } from "std/types"
+import { Url } from "std/url"
+
+const api = new PackageName("@acme.com/api")
+const hash = "05506abcfc210358c2ba2131930e2d69863eb81468d6dc60d3f104c3a3c94a38"
+const url = "https://x.org/1.tgz#api"
+
+function record(version = "1.2.0", u = url, h = hash): Record throws ParseError {
+	return new Record(Version.parse(version), Url.parse(u), h)
+}
+
+test "check requires a version, an https archive and a tree hash" {
+	record().check()
+	assert new Record().check() throws new Problem("version: missing or 0.0.0")
+	record("0.0.0-dev").check()
+	assert new Record(new Version(1)).check() throws new Problem(`url "": scheme "", not "https"`)
+	assert record("1.2.0",
+		"http://x.org/1.tgz").check() throws new Problem(`url "http://x.org/1.tgz": scheme "http", not "https"`)
+	const invalidHost = (host: string, reason: string) => {
+		assert record("1.2.0", `https://${host}/x`).check() throws new Problem(`url "https://${host}/x": ${reason}`)
+	}
+	invalidHost("localhost", "expected a domain with at least two labels, such as acme.com")
+	invalidHost("127.0.0.1", "expected a domain, not an IP address")
+	invalidHost("github.com%2f.evil.com", `domain label "com%2f" must use only lowercase letters, digits or hyphens`)
+	for (const dir of ["../api", "%2e%2e/api", "..%2fapi", "my%20api"]) {
+		assert record("1.2.0", `https://x.org/1.tgz#${dir}`).check() throws new Problem(`url "https://x.org/1.tgz#${dir}": expected a directory inside the archive after #, without %`)
+	}
+	assert record("1.2.0", "https://github.com@evil.com/x").check() throws new Problem(`url "https://github.com@evil.com/x": user info before the host`)
+	for (const bad of ["https://x.org/ü", "https://x.org/\xff"]) {
+		assert record("1.2.0",
+			bad).check() throws new Problem(`url "${bad}": not ASCII, expected other characters percent-encoded`)
+	}
+	for (const bad of ["", hash.slice(0, 63), hash.slice(0, 63) + "A", hash.slice(0, 63) + "g"]) {
+		assert record("1.2.0", url, bad).check() throws new Problem(`hash "${bad}": not 64 lowercase hex digits`)
+	}
+}
+
+test "a signature is base64 of an ML-DSA-65 signature's size" {
+	const bytes = String.fromBytes(new u8[](3309))
+	assert Signature.parse(new Signature(bytes).toString()).bytes == bytes
+	assert Signature.parse("") throws new ParseError("syntax", 0, "signature is 0 bytes, not 3309")
+	assert Signature.parse("not base64") throws new ParseError("syntax", 3)
+}
+
+test "a record round trips through JSON" {
+	const r = record("1.2.3-rc.1+build.7", "https://x.org:443/1.tgz?q=%2f#api")
+	assert encode(r) == `{"version":"1.2.3-rc.1+build.7","url":"https://x.org:443/1.tgz?q=%2f#api","hash":"${hash}"}`
+	r.description = "A client"
+	r.keywords = ["http"]
+	r.bober = new Date(2026, 12, 19)
+	r.signature = new Signature(String.fromBytes(new u8[](3309)))
+	const got = decode[Record](encode(r))
+	assert encode(got) == encode(r)
+	assert got.version.pre == ["rc", "1"] && got.url.port == 443 && got.bober?.toString() == "2026-12-19"
+}
+
+test "a publishing time is RFC 3339, in any zone, and is written in UTC" {
+	const r = record()
+	r.publishedAt = Instant.parse("2026-12-25T19:32:34+01:00")
+	const json = encode(r)
+	assert endsWith(json, `"publishedAt":"2026-12-25T18:32:34Z"}`)
+	assert decode[Record](json).publishedAt?.ns == r.publishedAt?.ns
+	for (const bad of ["", "yesterday", "2026-12-25", "2026-12-25T18:32:34", "2026-02-30T00:00:00Z"]) {
+		let error: ParseError | null = null
+		try {
+			decode[Record](`{"publishedAt":"${bad}"}`)
+		} catch (e: ParseError) {
+			error = e
+		}
+		assert error != null
+	}
+}
+
+test "the signed message is the package name and the record without its signature, publishing time and empty fields" {
+	const r = record()
+	const start = `{"package":"@acme.com/api","record":{"version":"1.2.0","url":"https://x.org/1.tgz#api","hash":"${hash}"`
+	assert r.signingBytes(api) == start + "}}"
+	r.description = "A client"
+	r.license = "MIT"
+	r.keywords = ["http", "api"]
+	r.bober = new Date(2026, 12, 19)
+	r.signature = new Signature("excluded")
+	r.publishedAt = new Instant(1)
+	assert r.signingBytes(api)
+		== start + `,"description":"A client","license":"MIT","keywords":["http","api"],"bober":"2026-12-19"}}`
+}

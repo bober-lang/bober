@@ -24,6 +24,10 @@ Types are ordinary expressions; they are evaluated where they change behavior: c
 `value`, `tags` of classes and class fields, `statics` and `methods` as `[]`, `base` and `args` on a tag (a class not generic is its own `base`), and `v[name]` reads a field. A class's type parameter is its argument or default, one class per instantiation; a function's not given is that of the value of the first param of its type, else erased to `Type`, so `T.kind` is `"type"`; `typeof x` is the
 type of x's value, not its static type. A class's statics shadow its reflection members.
 
+An import `std/…` is of the checkout's `std/`, and one of `@bober-lang/registry-client/…`, the one package `bober.pkg` lists, of its
+`vendor/registry-client/`. The modules of the client that need the network are not loaded, as `std/http` is async: what is
+imported from them is null, so `bober pkg add`, `keygen` and `publish` trap.
+
 An import from a `.h` or `.c` runs `src/c/bind.bob` on the file when a name is first used, which declares the names as a
 module whose functions and objects have no body; functions call C through libffi and objects read their value, looked up in the process (load other libraries
 with `DYLD_INSERT_LIBRARIES`). Headers are found from the importing file, then in the directories of the

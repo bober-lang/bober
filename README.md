@@ -151,6 +151,22 @@ function main() {
 }
 ```
 
+## Packages
+
+`bober pkg` works with the [registry](https://github.com/bober-lang/registry), where a package is named after a domain its author owns, as `@acme.com/json`:
+
+```sh
+bober pkg add @acme.com/json        # the newest version, or @acme.com/json@1.2.0, into bober.pkg
+bober pkg ls                        # the packages this one is built with
+```
+
+To publish, make a key once and put the public line it prints at `https://acme.com/.well-known/bober.keys`. Then publish the url of an archive, such as a GitHub release, whose `bober.pkg` names the package:
+
+```sh
+bober pkg keygen
+bober pkg publish 1.2.0 https://github.com/acme/json/archive/refs/tags/v1.2.0.tar.gz
+```
+
 ## Install
 
 Prebuilt binaries are available for Linux x86-64, Linux arm64, and macOS arm64:

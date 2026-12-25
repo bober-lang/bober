@@ -1,0 +1,87 @@
+import { KeyError, PublicKey, Signer, httpsClient, source, verify } from "./keys"
+import { PackageName } from "./package"
+import { Record } from "./protocol"
+import golden from "./testdata/record.json" @Embed["deflate"]
+import { CryptoError } from "std/crypto/error"
+import { decode, encode } from "std/encoding/json"
+import { Response, Status } from "std/http"
+import { Version } from "std/semver"
+import { ParseError } from "std/types"
+import { Url } from "std/url"
+
+test "a namespace's keys are at its domain" {
+	assert source("acme.com") == "https://acme.com/.well-known/bober.keys"
+}
+
+// A key of a fixed seed, and the lines of keys that are not post-quantum, as OpenSSH writes them.
+const key = new Signer("the protocol test's key, 32 b...")
+const ed25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFBKG2nC/gBFu00pzMB2xxKcg9o8u8fNmUZdSkV2Mme9 ana@laptop"
+const rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 ana@laptop"
+const ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY= ana@laptop"
+
+const notPQ = new CryptoError(`public key: does not start with "ml-dsa-65"`)
+
+test "a namespace's keys are ML-DSA-65's, and no other type's" {
+	assert PublicKey.parse(`${key.pub}`).bytes == key.pub.bytes
+	assert PublicKey.parse(` ${key.pub} ana@laptop\n`).bytes == key.pub.bytes
+	assert key.pub.toString().slice(0, 10) == "ml-dsa-65 "
+	assert PublicKey.parse(ed25519) throws notPQ
+	assert PublicKey.parse(rsa) throws notPQ
+	assert PublicKey.parse(ecdsa) throws notPQ
+	assert PublicKey.parse("ml-dsa-65 AAAA") throws new CryptoError("public key: 3 bytes, not 1952")
+	assert PublicKey.parse("ml-dsa-65 A*") throws new CryptoError("public key: not base64: syntax error at 1")
+	assert PublicKey.parse("ml-dsa-65") throws new CryptoError("public key: 0 bytes, not 1952")
+}
+
+test "a signer generates a fresh key by default and can restore it from its seed file" {
+	const generated = new Signer()
+	assert generated.pub.bytes != new Signer().pub.bytes
+	assert Signer.parsePrivateKey(generated.privateKey()).pub.bytes == generated.pub.bytes
+}
+
+test "a private key file holds a key's seed" {
+	assert `${key}` == "[REDACTED]"
+	assert encode(key) == encode({ pub: key.pub })
+	assert key.privateKey().slice(0, 15) == "ml-dsa-65-seed "
+	assert Signer.parsePrivateKey(key.privateKey()).pub.bytes == key.pub.bytes
+	assert Signer.parsePrivateKey("c2VjcmV0") throws new CryptoError(`private key: does not start with "ml-dsa-65-seed"`)
+}
+
+test "a signature holds for one key, package name and record" {
+	const api = new PackageName("@acme.com/api")
+	const r = new Record(Version.parse("1.2.0"), Url.parse("https://x.org/1.tgz#api"),
+		"05506abcfc210358c2ba2131930e2d69863eb81468d6dc60d3f104c3a3c94a38")
+	r.license = "MIT"
+	r.keywords = ["http", "api"]
+	r.signature = key.sign(api, r)
+	assert key.pub.verifies(api, r)
+	assert !new Signer().pub.verifies(api, r)
+	assert !key.pub.verifies(new PackageName("@acme.com/web"), r)
+	r.version.patch++
+	assert !key.pub.verifies(api, r)
+}
+
+// If this fails, the signatures of all packages already published are invalid too.
+test "a signature made earlier still holds" {
+	const signer = new Signer("a key never used outside tests..")
+	assert signer.pub.verifies(new PackageName("@acme.com/api"), decode[Record](golden))
+}
+
+/// A record of @acme.com/api signed by key.
+function signed(name: PackageName): Record throws ParseError | CryptoError | IoError {
+	const r = new Record(Version.parse("1.0.0"), Url.parse("https://x.org/1.tgz"))
+	r.signature = key.sign(name, r)
+	return r
+}
+
+test "keys of other types are skipped, but a malformed ML-DSA-65 key invalidates the file" {
+	const api = new PackageName("@acme.com/api")
+	const client = httpsClient()
+	let file = `${rsa}\nfuture-type AAAA\n${key.pub} ana@laptop\n`
+	client.use((req, _) => new Response(Status.OK, file))
+	assert verify(client, api, signed(api)).bytes == key.pub.bytes
+	file += "ml-dsa-65 AAAA\n"
+	assert verify(client, api, signed(api)) throws new KeyError("acme.com",
+		`${source("acme.com")}:4: public key: 3 bytes, not 1952`)
+	client.close()
+}

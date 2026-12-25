@@ -1,0 +1,119 @@
+//! Registry JSON types and the exact message signed by publishers.
+
+import { PackageName, PackageNameError, checkDomain } from "./package"
+import { isGraphic, isHexDigit, isUpper, percent } from "std/ascii"
+import { Marshal, OmitEmpty, Unmarshal } from "std/encoding"
+import * as base64 from "std/encoding/base64"
+import { EncodeError, Rest, Unknown, encode, quoted } from "std/encoding/json"
+import { isLocal } from "std/fs/path"
+import { Version } from "std/semver"
+import { Date, parseRfc3339, rfc3339 } from "std/time"
+import { ParseError } from "std/types"
+import { Url } from "std/url"
+
+const signatureSize = 3309 // ML-DSA-65 (FIPS 204)
+
+export class Signature {
+	readonly bytes: string
+
+	constructor(bytes = "") { this.bytes = bytes }
+
+	static parse(text: string): Signature throws ParseError @Unmarshal {
+		const bytes = base64.decode(text)
+		if (bytes.length != signatureSize) {
+			throw new ParseError("syntax", 0, `signature is ${bytes.length} bytes, not ${signatureSize}`)
+		}
+		return new Signature(bytes)
+	}
+
+	toString(): string @Marshal { return base64.encode(this.bytes) }
+}
+
+/// A point in time, in JSON as RFC 3339 in UTC, such as 2026-12-25T18:32:34Z.
+export class Instant {
+	/// Since 1970.
+	readonly ns: i64
+
+	constructor(ns: i64 = 0) { this.ns = ns }
+
+	static parse(text: string): Instant throws ParseError @Unmarshal { return new Instant(parseRfc3339(text)) }
+
+	toString(): string @Marshal { return rfc3339(this.ns) }
+}
+
+/// A published version of a package. The signed message depends on the field order. A field added later must be
+/// @OmitEmpty, so that existing signatures stay valid.
+export class Record {
+	readonly version: Version
+	readonly url: Url
+	readonly hash: string
+	description: string @OmitEmpty = ""
+	license: string @OmitEmpty = ""
+	keywords: string[] @OmitEmpty = []
+	/// The oldest Bober release that can build the package.
+	bober: Date | null @OmitEmpty = null
+	/// Null until the record is signed.
+	signature: Signature | null @OmitEmpty = null
+	/// When the version was first published. Set by the registry and not signed.
+	publishedAt: Instant | null @OmitEmpty = null
+	/// Fields this version does not know. The signature may cover them, so check refuses them.
+	unknown: Unknown[] @Rest = []
+
+	constructor(version = new Version(), url = new Url(), hash = "") {
+		this.version = version
+		this.url = url
+		this.hash = hash
+	}
+
+	/// Refuse unknown fields and check the version, URL and hash. Call this after decoding a record.
+	check() throws Problem {
+		if (this.unknown.length > 0) {
+			throw new Problem(`unknown field ${quoted(this.unknown[0][0])}, perhaps from a newer Bober`)
+		}
+		if (this.version.compare(new Version()) == 0) {
+			throw new Problem("version: missing or 0.0.0") // decoding gives 0.0.0 if there is none
+		}
+		const invalid = (reason: string) => new Problem(`url ${quoted(this.url.toString())}: ${reason}`)
+		if (this.url.scheme != "https") {
+			throw invalid(`scheme ${quoted(this.url.scheme)}, not "https"`)
+		}
+		try {
+			checkDomain(this.url.host, this.url.host)
+		} catch (e: PackageNameError) {
+			throw invalid(e.reason)
+		}
+		if (this.url.user != null) {
+			throw invalid("user info before the host")
+		}
+		if (!this.url.toString().every(isGraphic)) {
+			throw invalid("not ASCII, expected other characters percent-encoded")
+		}
+		const dir = this.url.fragment // used as it is, never decoded
+		if (dir != null && (!isLocal(dir) || dir.some(c => c == percent))) {
+			throw invalid("expected a directory inside the archive after #, without %")
+		}
+		if (this.hash.length != 64 || !this.hash.every(c => isHexDigit(c) && !isUpper(c))) {
+			throw new Problem(`hash ${quoted(this.hash)}: not 64 lowercase hex digits`)
+		}
+	}
+
+	/// The signed message: JSON of the package name and the record without its signature and publishing time.
+	signingBytes(name: PackageName): string {
+		try {
+			return encode({
+				package: name.toString(),
+				record: { ...this, signature: null, publishedAt: null } as Record
+			})
+		} catch (e: EncodeError) {
+			trap("records encode")
+		}
+	}
+}
+
+/// A registry error, also used as the JSON response body.
+export class Problem {
+	error: string
+
+	constructor(error = "") { this.error = error }
+	toString(): string { return this.error }
+}

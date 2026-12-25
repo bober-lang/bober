@@ -1,0 +1,90 @@
+import { TreeError, treeHash } from "./tree"
+import { sha256 } from "std/crypto/hash"
+import * as hex from "std/encoding/hex"
+import { chmod, makeTempDir, mkdirAll, removeAll, symlink, writeFile } from "std/fs"
+import { dir, join } from "std/fs/path"
+import { mkfifo } from "sys/stat.h"
+
+type Mode = "-" | "x" | "l"
+type File = [string, Mode, string] // path, mode, and content or link target
+
+/// Run f with a temporary directory holding files.
+function withTree(files: File[], f: (root: string) => void) {
+	const root = makeTempDir("registry-tree-")
+	try {
+		for (const [path, mode, content] of files) {
+			const file = join(root, path)
+			mkdirAll(dir(file))
+			if (mode == "l") {
+				symlink(content, file)
+			} else {
+				writeFile(file, content)
+				chmod(file, if (mode == "x") 0o755 else 0o644)
+			}
+		}
+		f(root)
+	} finally {
+		removeAll(root)
+	}
+}
+
+const files: File[] = [["a", "-", "hi\n"], ["b/c", "x", ""], ["b/l", "l", "../a"], ["b.c", "-", ""]]
+const want = "93bfce2a6996e26ec54ca9c62c9c757610183d05e6d5b0575d0fe4de6211feba"
+
+test "the tree hash depends on paths, modes and contents only" {
+	withTree(files, root => {
+		assert treeHash(root) == want
+	})
+	withTree([files[3], files[2], files[1], files[0]], root => {
+		assert treeHash(root) == want
+	})
+	withTree([files[0], ["b/c", "-", ""], files[2], files[3]], root => {
+		assert treeHash(root) != want
+	})
+}
+
+test "a directory's line holds its own tree hash" {
+	withTree([["a/b", "-", ""]], root => {
+		assert treeHash(root) == hex.encode(sha256(`d ${treeHash(`${root}/a`)} a\n`))
+	})
+}
+
+test "links may stay inside the tree, point to nothing or form a loop" {
+	withTree([
+		["README", "-", ""],
+		["a", "l", "b"],
+		["b/x", "-", ""],
+		["docs/r", "l", "../README"],
+		["m", "l", "a/x"],
+		["n", "l", "README/x"],
+		["o", "l", "missing"],
+		["x", "l", "y"],
+		["y", "l", "x"]
+	], root => {
+		assert treeHash(root).length == 64
+	})
+}
+
+test "files a package cannot contain" {
+	const fails = (files: File[], path: string, reason: string) => {
+		withTree(files, root => {
+			assert treeHash(root) throws new TreeError(`${root}/${path}`, reason)
+		})
+	}
+	const out = "a symbolic link that may lead out of the tree"
+	fails([["a\nb", "-", ""]], "a\nb", "a path with a newline")
+	fails([["l", "l", "/etc/passwd"]], "l", out)
+	fails([["a/l", "l", "../../x"]], "a/l", out)
+	fails([["a/up", "l", ".."], ["l", "l", "a/up/.."]], "l", out)
+	fails([["l", "l", "a/../b"]], "l", out)
+	let deep = "d"
+	for (const _ of 1 ... 256) {
+		deep += "/d"
+	}
+	fails([[`${deep}/f`, "-", ""]], deep, "over 256 directories deep")
+	withTree([], root => {
+		assert mkfifo(`${root}/f`, 0o644) == 0
+		const reason = "not a regular file, a directory or a symbolic link"
+		assert treeHash(root) throws new TreeError(`${root}/f`, reason)
+	})
+}

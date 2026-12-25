@@ -1,15 +1,16 @@
 //! A package's bober.pkg: it covers the files in its directory and below, up to the next bober.pkg.
 
-import { dot, isAlphanumeric, isControl, isDigit, isLower, lparen, minus, plus, rparen, slash } from "../std/ascii"
+import { dot, isControl } from "../std/ascii"
 import { fromCString } from "../std/c"
-import { Mapping, Rest, Unknown, decode } from "../std/encoding/json"
+import { Mapping, Rest, Unknown, decode, quoted } from "../std/encoding/json"
 import { glob, readFile } from "../std/fs"
 import { isAbs, dir as parent, join, rel } from "../std/fs/path"
-import { split } from "../std/string"
+import { replace, split } from "../std/string"
 import { ParseError } from "../std/types"
 import { CompileError } from "./error"
 import { version } from "./update"
 import { cross } from "./target"
+import { PackageName, PackageNameError } from "@bober-lang/registry-client/package"
 import * as process from "../std/process"
 import { unsetenv } from "stdlib.h"
 import { chdir, getcwd } from "unistd.h"
@@ -26,11 +27,10 @@ export type Src = Dir | [string, Hash]
 
 export class Package {
 	name: Identity = ""
-	/// What it is, a line of at most 200 bytes.
+	/// What it is, its license, an SPDX expression, as "MIT OR Apache-2.0", and the words it is found by, which the
+	/// registry checks as it is published.
 	description: string = ""
-	/// Its license, an SPDX expression, as "MIT" or "MIT OR Apache-2.0".
 	license: string = ""
-	/// At most 5 words it is found by, each of at most 20 lowercase letters, digits and dashes.
 	keywords: string[] = []
 	/// The oldest bober that builds it, by the date it was built, "YYYY-MM-DD"; any if "".
 	bober: string = ""
@@ -121,7 +121,8 @@ function enter(): string | null {
 /// Where a C library of the package is built, and a CMake project installed.
 export function out(pkg: Identity, lib: string): Dir { return join(dir, pkg, lib) }
 
-function readOpt(p: string): string | null {
+/// The text of the file p, or null if it cannot be read.
+export function readOpt(p: string): string | null {
 	try {
 		return readFile(p)
 	} catch (e: IoError) {
@@ -141,47 +142,18 @@ export function nearest(path: string, read: (path: string) => string | null = re
 	return d
 }
 
-/// Whether n is a package's name, @namespace/name, each of lowercase letters, digits and dashes, and the namespace, a
-/// GitHub name or a domain, of dots too.
-export function isName(n: Identity): bool {
-	const parts = split(n, "/")
-	let i = 1
-	while (i < n.length
-		&& (isLower(n[i]) || isDigit(n[i]) || n[i] == minus || n[i] == slash || n[i] == dot && i < parts[0].length)) {
-		i++
-	}
-	return i == n.length
-		&& n[0] == ("@" as u8)
-		&& parts.length == 2
-		&& parts[1] != ""
-		&& !split(parts[0].slice(1, parts[0].length), ".").some(l => l == "")
-}
+/// Whether n is a package's name, @namespace/name: one of the registry, whose namespace is a domain, or one never
+/// published, whose namespace is a single label, as @local.
+export function isName(n: Identity): bool { return misnamed(n) == null }
 
-/// Whether l is an SPDX license expression, as "MIT" or "(MIT OR Apache-2.0) AND Zlib": ids, of letters, digits, dots
-/// and dashes and maybe a trailing +, joined by AND, OR and WITH and grouped by parentheses.
-export function isLicense(l: string): bool {
-	let depth = 0
-	let id = true // an id is next, else an operator
-	for (const w of split(l, " ")) {
-		let i = 0
-		let j = w.length
-		while (i < j && w[i] == lparen) {
-			i++
-		}
-		while (j > i && w[j - 1] == rparen) {
-			j--
-		}
-		const t = w.slice(i, if (j > i && w[j - 1] == plus) j - 1 else j)
-		depth += i - (w.length - j)
-		const op = t == "AND" || t == "OR" || t == "WITH"
-		if (op == id
-			|| depth < 0
-			|| (if (op) t != w else t == "" || !t.every(c => isAlphanumeric(c) || c == dot || c == minus))) {
-			return false
-		}
-		id = !id
+/// Why n is not a package's name, or null if it is one.
+export function misnamed(n: Identity): string | null {
+	try {
+		new PackageName(if (n.some(c => c == dot)) n else replace(n, "/", ".local/"))
+		return null
+	} catch (e: PackageNameError) {
+		return `${if (n.some(isControl)) quoted(n) else n} is not a package name: ${e.reason}`
 	}
-	return !id && depth == 0
 }
 
 /// The package of the bober.pkg in d, with its deps' and devDeps' directories and its C libraries' src, patches and
@@ -204,20 +176,18 @@ export function load(d: Dir, read: (path: string) => string | null = readOpt,
 	if (p.bober != "" && built != "bober dev" && built.slice(built.length - 10, built.length) < p.bober) {
 		throw new CompileError(`${p.name} needs bober from ${p.bober} or later; run \`bober update\``)
 	}
-	if (p.description.length > 200 || p.description.some(isControl)) {
-		throw new CompileError(`${path}: description is not a line of at most 200 bytes`)
-	} else if (p.license != "" && (p.license.length > 64 || !isLicense(p.license))) {
-		throw new CompileError(`${path}: license ${p.license} is not an SPDX expression of at most 64 bytes`)
-	} else if (p.keywords.length > 5
-		|| p.keywords.some(k => k == "" || k.length > 20 || !k.every(c => isLower(c) || isDigit(c) || c == minus))) {
-		throw new CompileError(`${path}: keywords are at most 5, each of at most 20 lowercase letters, digits and dashes`)
-	}
 	const listed = [...p.deps, ...p.devDeps]
-	for (const n of [p.name, ...listed.map(e => e[0])].filter(n => !isName(n))) {
-		throw new CompileError(`${path}: ${n} is not a package name; write @namespace/name, of lowercase letters, digits and dashes`)
+	for (const n of [p.name, ...listed.map(e => e[0])]) {
+		const why = misnamed(n)
+		if (why != null) {
+			throw new CompileError(`${path}: ${why}`)
+		}
 	}
 	for (const [n, src] of listed) {
-		if (n == p.name) {
+		const at = if (src instanceof string) src else src[0]
+		if (at.some(isControl)) { // which a terminal it is printed on would obey
+			throw new CompileError(`${path}: ${n} is at ${quoted(at)}, which has a control character`)
+		} else if (n == p.name) {
 			throw new CompileError(`${path}: ${n} depends on itself`)
 		} else if (!(src instanceof string) && split(n, "/")[0] == "@local") {
 			throw new CompileError(`${path}: ${n} is @local, so it must be a directory, not a url`)

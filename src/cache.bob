@@ -1,20 +1,20 @@
 //! The cache of packages' trees: each fetched once, as an archive, to `<cache>/p/<hash>`, its hash checked then and its
 //! files made read-only. The cache is always safe to delete.
 
-import { indexOf, sortBy, startsWith } from "../std/algo"
-import { isHexDigit, isUpper, lf } from "../std/ascii"
-import { encode as hex } from "../std/encoding/hex"
-import { exists, lstat, mkdir, mkdirAll, readDir, readFile, readLink, removeAll, rename } from "../std/fs"
-import { dir, isAbs, isLocal, join } from "../std/fs/path"
+import { indexOf, startsWith } from "../std/algo"
+import { isHexDigit, isUpper } from "../std/ascii"
+import { CryptoError } from "../std/crypto/error"
+import { quoted } from "../std/encoding/json"
+import { chmod, exists, lstat, mkdir, mkdirAll, readDir, removeAll, rename } from "../std/fs"
+import { isLocal, join, rel } from "../std/fs/path"
 import { stderr } from "../std/io"
+import { random } from "../std/math"
 import { formatInt, split } from "../std/string"
+import { TreeError, treeHash } from "@bober-lang/registry-client/tree"
 import { CompileError } from "./error"
-import { sha256 } from "./link/bytes"
 import { Dir, Hash } from "./pkg"
 import { fetch } from "./update"
 import * as process from "../std/process"
-import { chmod } from "sys/stat.h"
-import { random } from "../std/math"
 
 /// The cache's directory: `$BOBER_CACHE`, else `~/.cache/bober`.
 export const cache = process.env("BOBER_CACHE") ?? join(process.env("HOME") ?? "", ".cache/bober")
@@ -23,60 +23,94 @@ export const cache = process.env("BOBER_CACHE") ?? join(process.env("HOME") ?? "
 /// `…#dir`: the one in the cache at, fetched there first if missing; what is there is trusted, not hashed again.
 export function fetched(src: [string, Hash], at: Dir = cache): Dir throws CompileError | IoError {
 	const [url, hash] = src
-	const sharp = indexOf(url, "#")
-	const sub = if (sharp < 0) "." else url.slice(sharp + 1, url.length)
+	const [archive, sub] = parted(url)
 	if (hash.length != 64 || hash.some(c => !isHexDigit(c) || isUpper(c))) {
 		throw new CompileError(`${url}: ${hash} is not a hash of 64 lowercase hex digits`)
-	} else if (!isLocal(sub)) {
+	}
+	const tree = join(at, "p", hash)
+	if (!exists(tree)) {
+		unpack(archive, hash, at)
+	}
+	return join(tree, sub)
+}
+
+/// The hash to list for url, whose archive is fetched into the cache at.
+export function hashOf(url: string, at: Dir = cache): Hash throws CompileError | IoError {
+	return unpack(parted(url)[0], null, at)
+}
+
+/// The url of the archive of url, and the directory in its tree url names after a #.
+function parted(url: string): [string, Dir] throws CompileError {
+	const sharp = indexOf(url, "#")
+	const sub = if (sharp < 0) "." else url.slice(sharp + 1, url.length)
+	if (!isLocal(sub)) {
 		throw new CompileError(`${url}: ${sub} after # is not a directory in the tree`)
 	} else if (!startsWith(url, "https://") && !startsWith(url, "file://")) {
 		throw new CompileError(`${url}: not an https:// or file:// url`)
 	}
-	const tree = join(at, "p", hash)
-	if (!exists(tree)) {
-		stderr.write(`fetching ${url}\n`)
-		mkdirAll(join(at, "p"))
-		const tmp = join(at, `${hash}.${formatInt(random(), 36)}`) // on the file system of p, for the rename
-		mkdir(tmp)
+	return [if (sharp < 0) url else url.slice(0, sharp), sub]
+}
+
+/// Fetches the archive at url and puts its tree in the cache at, by its hash, which shall be want unless null; returns
+/// the hash. An archive is a tar file, in any compression tar detects; its tree is what unpacking it gives, or, if that
+/// is one real directory alone, what is in it.
+function unpack(url: string, want: Hash | null, at: Dir): Hash throws CompileError | IoError {
+	stderr.write(`fetching ${url}\n`)
+	mkdirAll(join(at, "p"))
+	const tmp = join(at, `fetch.${formatInt(random(), 36)}`) // on the file system of p, for the rename
+	mkdir(tmp)
+	try {
+		fetch(url, `${tmp}/archive`)
+		mkdir(`${tmp}/tree`)
+		// GNU tar and bsdtar unpack no member above or outside the directory, and owner and permissions as for any
+		// file the user makes, umask included.
+		const unpacked = process.run(["tar", "-xf", `${tmp}/archive`, "-C", `${tmp}/tree`, "--no-same-owner",
+			"--no-same-permissions"]) == 0
+		protect(`${tmp}/tree`) // whatever the archive says, to read and to delete
+		if (!unpacked) {
+			throw new CompileError(`cannot unpack ${url}`)
+		}
+		const es = readDir(`${tmp}/tree`)
+		let root = `${tmp}/tree`
+		if (es.length == 1 && lstat(`${root}/${es[0].name}`).isDirectory) {
+			root = `${root}/${es[0].name}` // as GitHub's <repo>-<commit>/
+		}
+		let hash = ""
 		try {
-			fetch(if (sharp < 0) url else url.slice(0, sharp), `${tmp}/archive`)
-			mkdir(`${tmp}/tree`)
-			// GNU tar and bsdtar unpack no member above or outside the directory, and owner and permissions as for any
-			// file the user makes, umask included.
-			const unpacked = process.run(["tar", "-xf", `${tmp}/archive`, "-C", `${tmp}/tree`, "--no-same-owner",
-				"--no-same-permissions"]) == 0
-			open(`${tmp}/tree`) // whatever the archive says, to read and to delete
-			if (!unpacked) {
-				throw new CompileError(`cannot unpack ${url}`)
+			hash = treeHash(root)
+		} catch (e: TreeError | CryptoError) {
+			throw new CompileError(`cannot use ${url}: ${
+				if (e instanceof TreeError) `${quoted(rel(root, e.path) ?? e.path)}: ${e.reason}` else `${e}`}`)
+		}
+		if (want != null && hash != want) {
+			throw new CompileError(`${url} has the hash ${hash}, not the listed ${want}`)
+		}
+		try {
+			rename(root, join(at, "p", hash))
+		} catch (e: IoError) {
+			// unless it is there already, as of another bober
+			if (!exists(join(at, "p", hash))) {
+				throw e
 			}
-			const es = readDir(`${tmp}/tree`)
-			let root = `${tmp}/tree`
-			if (es.length == 1 && lstat(`${root}/${es[0].name}`).isDirectory) {
-				root = `${root}/${es[0].name}` // as GitHub's <repo>-<commit>/
-			}
-			const fs = files(root)
-			const got = listed(fs)
-			if (got != hash) {
-				throw new CompileError(`${url} has the hash ${got}, not the listed ${hash}`)
-			}
-			for (const f of fs) {
-				if (f[1] != "l" && chmod(join(root, f[0]), if (f[1] == "x") 0o555 else 0o444) != 0) {
-					throw new CompileError(`cannot make ${join(root, f[0])} read-only`)
-				}
-			}
-			try {
-				rename(root, tree)
-			} catch (e: IoError) {
-				// unless another bober put it there meanwhile
-				if (!exists(tree)) {
-					throw e
-				}
-			}
-		} finally {
-			removeAll(tmp)
+		}
+		return hash
+	} finally {
+		removeAll(tmp)
+	}
+}
+
+/// Lets the owner read, enter and change the directory d and each one under it, and all only read the files in them.
+function protect(d: Dir): void throws IoError {
+	chmod(d, 0o755)
+	for (const e of readDir(d)) {
+		const f = join(d, e.name)
+		const i = lstat(f)
+		if (i.isDirectory) {
+			protect(f)
+		} else if (i.isFile) {
+			chmod(f, if (i.mode & 0o100 != 0) 0o555 else 0o444)
 		}
 	}
-	return join(tree, sub)
 }
 
 /// The tree of the archive that path is fetched in, in the cache at, or null if it is in none.
@@ -86,100 +120,4 @@ export function treeOf(path: string, at: Dir = cache): Dir | null {
 		return null
 	}
 	return p + split(path.slice(p.length, path.length), "/")[0]
-}
-
-/// The hash of the tree at d: the SHA-256, in lowercase hex, of a line `<mode> <sha256> <path>\n` for each file in it,
-/// sorted by path bytewise; mode is x for a regular file whose owner may execute it, as on disk (as unpacked), - for any
-/// other regular file and l for a symbolic link; sha256 is the lowercase hex SHA-256 of its content, the target of a
-/// link; path is from d, its names separated by /. Directories are not listed, so an empty one does not count. An
-/// archive is a tar file, in any compression tar detects; its tree is what unpacking it gives, or, if that is one real
-/// directory alone, what is in it. A path holding a newline, a file of another kind (a device, a FIFO, a socket), and a
-/// symbolic link that leads out of the tree, by an absolute target or a .. too many, through the tree's links as the
-/// system follows them, or that follows more than 40 links, are errors; a link to nothing is judged by its names alone.
-export function treeHash(d: Dir): Hash throws CompileError | IoError { return listed(files(d)) }
-
-/// The hash of the files, as treeHash takes it.
-function listed(fs: [string, string, string][]): Hash {
-	return hex(sha256(fs.map(f => `${f[1]} ${f[2]} ${f[0]}\n`).join("")))
-}
-
-/// The files of the tree at root as treeHash lists them, sorted by path: path, mode and SHA-256 of the content.
-function files(root: string): [string, string, string][] throws CompileError | IoError {
-	const fs: [string, string, string][] = []
-	walk(root, "", fs)
-	sortBy(fs, (a, b) => a[0] < b[0])
-	for (const f of fs) {
-		const why = if (f[1] == "l") escape(root, f[0]) else null
-		if (why != null) {
-			throw new CompileError(`${join(root, f[0])}: ${why}`)
-		}
-	}
-	return fs
-}
-
-/// Lets the owner read, enter and change the directory d and each one under it.
-function open(d: string): void throws IoError {
-	chmod(d, 0o755)
-	for (const e of readDir(d)) {
-		if (lstat(join(d, e.name)).isDirectory) {
-			open(join(d, e.name))
-		}
-	}
-}
-
-/// Adds the files under d, a directory in the tree at root, to fs.
-function walk(root: string, d: string, fs: [string, string, string][]): void throws CompileError | IoError {
-	for (const e of readDir(join(root, d))) {
-		const p = if (d == "") e.name else `${d}/${e.name}`
-		const f = join(root, p)
-		const i = lstat(f)
-		if (p.some(c => c == lf)) {
-			throw new CompileError(`${f}: a file name cannot contain a newline`)
-		} else if (i.isDirectory) {
-			walk(root, p, fs)
-		} else if (i.isSymlink) {
-			fs.push([p, "l", hex(sha256(readLink(f)))])
-		} else if (i.isFile) {
-			fs.push([p, if (i.mode & 0o100 != 0) "x" else "-", hex(sha256(readFile(f)))])
-		} else {
-			throw new CompileError(`${f}: not a regular file, a directory or a symbolic link`)
-		}
-	}
-}
-
-/// Why the path p, relative to the tree at root, leaves it as the system resolves it, asked at each step, or null if it
-/// stays in it, following at most 40 links.
-function escape(root: string, p: string): string | null throws IoError {
-	let names = split(p, "/")
-	let at = "."
-	let followed = 0
-	let i = 0
-	while (i < names.length) {
-		at = join(at, names[i])
-		i++
-		if (!isLocal(at)) {
-			return "the symbolic link leads out of the tree"
-		}
-		const f = join(root, at)
-		let t: string | null = null // none where nothing is, or under a file
-		try {
-			t = if (lstat(f).isSymlink) readLink(f) else null
-		} catch (e: IoError) {
-			if (e.kind != "NotFound" && e.kind != "NotADirectory") {
-				throw e
-			}
-		}
-		if (t != null) {
-			followed++
-			if (isAbs(t)) {
-				return "the symbolic link leads out of the tree"
-			} else if (followed > 40) {
-				return "the symbolic link goes through more than 40 links"
-			}
-			names = [...split(dir(at), "/"), ...split(t, "/"), ...names.slice(i, names.length)] // .. not cleaned away
-			at = "."
-			i = 0
-		}
-	}
-	return null
 }

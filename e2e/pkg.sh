@@ -1,0 +1,34 @@
+# bober pkg: its help, a key, and the packages of a build. What it asks the registry is tested in src/registry.test.bob.
+"$bober" pkg --help > all
+cat all
+"$bober" help pkg | cmp - all
+"$bober" pkg publish --help > publish
+cat publish
+"$bober" help pkg publish | cmp - publish
+bad() { echo "+ bober $*"; "$bober" "$@" || echo "exit $?"; }
+bad pkg
+bad pkg bogus
+bad pkg add -dve @acme.com/api
+bad pkg add
+bad pkg add @acme.com/api
+bad pkg ls
+bad pkg keygen now
+export HOME="$PWD"
+bad pkg publish 1.2.0 https://acme.com/api.tgz | sed "s|$PWD|~|"
+"$bober" pkg keygen 2> told | cut -d ' ' -f 1
+sed "s|$PWD|~|" told
+"$bober" pkg keygen | sed "s|$PWD|~|"
+bad pkg publish 1.2 https://acme.com/api.tgz
+mkdir -p app/sub lib api
+echo '{"name": "@local/app", "deps": {"@acme.com/api": "../api"}}' > app/bober.pkg
+echo '{"name": "@acme.com/api", "deps": {"@local/lib": "../lib"}}' > api/bober.pkg
+echo '{"name": "@local/lib"}' > lib/bober.pkg
+mkdir "_My App-" ./---
+(cd "_My App-" && "$bober" init < /dev/null && cat bober.pkg)
+(cd ./--- && "$bober" init < /dev/null && cat bober.pkg)
+(cd lib/.. && bad init @acme.com/Api)
+(unset HOME; BOBER_CACHE="$PWD" bad pkg publish 1.2.0 https://acme.com/api.tgz)
+bad pkg publish 1.2.0 http://acme.com/api.tgz
+cd app/sub
+"$bober" pkg ls
+bad pkg add @local/lib

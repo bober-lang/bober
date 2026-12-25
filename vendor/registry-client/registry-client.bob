@@ -1,0 +1,106 @@
+import { KeyError, Signer, httpsClient, verify } from "./keys"
+import { PackageName } from "./package"
+import { Problem, Record } from "./protocol"
+import { isControl } from "std/ascii"
+import { CryptoError } from "std/crypto/error"
+import { EncodeError, decode, encode, quoted } from "std/encoding/json"
+import { Client, Request, Response, Status } from "std/http"
+import { env } from "std/process"
+import { Version } from "std/semver"
+import { stripSuffix } from "std/string"
+import { Decodable, ParseError } from "std/types"
+
+export class ClientError {
+	what: string
+
+	constructor(what: string) { this.what = what }
+	toString(): string { return this.what }
+}
+
+/// A client of the registry at url.
+export class RegistryClient {
+	readonly url: string
+	private http: Client
+
+	constructor(url = env("BOBER_REGISTRY") ?? "https://pkg.bober-lang.dev", http = httpsClient()) {
+		this.url = stripSuffix(url, "/") ?? url
+		this.http = http
+	}
+
+	/// Fetch and verify the requested version, defaulting to the newest release.
+	get(name: PackageName, version: Version | null = null): Record throws ClientError {
+		const r = if (version == null) this.newest(name) else this.fetch[Record]("GET", `${name}/${version}`)
+		if (version != null && r.version.toString() != version.toString()) {
+			throw new ClientError(`${name} ${version}: the registry sent version ${r.version}`)
+		}
+		try {
+			r.check()
+		} catch (e: Problem) {
+			throw new ClientError(`${name} ${r.version}: ${e}`)
+		}
+		try {
+			verify(this.http, name, r)
+		} catch (e: KeyError | CryptoError) {
+			throw new ClientError(`${name} ${r.version}: signature: ${e}`)
+		}
+		return r
+	}
+
+	/// Sign and submit a record.
+	publish(name: PackageName, r: Record, s: Signer) throws ClientError {
+		try {
+			r.signature = s.sign(name, r)
+		} catch (e: CryptoError | IoError) {
+			throw new ClientError(`cannot sign: ${e}`)
+		}
+		// The registry sets the publishing time, and sending it could exceed the size limit.
+		const published = this.fetch[Record]("POST", `${name}`, { ...r, publishedAt: null } as Record)
+		if (published.signature?.bytes != r.signature?.bytes) {
+			throw new ClientError(`${name} ${r.version}: the registry did not confirm the record`)
+		}
+	}
+
+	close() { this.http.close() }
+
+	/// The first record in the registry's list, a prerelease only if there is no release.
+	private newest(name: PackageName): Record throws ClientError {
+		const records = this.fetch[Record[]]("GET", `${name}?limit=1`)
+		if (records.length == 0) {
+			throw new ClientError(`${name} has no versions in the registry`)
+		}
+		return records[0]
+	}
+
+	private fetch[T extends Decodable](method: "GET" | "POST", path: string,
+		body: Record | null = null): T throws ClientError {
+		const url = `${this.url}/packages/${path}`
+		let res = new Response()
+		try {
+			const req = new Request(method, url, if (body == null) null else encode(body))
+			if (body != null) {
+				req.headers.set("content-type", "application/json")
+			}
+			res = this.http.send(req)
+		} catch (e: IoError | ParseError | EncodeError) {
+			throw new ClientError(`${url}: ${e}`)
+		}
+		if (res.status != Status.OK) {
+			throw new ClientError(`${url}: ${errorOf(res)}`)
+		}
+		try {
+			return decode[T](res.body.text())
+		} catch (e: IoError | ParseError) {
+			throw new ClientError(`${url}: reply: ${e}`)
+		}
+	}
+}
+
+function errorOf(res: Response): string {
+	const status = `status ${res.status}`
+	try {
+		const error = decode[Problem](res.body.text(), "loose").error
+		return if (error == "") status else if (error.some(isControl)) quoted(error) else error
+	} catch (e: IoError | ParseError) {
+		return status // not from the registry, such as a proxy's HTML page
+	}
+}

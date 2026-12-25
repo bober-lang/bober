@@ -69,8 +69,9 @@ import { serve } from "./lsp"
 import { Mono, digest, mono, shapes } from "./mono"
 import { Parser } from "./parse"
 import { builtin, root, shown } from "./root"
-import { CLib, Identity, Package, builds, dir, given, here, isName, load, nearest, out,
+import { CLib, Identity, Package, builds, dir, given, here, isName, load, misnamed, nearest, out,
 	librarySources } from "./pkg"
+import { Add, Pkg, PkgCommand, Publish, pkg, pkgUsage } from "./registry"
 import { compile, foreignRoot, foreignTargets, runtimeSources } from "./sysroot"
 import { notice, update, version } from "./update"
 import { wasm } from "./wasm"
@@ -94,8 +95,8 @@ class Flags @optarg.Cc {
 	command: Command | null @optarg.Rest = null
 }
 
-type Command = Run | Install | Test | Check | Format | Init | Help | Version | Update | Report | Skill | Build | Bundle
-	| Lower | CompileUnit | CompileSysroot | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver | Dbg
+type Command = Run | Install | Test | Check | Format | Init | Pkg | Help | Version | Update | Report | Skill | Build
+	| Bundle | Lower | CompileUnit | CompileSysroot | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver | Dbg
 /// The commands that build a program.
 type Builds = Run | Test | Build | Dbg
 
@@ -322,6 +323,9 @@ class Debugger @optarg.Cc {
 
 /// The help of command c, else of all, all of it if verbose.
 function usage(c: Command | null, verbose: bool): string {
+	if (c instanceof Pkg) {
+		return pkgUsage(c.command, verbose)
+	}
 	const tuned = verbose && c instanceof Builds
 	const commands = Command
 	for (const M of commands.members) {
@@ -442,8 +446,8 @@ function flags(argv: string[]): Flags throws ParseError {
 }
 
 /// The commands whose arguments, all or for Run and Test the first, are files or names, so none starts with a dash.
-type Named = Run | Install | Test | Check | Format | Init | Help | Report | Build | Bundle | Lower | CompileUnit | Doc
-	| Ls | Decompile
+type Named = Run | Install | Test | Check | Format | Init | Add | Publish | Help | Report | Build | Bundle | Lower
+	| CompileUnit | Doc | Ls | Decompile
 
 /// The argument of c, one of argv, that is an option c has not, else null.
 function unknown(c: Named, argv: string[]): string | null {
@@ -460,14 +464,28 @@ function misused(c: Command | null, msg: string) {
 			of = `${split(optarg.usage[M](), " ")[0]} `
 		}
 	}
+	const subs = PkgCommand
+	for (const M of subs.members) {
+		if (c instanceof Pkg && c.command instanceof M) {
+			of += `${split(optarg.usage[M](), " ")[0]} `
+		}
+	}
 	print(`bober: ${msg}\nsee \`bober ${of}--help\``)
 }
 
-/// The command argv names, whose arguments do not decode, or null.
+/// The command argv names, and for pkg the one after it, whose arguments do not decode, or null.
 function begun(argv: string[]): Command | null {
-	const name = argv.find(a => a != "-h" && a != "-v" && a != "--help")
+	const names = argv.filter(a => a != "-h" && a != "-v" && a != "--help")
+	if (names.length == 0) {
+		return null
+	}
 	try {
-		return if (name == null) null else optarg.decode[Command]([name])
+		const c = optarg.decode[Command]([names[0]])
+		try {
+			return if (c instanceof Pkg && names.length > 1) optarg.decode[Command](names.slice(0, 2)) else c
+		} catch (e: ParseError) {
+			return c
+		}
 	} catch (e: ParseError) {
 		return null
 	}
@@ -483,7 +501,8 @@ function main(): u8 {
 		return 2
 	}
 	const c = f.command
-	const bad = if (c instanceof Named) unknown(c, argv) else null
+	const sub = if (c instanceof Pkg) c.command else null
+	const bad = if (sub instanceof Named) unknown(sub, argv) else if (c instanceof Named) unknown(c, argv) else null
 	if (bad != null) {
 		const single = bad.slice(1, bad.length)
 		const meant = startsWith(bad, "--") && indexOf(`${usage(c, true)} `, `\n  ${single} `) >= 0
@@ -773,6 +792,9 @@ function command(c: Command): i32 {
 		case Init:
 			init(if (c.args.length == 0) "" else c.args[0])
 			return 0
+		case Pkg: if (c.command != null && pkg(c.command)) {
+			return 0
+		}
 		case Version:
 			print(version())
 			return 0
@@ -854,17 +876,25 @@ function elsewhere(n: Identity, argv: string[]) {
 }
 
 /// Writes bober.pkg in the directory bober was started in, of the package name, else the one asked for on a terminal,
-/// else @local/<the directory's name>, lowercased, with a dash for each character not a letter, digit or dash.
+/// else @local/<the directory's name>, lowercased, with a dash for each character not a letter or digit, though none
+/// first or last, and cut to the length a name may have; of a directory without either, @local/app.
 function init(name: string) {
 	if (exists(given("bober.pkg"))) {
 		throw new CompileError("there is already a bober.pkg here")
 	}
 	let n = name
 	if (n == "") {
-		n = "@local/"
+		let own = ""
 		for (const ch of lowercase(base(join(fromCString(getcwd(0, 0)), here ?? ".")))) {
-			n += if (isLower(ch) || isDigit(ch)) chr(ch) else "-"
+			const kept = isLower(ch) || isDigit(ch)
+			if (own.length < 63 && (kept || own != "")) {
+				own += if (kept) chr(ch) else "-"
+			}
 		}
+		while (endsWith(own, "-")) {
+			own = own.slice(0, own.length - 1)
+		}
+		n = `@local/${if (own == "") "app" else own}`
 		if (isatty(0) != 0) {
 			stdout.write(`name (${n}): `)
 			let line = ""
@@ -878,8 +908,9 @@ function init(name: string) {
 			}
 		}
 	}
-	if (!isName(n)) {
-		throw new CompileError(`${n} is not a package name; write @namespace/name, of lowercase letters, digits and dashes`)
+	const why = misnamed(n)
+	if (why != null) {
+		throw new CompileError(why)
 	}
 	save(given("bober.pkg"), `{\n\t"name": ${quoted(n)}\n}\n`)
 }

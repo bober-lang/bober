@@ -1,0 +1,140 @@
+import { Signer } from "./keys"
+import { PackageName } from "./package"
+import { Instant, Problem, Record } from "./protocol"
+import { ClientError, RegistryClient } from "./registry-client"
+import { encode } from "std/encoding/json"
+import { Client, Response, Status, json, redirect } from "std/http"
+import "std/semver"
+import { Url } from "std/url"
+
+// Throwaway keys of fixed seeds: the namespace's and another.
+const key = new Signer("the registry-client test's key..")
+const other = new Signer("another key of 32 bytes, unused.")
+const hash = "05506abcfc210358c2ba2131930e2d69863eb81468d6dc60d3f104c3a3c94a38"
+const api = new PackageName("@acme.com/api")
+const packages = "https://registry.test/packages/@acme.com/api"
+const newest = `${packages}?limit=1`
+
+test "get verifies the selected record with keys from its namespace" {
+	const url = "https://acme.com/.well-known/bober.keys"
+	const r = new Record(semver.parse("1.2.0"), Url.parse("https://x.org/1.tgz"), hash)
+	r.signature = key.sign(api, r)
+	let reply = encode([r])
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	let keys: string | null = key.pub.toString()
+	let lookups = 0
+	client.use((req, _) => {
+		if (req.url.toString() == newest) {
+			return new Response(Status.OK, reply)
+		}
+		assert req.url.toString() == url
+		lookups++
+		return if (keys == null) new Response(Status.NotFound) else new Response(Status.OK, keys)
+	})
+	assert registry.get(api).signature?.bytes == r.signature?.bytes
+	keys = other.pub.toString()
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: signature: by none of the keys at ${url}`)
+	keys = null
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: signature: keys of @acme.com: ${url}: status 404`)
+	keys = ""
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: signature: no keys in ${url}`)
+	keys = "ml-dsa-65 AAAA"
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: signature: keys of @acme.com: ${url}:1: public key: 3 bytes, not 1952`)
+	assert lookups == 5
+	reply = `[{"version":"1.2.0","url":"https://x.org/1.tgz","hash":"${hash}","signature":"not base64"}]`
+	assert registry.get(api) throws new ClientError(`${newest}: reply: syntax error at 134`)
+	reply = "{}"
+	assert registry.get(api) throws new ClientError(`${newest}: reply: syntax error at 0`)
+	reply = `[{"version":"1.2.0","url":"https://x.org/1.tgz"}]`
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: hash "": not 64 lowercase hex digits`)
+	assert lookups == 5
+	registry.close()
+}
+
+test "a version is asked for by its path, and another one in the reply is refused" {
+	const r = new Record(semver.parse("1.0.0+b"), Url.parse("https://x.org/1.tgz"), hash)
+	r.signature = key.sign(api, r)
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	client.use((req, _) => if (req.url.host == "acme.com") new Response(Status.OK, `${key.pub}`)
+		else if (req.url.toString() == `${packages}/1.0.0+b` || req.url.toString() == `${packages}/1.0.0+a`) json(r)
+		else json([] as Record[]))
+	assert registry.get(api, semver.parse("1.0.0+b")).signature?.bytes == r.signature?.bytes
+	assert registry.get(api,
+		semver.parse("1.0.0+a")) throws new ClientError(`${api} 1.0.0+a: the registry sent version 1.0.0+b`)
+	assert registry.get(api) throws new ClientError(`${api} has no versions in the registry`)
+	registry.close()
+}
+
+test "a record with an unknown field is refused, naming the field" {
+	const r = new Record(semver.parse("1.0.0"), Url.parse("https://x.org/1.tgz"), hash)
+	r.signature = key.sign(api, r)
+	const reply = encode([r]).slice(0, encode([r]).length - 2) + `,"os":["linux"]}]`
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	client.use((req, _) => new Response(Status.OK, if (req.url.host == "acme.com") `${key.pub}` else reply))
+	assert registry.get(api) throws new ClientError(`${api} 1.0.0: unknown field "os", perhaps from a newer Bober`)
+	registry.close()
+}
+
+test "publishing fails unless the registry answers with the record" {
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	const r = new Record(semver.parse("1.0.0"), Url.parse("https://x.org/1.tgz"), hash)
+	let reply = json([] as Record[])
+	client.use((req, _) => if (req.method == "POST") redirect("https://new.test/") else reply)
+	assert registry.publish(api, r, key) throws new ClientError(`${packages}: reply: syntax error at 0`)
+	const other = new Record(semver.parse("2.0.0"), Url.parse("https://x.org/2.tgz"), hash)
+	other.signature = key.sign(api, other)
+	reply = json(other)
+	assert registry.publish(api, r, key) throws new ClientError(`${api} 1.0.0: the registry did not confirm the record`)
+	registry.close()
+}
+
+test "a fetched record is published again without its time, also at a url ending in a slash" {
+	const r = new Record(semver.parse("1.0.0"), Url.parse("https://x.org/1.tgz"), hash)
+	r.publishedAt = new Instant(1)
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test/", client)
+	client.use((req, _) => {
+		assert req.url.toString() == packages
+		const sent = req.body.json[Record]()
+		assert sent.publishedAt == null
+		return json(sent)
+	})
+	registry.publish(api, r, key)
+	assert r.publishedAt?.ns == 1
+	registry.close()
+}
+
+test "a registry's error is shown, its control characters escaped, or else the status" {
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	let res = json(new Problem(`version "1.0.0": deleted`), Status.Gone)
+	client.use((req, _) => res)
+	assert registry.get(api) throws new ClientError(`${newest}: version "1.0.0": deleted`)
+	res = json(new Problem("\x1b[2Jgone"), Status.Gone)
+	assert registry.get(api) throws new ClientError(`${newest}: "\\u001b[2Jgone"`)
+	res = new Response(Status.Gone, `{"error":"deleted","code":1}`)
+	assert registry.get(api) throws new ClientError(`${newest}: deleted`)
+	for (const body of ["<html>", "{}"]) {
+		res = new Response(Status.BadGateway, body)
+		assert registry.get(api) throws new ClientError(`${newest}: status 502`)
+	}
+	registry.close()
+}
+
+test "a key file too large to be one is not read" {
+	const r = new Record(semver.parse("1.2.0"), Url.parse("https://x.org/1.tgz"), hash)
+	r.signature = key.sign(api, r)
+	let keys = "\n"
+	while (keys.length <= 64 << 10) {
+		keys += keys
+	}
+	const client = new Client()
+	const registry = new RegistryClient("https://registry.test", client)
+	client.use((req, _) => if (req.url.host == "acme.com") new Response(Status.OK, keys) else json([r]))
+	assert registry.get(api) throws new ClientError(`${api} 1.2.0: signature: keys of @acme.com: https://acme.com/.well-known/bober.keys: read body: TooLarge`)
+	registry.close()
+}

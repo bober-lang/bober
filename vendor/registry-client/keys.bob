@@ -1,0 +1,162 @@
+//! ML-DSA-65 key files, record signatures and HTTPS namespace key discovery.
+
+import { PackageName } from "./package"
+import { Record, Signature } from "./protocol"
+import { CryptoError } from "std/crypto/error"
+import { sha256 } from "std/crypto/hash"
+import { mldsaPublicKey, mldsaSign, mldsaVerify } from "std/crypto/pq"
+import * as random from "std/crypto/random"
+import { Skip } from "std/encoding"
+import * as base64 from "std/encoding/base64"
+import { quoted } from "std/encoding/json"
+import { Client, Request, Status } from "std/http"
+import { enumerate } from "std/iter"
+import { split, trim } from "std/string"
+import { ParseError } from "std/types"
+
+// Key file tags and ML-DSA-65 sizes in bytes (FIPS 204).
+const keyType = "ml-dsa-65"
+const seedType = `${keyType}-seed`
+const publicKeySize = 1952
+const seedSize = 32
+
+// Download limit, enough for about 25 keys.
+const maxKeyFileSize: i64 = 64 << 10
+
+// Bind signatures to the registry protocol.
+const context = "bober-package"
+
+/// A publisher's signing key
+export class Signer @Redact {
+	readonly pub: PublicKey
+	private seed: string @Skip
+
+	/// Generate a fresh key unless the caller supplies a seed.
+	constructor(seed = random.bytes(seedSize)) throws CryptoError | IoError {
+		this.pub = new PublicKey(mldsaPublicKey(seed))
+		this.seed = seed
+	}
+
+	/// Read a seed exported by privateKey().
+	static parsePrivateKey(text: string): Signer throws CryptoError | IoError {
+		return new Signer(parseLine(text, seedType, seedSize, "private key"))
+	}
+
+	/// Sign the package name and record.
+	sign(name: PackageName, r: Record): Signature throws CryptoError | IoError {
+		return new Signature(mldsaSign(this.seed, r.signingBytes(name), context))
+	}
+
+	/// Export the secret seed in the private key file format.
+	privateKey(): string { return `${seedType} ${base64.encode(this.seed)}\n` }
+}
+
+export class PublicKey {
+	readonly bytes: string
+
+	private constructor(bytes: string) { this.bytes = bytes }
+
+	/// Parse "ml-dsa-65 <base64> [comment]".
+	static parse(line: string): PublicKey throws CryptoError {
+		return new PublicKey(parseLine(line, keyType, publicKeySize, "public key"))
+	}
+
+	verifies(name: PackageName, r: Record): bool throws CryptoError {
+		const signature = r.signature
+		return signature != null && mldsaVerify(this.bytes, r.signingBytes(name), signature.bytes, context)
+	}
+
+	/// Same format as ssh-keygen -l.
+	fingerprint(): string throws CryptoError { return `SHA256:${base64.encode(sha256(this.bytes), "std", "raw")}` }
+
+	toString(): string { return `${keyType} ${base64.encode(this.bytes)}` }
+}
+
+/// A namespace's keys could not be fetched or parsed.
+export class KeyError {
+	readonly domain: string
+	readonly reason: string
+
+	constructor(domain: string, reason: string) {
+		this.domain = domain
+		this.reason = reason
+	}
+
+	toString(): string { return `keys of @${this.domain}: ${this.reason}` }
+}
+
+/// A client which allows only HTTPS, also after redirects.
+export function httpsClient(): Client {
+	const client = new Client()
+	client.maxRedirects = 3
+	client.use((req, next) => {
+		if (req.url.scheme != "https") {
+			throw new IoError("Unsupported", req.method, `${req.url.origin()}: not https`)
+		}
+		return next(req)
+	})
+	return client
+}
+
+/// Fetch the namespace's keys and return the one that signed the record.
+export function verify(client: Client, name: PackageName, r: Record): PublicKey throws KeyError | CryptoError {
+	if (r.signature == null) {
+		throw new CryptoError("missing")
+	}
+	const keys = lookup(client, name.domain)
+	if (keys.length == 0) {
+		throw new CryptoError(`no keys in ${source(name.domain)}`)
+	}
+	for (const key of keys) {
+		if (key.verifies(name, r)) {
+			return key
+		}
+	}
+	throw new CryptoError(`by none of the keys at ${source(name.domain)}`)
+}
+
+function parseLine(line: string, kind: string, size: i32, what: string): string throws CryptoError {
+	const f = split(trim(line), " ")
+	if (f[0] != kind) {
+		// The line may be a secret, so it is not shown.
+		throw new CryptoError(`${what}: does not start with ${quoted(kind)}`)
+	}
+	let key = ""
+	try {
+		key = base64.decode(f.at(1) ?? "")
+	} catch (e: ParseError) {
+		throw new CryptoError(`${what}: not base64: ${e}`)
+	}
+	if (key.length != size) {
+		throw new CryptoError(`${what}: ${key.length} bytes, not ${size}`)
+	}
+	return key
+}
+
+function lookup(client: Client, domain: string): PublicKey[] throws KeyError {
+	const url = source(domain)
+	let text = ""
+	try {
+		const res = client.send(new Request("GET", url))
+		if (res.status != Status.OK) {
+			res.close()
+			throw new KeyError(domain, `${url}: status ${res.status}`)
+		}
+		text = res.body.text(maxKeyFileSize)
+	} catch (e: IoError | ParseError) {
+		throw new KeyError(domain, `${url}: ${e}`)
+	}
+	const keys: PublicKey[] = []
+	for (const [n, line] of enumerate(split(text, "\n"), 1)) {
+		try {
+			if (split(trim(line), " ")[0] == keyType) {
+				keys.push(PublicKey.parse(line))
+			}
+		} catch (e: CryptoError) {
+			throw new KeyError(domain, `${url}:${n}: ${e}`)
+		}
+	}
+	return keys
+}
+
+export function source(domain: string): string { return `https://${domain}/.well-known/bober.keys` }
