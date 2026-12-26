@@ -167,6 +167,8 @@ bober pkg keygen
 bober pkg publish 1.2.0 https://github.com/acme/json/archive/refs/tags/v1.2.0.tar.gz
 ```
 
+`publish` signs with the private key in `~/.config/bober/key`, or in the file `-key` names. In CI, set `BOBER_KEY` to the content of that file instead, from a secret.
+
 ## Install
 
 Prebuilt binaries are available for Linux x86-64, Linux arm64, and macOS arm64:

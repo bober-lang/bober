@@ -14,6 +14,7 @@ bad pkg add @acme.com/api
 bad pkg ls
 bad pkg keygen now
 export HOME="$PWD"
+unset BOBER_KEY
 bad pkg publish 1.2.0 https://acme.com/api.tgz 2>&1 | sed "s|$PWD|~|"
 "$bober" pkg keygen 2> told | cut -d ' ' -f 1
 sed "s|$PWD|~|" told
@@ -28,6 +29,12 @@ mkdir "_My App-" ./---
 (cd ./--- && "$bober" init < /dev/null && cat bober.pkg)
 (cd lib/.. && bad init @acme.com/Api)
 (unset HOME; BOBER_CACHE="$PWD" bad pkg publish 1.2.0 https://acme.com/api.tgz)
+echo "BOBER_KEY needs no file, comes before one, and is as if not set when empty"
+key=$(cat .config/bober/key)
+(unset HOME; BOBER_KEY="$key" BOBER_CACHE="$PWD" bad pkg publish 1.2.0 http://acme.com/api.tgz)
+BOBER_KEY="$key" bad pkg publish -key none 1.2.0 http://acme.com/api.tgz
+BOBER_KEY=secret bad pkg publish 1.2.0 http://acme.com/api.tgz
+BOBER_KEY= bad pkg publish 1.2.0 http://acme.com/api.tgz
 bad pkg publish 1.2.0 http://acme.com/api.tgz
 cd app/sub
 "$bober" pkg ls
