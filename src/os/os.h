@@ -28,6 +28,8 @@ int bober_os_protect(void *p, size_t size, bool read);
 int64_t bober_os_memory(void);
 /// Asks for huge pages at p, or for none, where the system can be asked.
 void bober_os_huge(void *p, size_t size, bool huge);
+/// Leaves the whole pages within the size bytes at p out of a core dump, where the system can be asked.
+void bober_os_undumped(void *p, size_t size);
 
 /// A queue of events, or -1.
 int bober_os_queue(void);

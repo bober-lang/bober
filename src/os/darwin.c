@@ -60,6 +60,8 @@ bool bober_os_denied(int sig, const siginfo_t *info) { return sig == SIGBUS; }
 
 int64_t bober_os_memory(void) { return physical(); }
 
+void bober_os_undumped(void *p, size_t size) {}  // it dumps no core by default
+
 void bober_os_huge(void *p, size_t size, bool huge) {}  // it pages the heap as it will
 
 const char *bober_os_debug_path(void) { return NULL; }

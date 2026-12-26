@@ -238,6 +238,18 @@ void bober_gc_start(void **at) {
   if (getenv("BOBER_GC_STATS")) atexit(stats);
 }
 
+/// Leaves what the heap never used of its address space, and of the cards and bits for it, out of a core dump: the
+/// kernel writes all 68 GiB, as zeros, to a program that takes dumps, as Ubuntu's apport, which takes minutes. Takes no
+/// lock, as the process may have crashed holding it.
+void bober_gc_undumped(void) {
+  if (!heap) return;
+  int64_t n = bober_heap_size, used = (int64_t)__atomic_load_n(&top, __ATOMIC_ACQUIRE) * PAGE;
+  bober_os_undumped(cards + (used >> CARD), CARDS - (used >> CARD));
+  bober_os_undumped(heap + used, n - used);
+  bober_os_undumped((char *)refs + used / 64, (n - used) / 64);
+  bober_os_undumped((char *)marks + used / 128, (n - used) / 128);
+}
+
 char *bober_lets_base(void) { return h_.lets; }
 
 int bober_frozen(void *p) {

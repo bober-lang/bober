@@ -175,6 +175,7 @@ static void crash(int sig, siginfo_t *info, void *c) {
   if (known) n += snprintf(line + n, sizeof line - n, " at address 0x%lx", (long)info->si_addr);
   n += snprintf(line + n, sizeof line - n, ", pc 0x%lx\n", (long)at.pc);
   tell(line, n);
+  bober_gc_undumped();
 
   Trace *trace = trace_interrupted(at);
   if (trace) {

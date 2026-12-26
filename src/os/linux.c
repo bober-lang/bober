@@ -147,4 +147,9 @@ int64_t bober_os_memory(void) {
   return n > 0 && n < least ? n : least;
 }
 
+void bober_os_undumped(void *p, size_t size) {
+  uintptr_t page = sysconf(_SC_PAGESIZE), from = ((uintptr_t)p + page - 1) & -page, to = ((uintptr_t)p + size) & -page;
+  if (from < to) madvise((void *)from, to - from, MADV_DONTDUMP);
+}
+
 void bober_os_huge(void *p, size_t size, bool huge) { madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE); }

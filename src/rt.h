@@ -28,6 +28,8 @@ void bober_unallocated(int64_t n);
 void *bober_strbuf(int64_t n);
 /// 1 if p points into a frozen page (read-only const data shared by all isolates), else 0.
 int bober_frozen(void *p);
+/// Leaves the heap's address space never used out of a core dump; for a crash.
+void bober_gc_undumped(void);
 /// The base address of this isolate's top-level let variables.
 char *bober_lets_base(void);
 /// Freezes everything reachable from top-level consts into read-only pages and starts the primary isolate's heap.
