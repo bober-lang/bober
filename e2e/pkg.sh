@@ -28,6 +28,9 @@ mkdir "_My App-" ./---
 (cd "_My App-" && "$bober" init < /dev/null && cat bober.pkg)
 (cd ./--- && "$bober" init < /dev/null && cat bober.pkg)
 (cd lib/.. && bad init @acme.com/Api)
+mkdir unnamed
+echo '{}' > unnamed/bober.pkg
+(cd unnamed && bad pkg ls)
 (unset HOME; BOBER_CACHE="$PWD" bad pkg publish 1.2.0 https://acme.com/api.tgz)
 echo "BOBER_KEY needs no file, comes before one, and is as if not set when empty"
 key=$(cat .config/bober/key)
