@@ -30,6 +30,10 @@ int bober_lldb_dap(int n, const char **args);
 LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
 	LLVMCodeGenOptLevel level);
 
+/// Gives each invoke of m a normal and an unwind block of its own, without phis, as rewrite-statepoints-for-gc does, but
+/// before anything is put at the end of the blocks a phi's values come from: that is then after the call, not before.
+void bober_edges(LLVMModuleRef m);
+
 /// Has each call of the functions of m of LLVM's statepoint-example GC record where the refs live across it are, and
 /// reload them after it (rewrite-statepoints-for-gc, on m as sroa leaves it): only starts of objects, a ref into one
 /// made anew past the call of the object's and its offset. Each variable's debug location follows its ref past the

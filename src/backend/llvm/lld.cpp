@@ -29,6 +29,7 @@
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Support/raw_ostream.h"
@@ -553,6 +554,25 @@ void relocated(Function &f) {
 	}
 }
 } // namespace
+
+void bober_edges(LLVMModuleRef m) {
+	std::vector<InvokeInst *> invokes;
+	for (Function &f : *unwrap(m)) {
+		for (BasicBlock &b : f) {
+			if (auto *i = dyn_cast<InvokeInst>(b.getTerminator())) {
+				invokes.push_back(i);
+			}
+		}
+	}
+	for (InvokeInst *i : invokes) {
+		for (unsigned k = 0; k < i->getNumSuccessors(); k++) {
+			if (!i->getSuccessor(k)->getUniquePredecessor()) {
+				SplitBlockPredecessors(i->getSuccessor(k), {i->getParent()}, "");
+			}
+			FoldSingleEntryPHINodes(i->getSuccessor(k));
+		}
+	}
+}
 
 LLVMErrorRef bober_statepoints(LLVMModuleRef m, LLVMTargetMachineRef tm) {
 	LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();

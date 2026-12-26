@@ -58,6 +58,60 @@ function main() {
 }
 X
 "$bober" run -release held.bob
+# A struct held over calls in two branches whose same ends LLVM makes one, so that where they join it is each call's as
+# moved, not as it was before.
+cat > join.bob <<'X'
+import { GC } from "std/runtime"
+
+/// Held by value.
+class Site {
+	readonly url: string
+	private n = 7
+
+	constructor(url: string) { this.url = url }
+
+	/// Collects, and writes over where url was.
+	add(s: string): string throws IoError {
+		if (s == "") {
+			throw new IoError("Protocol", "add", s)
+		}
+		GC.collect()
+		let last = ""
+		for (const i of 0 ... 999999) {
+			last = `https://registry.example/results/${s}/${i}`
+		}
+		return last
+	}
+
+	publish(s: string, t: string): string throws IoError { return this.add(if (s.length > 9) s else t) }
+
+	close() { print(`${this.url} ${this.n}`) }
+}
+
+function run(args: string[]): bool throws IoError {
+	if (args.length == 2) {
+		const s = new Site(`https://registry.example/packages/${args[0]}`)
+		try {
+			print(s.add(args[1]))
+		} finally {
+			s.close()
+		}
+		return true
+	} else if (args.length == 3) {
+		const s = new Site(`https://registry.example/packages/${args[0]}`)
+		try {
+			print(s.publish(args[1], args[2]))
+		} finally {
+			s.close()
+		}
+		return true
+	}
+	return false
+}
+
+function main() throws IoError { print(`${run(["a", "add"])} ${run(["b", "publish", "it"])}`) }
+X
+"$bober" run -release join.bob
 # Buffers just over what shares a page: each is counted as the page it takes, and freeing one touches no more of its
 # page than it used, so that a program that lets go of them stays small.
 cat > big.bob <<'X'
