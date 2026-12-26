@@ -8,7 +8,7 @@ import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
 import * as hint from "../std/compiler/hint"
 import { readFile } from "../std/fs"
-import { join } from "../std/fs/path"
+import { dir, join, rel } from "../std/fs/path"
 import { max } from "../std/math"
 import { codePoint, quoted, split, trim, unquoted } from "../std/string"
 import * as decl from "./bc/decl"
@@ -114,6 +114,11 @@ function nameOf(t: Type): string | null {
 
 /// The names of the classes, interfaces and type params declared, as show writes them.
 let names = new HashMap[Type, string, ById]()
+/// Whether b names class or interface t, or the distinct type t stands for ([Type aliases]).
+function denotes(b: Binding, t: Type): bool {
+	return b.isType && (b.type == t || b.type?.alias == t) && b.params.length == (t.params ?? noTypes).length
+}
+
 /// What is known of each member of a class, interface or namespace beyond its type, by its id and about's key.
 let info = new HashMap[i32, HashMap[string, Member]]()
 /// How to fill in each class and interface declared that is not yet, by its id, how many are being filled in, and the
@@ -221,6 +226,8 @@ class Errors {
 	listed = false
 	/// Where a type it lists is added: after its list, or else its signature, in its module's source if checked from it.
 	end = -1
+	/// The type params in scope there, which hide what the module declares; none unless a language server asks.
+	params: Type[] = noTypes
 	/// The throws and calls in its body, and the sites calling it.
 	sites: Site[] = []
 	callers: Site[] = []
@@ -429,8 +436,14 @@ export function symbolOf(p: Node): string { return if (p.ref instanceof Binding)
 /// How a case label reads ([switch]).
 type Reading = "type" | "value" | "either"
 
-/// An edit to a module's source: what it does, and the text that replaces what the location spans.
-export type Fix = [string, Loc, string]
+/// An edit to a module's source: the text that replaces what the location spans.
+export type Edit = [Loc, string]
+
+/// A name to import: the path of its module, how the importer's import spells that, and the name.
+export type Import = { module: string, spec: string, name: string }
+
+/// What fixes an error in a module's source: what it does, its edits, and the imports those need.
+export type Fix = { title: string, edits: Edit[], imports: Import[] }
 
 /// The warnings a comment may expect ([Warnings]), by name.
 export type Lint = "deprecated" | "experimental" | "nondeterministic" | "unreachable" | "switch" | "errors"
@@ -448,7 +461,7 @@ export class TypeError {
 	/// Whether it is only a warning, which does not stop a build, and its name, if a comment may expect it.
 	warning: bool
 	lint: Lint | null
-	/// An edit that fixes it, if one is known.
+	/// What fixes it, if known, as a language server asks (handsOnFailed).
 	fix: Fix | null
 
 	constructor(path: string, loc: Loc, msg: string, warning: Lint | bool = false, fix: Fix | null = null) {
@@ -752,6 +765,40 @@ class Modules {
 		return normal(`${at}/${rest.join("/")}`)
 	}
 
+	/// The import into the module at importer of class or interface t, declared as name; null if its module does not
+	/// export it or importer cannot import that.
+	exporting(t: Type, name: string, importer: string): Import | null {
+		let module = this.linked.exporting(t)
+		for (const [path, m] of this.loaded) {
+			const b = m.exports.get(name) // of one linked, none until it is bound
+			module = if (b != null && (b.decl?.nominal == t || b.type?.alias == t)) path else module
+		}
+		const spec = if (module == null || builtin(module)) null else this.spec(importer, module)
+		return if (module == null || spec == null) null else ({ module: module, spec: spec, name })
+	}
+
+	/// How the module at importer imports the one at path (Modules.path): one in its directory by ./, one of std by
+	/// std/, another of its package relative to it, and one of another by that one's name; null if it cannot.
+	private spec(importer: string, path: string): string | null {
+		const at = path.slice(0, path.length - 4)
+		const near = rel(dir(importer), at)
+		let spec = if (near == null || startsWith(near, "../")) near else `./${near}`
+		const std = join(root, "std") + "/"
+		try {
+			const d = nearest(path, this.read)
+			if (dir(path) != dir(importer) && startsWith(at, std)) {
+				spec = "std/" + at.slice(std.length, at.length)
+			} else if (d != null && d != nearest(importer, this.read)) {
+				const name = load(d, this.read).name
+				const rest = rel(d, at)
+				spec = if (rest == split(name, "/")[1]) name else `${name}/${rest}`
+			}
+			return if (spec != null && this.path(importer, spec) == at) spec else null
+		} catch (e: CompileError) {
+			return null
+		}
+	}
+
 	/// The Bound of the module at importer, of the files read to locate what it imports, which it is checked anew after
 	/// they change.
 	private user(importer: string): Bound {
@@ -931,6 +978,13 @@ class Linked {
 		}
 		x.done = true
 		return if (builtin(path)) x.bound() else x
+	}
+
+	/// The path of the module linked that declares and exports class or interface t; null if none does.
+	exporting(t: Type): string | null {
+		const d = this.lift.nominals.get(t.id)
+		return if (d == null || (this.p.decls[d].mods & decl.Export) == 0) null
+			else this.p.modules[this.p.decls[d].module].path
 	}
 
 	private binding(d: i32): Binding {
@@ -1666,10 +1720,9 @@ class Checker {
 						continue
 					}
 					if (add(known, t)) {
-						const list = `${if (e.types.length == 0) " throws " else " | "}${show(t)}`
-						const fix: Fix | null = if (e.end < 0) null else [`List ${show(t)}`, Loc.at(e.end, 0), list]
 						this.report(s.at,
-							`\`${show(t)}\` is not caught here; catch it or list it in the function's \`throws\``, "errors", fix)
+							`\`${show(t)}\` is not caught here; catch it or list it in the function's \`throws\``,
+							"errors", if (handsOnFailed && e.end >= 0) this.adding(t, e) else null)
 					}
 				}
 			}
@@ -1677,6 +1730,57 @@ class Checker {
 		for (const e of this.throwing) {
 			e.listed = true
 		}
+	}
+
+	/// The fix that adds t to the errors e lists, each class in it by its name here, or else by its own, imported; null
+	/// if neither can be, as the name is taken here, also by a type param, or not exported.
+	private adding(t: Type, e: Errors): Fix | null {
+		const imports: Import[] = []
+		let known = true
+		const text = t.toString(c => {
+			const name = nameOf(c)
+			if (name == null || c.kind == "param") {
+				return name
+			}
+			const here = this.nameHere(c, name)
+			if (e.params.some(p => nameOf(p) == split(here ?? name, ".")[0])) {
+				known = false
+			} else if (here == null) {
+				const found = if (this.find(name) == null) this.modules.exporting(c, name, this.m.path) else null
+				const same = imports.find(i => i.name == name)
+				if (found == null || same != null && same.module != found.module) {
+					known = false
+				} else if (same == null) {
+					imports.push(found)
+				}
+			}
+			return here ?? name
+		})
+		if (!known) {
+			return null
+		}
+		const list: Edit = [Loc.at(e.end, 0), (if (e.types.length == 0) " throws " else " | ") + text]
+		return { title: `List ${text}`, edits: [list], imports }
+	}
+
+	/// How this module names class or interface t, declared as name: so, or by the name it imports or declares it as,
+	/// or as a namespace's export; null if it has none for it.
+	private nameHere(t: Type, name: string): string | null {
+		const own = this.find(name)
+		if (own != null && denotes(own, t)) {
+			return name
+		}
+		for (const [n, b] of this.top) {
+			if (denotes(b, t)) {
+				return n
+			}
+			for (const [x, y] of b.exports ?? new HashMap[string, Binding]()) {
+				if (denotes(y, t)) {
+					return `${n}.${x}`
+				}
+			}
+		}
+		return null
 	}
 
 	private prepareErrors(source: Errors) {
@@ -2635,6 +2739,7 @@ class Checker {
 		const ann = after(n, ":")
 		if (errors != null) {
 			errors.end = stop(listed ?? ann ?? params)
+			errors.params = if (handsOnFailed) [...(this.host?.params ?? noTypes), ...ps] else noTypes
 		}
 		const body = bodyOf(n)
 		this.arrayRest(params)
@@ -5500,7 +5605,7 @@ class Checker {
 				else "may be null; check for null first, or read it with `?.`"}`)
 		} else if (n.kind == "postfix" && !o.hasNull()) {
 			this.report(n.t.loc, `\`${this.source(a)}\` is never null, so \`!\` does nothing`, "redundant",
-				["Remove !", n.t.loc, ""])
+				{ title: "Remove !", edits: [[n.t.loc, ""]], imports: [] })
 		}
 		const t = switch (n.kind) {
 			case "postfix": this.concrete(a, o.nonNull())

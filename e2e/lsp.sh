@@ -1,0 +1,31 @@
+# The language server's fix that lists an error imports it as its package may: from a dependency by that one's name,
+# from another directory of its own by a relative path.
+mkdir -p app/sub lib/in
+echo '{ "name": "@local/lib" }' > lib/bober.pkg
+echo '{ "name": "@local/app", "deps": { "@local/lib": "../lib" } }' > app/bober.pkg
+echo 'export class Deep {}' > lib/in/deep.bob
+cat > lib/lib.bob <<'X'
+import { Deep } from "./in/deep"
+export class Top {}
+export function deep() throws Deep { throw new Deep() }
+export function top() throws Top { throw new Top() }
+X
+echo 'export class Up {}' > app/up.bob
+cat > app/near.bob <<'X'
+import { Up } from "./up"
+export function up() throws Up { throw new Up() }
+X
+send() { printf 'Content-Length: %d\r\n\r\n%s' ${#1} "$1"; }
+for f in deep top up; do
+	from=@local/lib
+	[ $f = up ] && from=../near
+	uri="file://$PWD/app/sub/$f.bob"
+	at='{"line":1,"character":0},"end":{"line":1,"character":40}'
+	{
+		send '{"id":0,"method":"initialize","params":{"capabilities":{}}}'
+		send '{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","text":"import { '$f' } from \"'$from'\"\nexport function f() { '$f'() }"}}}'
+		send '{"id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"'"$uri"'"},"range":{"start":'"$at"'}}}'
+		send '{"id":2,"method":"shutdown"}'
+		send '{"method":"exit"}'
+	} | "$bober" lsp | tr '\r' '\n' | grep -oE '"title":"List [A-Z][a-z]*"|"newText":"([^"\\]|\\.)*"'
+done
