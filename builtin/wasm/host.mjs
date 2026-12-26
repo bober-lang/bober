@@ -72,7 +72,13 @@ const failure = e => {
 	const box = !js && e instanceof WebAssembly.Exception && e.is(ex.bober) ? e.getArg(ex.bober, 0) : e
 	if (sites.has(box)) {
 		const [show, ...site] = sites.get(box)
-		return trapped(`uncaught throw: ${str(show(box))}`, ...site)
+		let shown = "<error displaying thrown value>"
+		try {
+			shown = str(show(box))
+		} catch (nested) {
+			if (nested instanceof Trap) return nested.message
+		}
+		return trapped(`uncaught throw: ${shown}`, ...site)
 	}
 	// Of the engine: a stack overflow, else what checks bober's code does not make, as of a null.
 	if (e instanceof RangeError && /call stack/.test(e.message)) return trapped("stack overflow", null, -1)
