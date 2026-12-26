@@ -47,11 +47,12 @@ int bober_os_threads(void) {
 
 long bober_os_entropy(void *p, long n) { return arc4random_buf(p, n), 0; }
 
-uintptr_t bober_os_sp(void *c) {
+bober_at bober_os_at(void *c) {
+  ucontext_t *u = c;
 #if defined(__aarch64__)
-  return ((ucontext_t *)c)->uc_mcontext->__ss.__sp;
+  return (bober_at){u->uc_mcontext->__ss.__pc, u->uc_mcontext->__ss.__sp, u->uc_mcontext->__ss.__fp, u->uc_mcontext->__ss.__lr};
 #else
-  return ((ucontext_t *)c)->uc_mcontext->__ss.__rsp;
+  return (bober_at){u->uc_mcontext->__ss.__rip, u->uc_mcontext->__ss.__rsp, u->uc_mcontext->__ss.__rbp, 0};
 #endif
 }
 

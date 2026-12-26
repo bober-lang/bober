@@ -1,0 +1,50 @@
+# A crash in C says where, and then the trace of what called it, though the C library has no unwind tables; its address
+# is a multiple of 16, as strlen may read from one before.
+told() { ("$bober" "$@" 2>&1 || echo "exit $?") 2>&1 | grep -v 'Segmentation fault' | sed 's/pc 0x[1-9a-f][0-9a-f]*/pc …/'; }
+cat > crash.bob <<'X'
+import { args } from "std/process"
+import { sleep } from "std/time"
+import { strlen } from "string.h"
+
+function length(): u64 {
+	sleep(1)
+	return strlen(32)
+}
+
+function main() {
+	print("before")
+	switch (args()[0]) {
+		case "main": length()
+		case "fiber": await async length()
+		case "isolate": await spawn length()
+		case "isolates": {
+			const all = [1, 2, 3, 4].map(_ => spawn length())
+			for (const a of all) { await a }
+		}
+	}
+}
+X
+for how in main fiber isolate isolates; do
+	told run -O1 crash.bob $how
+	told run -O2 crash.bob $how
+done
+# A C function that makes a frame but, -release, has no unwind table is passed once; macOS's -release trace is of addresses.
+echo 'int plain(void) { return *(volatile int *)64; }' > plain.c
+cat > plain.bob <<'X'
+import { plain } from "./plain.c"
+
+function main() { print(`${plain()}`) }
+X
+level=-release
+[ "$(uname)" = Darwin ] && level=-O2
+told run $level plain.bob
+# A call of no code, from C inlined.
+echo 'static inline int call(long p) { return ((int (*)(void))p)() + 1; }' > call.h
+cat > call.bob <<'X'
+import { call } from "./call.h"
+
+function main() { call(0) }
+X
+told run -O1 call.bob
+printf 'import { strlen } from "string.h"\n\ntest "crashes" { strlen(32) }\n' > crash.test.bob
+told test crash.test.bob

@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -128,17 +129,73 @@ _Noreturn void bober_trap_errno(const char *what) {
 
 _Noreturn static void failed(const char *what) { bober_trap_errno(what); }
 
-/// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
-/// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
-/// would have without.
 /// Gives fault a stack of its own, as the faulting one is full, anew in a forked child, which macOS gives none.
 static void altStack(void) {
   static char alt[1 << 16];
   sigaltstack(&(stack_t){.ss_sp = alt, .ss_size = sizeof alt}, 0);
 }
 
+static volatile sig_atomic_t crashed;  // the signal crash tells of
+static pthread_t crasher;              // the thread that crash runs on, once one does
+
+/// Ends the process as the crash would have, once telling of it takes too long: on whichever thread the alarm came to.
+static void crash_late(int sig) {
+  sigset_t set;
+  sigemptyset(&set), sigaddset(&set, crashed);
+  signal(crashed, SIG_DFL), pthread_sigmask(SIG_UNBLOCK, &set, 0);
+  raise(crashed);
+}
+
+/// Writes the n bytes at p to where the errors go, on this thread: put may have another write them, and the fiber wait.
+static void tell(const char *p, size_t n) {
+  for (ssize_t w; n > 0;) {
+    if ((w = write(saved[1], p, n)) > 0) p += w, n -= w;
+    else if (w < 0 && errno == EAGAIN) poll(&(struct pollfd){saved[1], POLLOUT}, 1, -1);
+    else if (w == 0 || errno != EINTR) return;
+  }
+}
+
+/// Tells of a fault that is a bug of the compiler, the run time or C code: first what the kernel said, which takes no
+/// memory or lock; then the trace, as of a trap, which does, and so may fault or wait forever if the fault left them
+/// broken or held. The process then ends by sig all the same, where it faulted: at a second fault of this thread, or
+/// after 5 s. Any other thread that faults meanwhile waits for that (fault).
+static void crash(int sig, siginfo_t *info, void *c) {
+  crashed = sig;
+  sigset_t set, old;
+  sigemptyset(&set), sigaddset(&set, SIGALRM), sigaddset(&set, SIGSEGV), sigaddset(&set, SIGBUS);
+  signal(SIGALRM, crash_late), pthread_sigmask(SIG_UNBLOCK, &set, &old), alarm(5);
+  bober_at at = bober_os_at(c);
+  bool known = info->si_code > 0 && info->si_code != SI_USER;  // else a process sent it, and there is no address
+#ifdef SI_KERNEL
+  known = known && info->si_code != SI_KERNEL;  // as x86-64 has of an address no pointer can be
+#endif
+  const char *name = sig == SIGSEGV ? "SIGSEGV" : "SIGBUS";
+  char line[128];
+  int n = snprintf(line, sizeof line, "crash: %s", name);
+  if (known) n += snprintf(line + n, sizeof line - n, " at address 0x%lx", (long)info->si_addr);
+  n += snprintf(line + n, sizeof line - n, ", pc 0x%lx\n", (long)at.pc);
+  tell(line, n);
+
+  Trace *trace = trace_interrupted(at);
+  if (trace) {
+    format_trace(trace, 0, name, msg, sizeof msg - 1);
+    if (strchr(msg, '\n')) strcat(msg, "\n"), tell(msg, strlen(msg));
+  }
+  pthread_sigmask(SIG_SETMASK, &old, 0);  // sig again waits for fault to return, so that a core dump is of the fault
+}
+
+/// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
+/// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
+/// would have without, once crash told of it.
 static void fault(int sig, siginfo_t *info, void *c) {
-  uintptr_t sp = bober_os_sp(c), at = (uintptr_t)info->si_addr;
+  pthread_t by = __atomic_load_n(&crasher, __ATOMIC_ACQUIRE);
+  if (by && !pthread_equal(by, pthread_self()))
+    for (;;) pause();
+  if (by) {  // telling of the crash faulted
+    signal(sig, SIG_DFL), raise(sig);
+    return;
+  }
+  uintptr_t sp = bober_os_at(c).sp, at = (uintptr_t)info->si_addr;
   bool overflow = at - sp + (1 << 16) < 1 << 17;  // within a frame of sp
   if (bober_frozen((void *)at) || bober_os_denied(sig, info) && !overflow) {  // a T[n] const's elements are read-only data
     const char *what = "trap: cannot change the data of a top-level `const`; it is read-only";
@@ -148,6 +205,9 @@ static void fault(int sig, siginfo_t *info, void *c) {
     put(saved[1], what, n), put(saved[1], "\n", 1), _exit(1);
   }
   if (overflow) put(saved[1], "trap: stack overflow\n", 21), _exit(1);
+  if (!__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    for (;;) pause();
+  crash(sig, info, c);
   signal(sig, SIG_DFL), raise(sig);
 }
 

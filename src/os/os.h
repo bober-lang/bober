@@ -64,8 +64,10 @@ const char *bober_os_exe(void);
 int bober_os_threads(void);
 /// Fills p's n bytes from the system's random source: 0, or -errno.
 long bober_os_entropy(void *p, long n);
-/// The stack pointer of the ucontext_t a signal handler is given.
-uintptr_t bober_os_sp(void *context);
+/// Where the ucontext_t a signal handler is given was: the instruction, the stack and frame pointers, and arm64's link
+/// register, 0 on x86-64.
+typedef struct { uintptr_t pc, sp, fp, lr; } bober_at;
+bober_at bober_os_at(void *context);
 /// Whether signal sig is of an access that its page, though there, does not allow, as a write to constants.
 bool bober_os_denied(int sig, const siginfo_t *info);
 

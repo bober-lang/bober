@@ -109,11 +109,12 @@ long bober_os_entropy(void *p, long n) {  // 256 bytes at a time, the most geten
   return 0;
 }
 
-uintptr_t bober_os_sp(void *c) {
+bober_at bober_os_at(void *c) {
+  ucontext_t *u = c;
 #if defined(__aarch64__)
-  return ((ucontext_t *)c)->uc_mcontext.sp;
+  return (bober_at){u->uc_mcontext.pc, u->uc_mcontext.sp, u->uc_mcontext.regs[29], u->uc_mcontext.regs[30]};
 #else
-  return ((ucontext_t *)c)->uc_mcontext.gregs[REG_RSP];
+  return (bober_at){u->uc_mcontext.gregs[REG_RIP], u->uc_mcontext.gregs[REG_RSP], u->uc_mcontext.gregs[REG_RBP], 0};
 #endif
 }
 

@@ -1,3 +1,4 @@
+#include <libunwind.h>
 #include <sys/mman.h>
 #include "os/os.h"
 
@@ -36,6 +37,51 @@ static Trace *capture_trace(uintptr_t boundary) {
     trace->boundary = boundary;
     _Unwind_Backtrace(trace_frame, trace);
   }
+  return trace;
+}
+
+/// The frames from at on, the first of the instruction there, the others of calls.
+static void trace_walk(Trace *trace, bober_at at) {
+  unw_context_t context;
+  unw_cursor_t cursor;
+  trace->count = 0;
+  if (unw_getcontext(&context) || unw_init_local(&cursor, &context)) return;
+  unw_set_reg(&cursor, UNW_REG_IP, at.pc);  // first, as it may move the stack pointer
+  unw_set_reg(&cursor, UNW_REG_SP, at.sp);
+#if defined(__aarch64__)
+  unw_set_reg(&cursor, UNW_AARCH64_FP, at.fp);
+  unw_set_reg(&cursor, UNW_AARCH64_LR, at.lr);
+#else
+  unw_set_reg(&cursor, UNW_X86_64_RBP, at.fp);
+#endif
+  do {
+    unw_word_t pc;
+    unw_proc_info_t info;
+    if (unw_get_reg(&cursor, UNW_REG_IP, &pc) || !pc) return;
+    if (trace->count == sizeof trace->frames / sizeof *trace->frames - 1) {
+      trace->truncated = true;
+      return;
+    }
+    trace->frames[trace->count] = (TraceFrame){.pc = trace->count ? pc - 1 : pc,
+                                               .start = unw_get_proc_info(&cursor, &info) ? 0 : info.start_ip};
+    trace->count++;
+  } while (unw_step(&cursor) > 0);
+}
+
+/// Of what a signal interrupted at at. No unwind table is of most of the C library's code, nor of no code, once called:
+/// then from where that returns to, the call being before it, by the frame pointer if on arm64 it shows that it made a
+/// frame, else as if it made none, else by the frame pointer. Only one such function is passed: of a crash in one that
+/// another called, as in printf's, or called back by one, as by qsort, the trace ends there, and is empty if at once.
+static Trace *trace_interrupted(bober_at at) {
+  Trace *trace = calloc(1, sizeof *trace);
+  if (!trace) return 0;
+  trace_walk(trace, at);
+  if (trace->count >= 2) return trace;
+  uintptr_t *top = (uintptr_t *)at.sp, *frame = (uintptr_t *)at.fp;
+  bool framed = at.fp - at.sp < 1 << 20 && at.fp % sizeof *frame == 0;  // else the register may hold anything
+  if (!at.lr) trace_walk(trace, (bober_at){*top - 1, at.sp + sizeof *top, at.fp, 0});
+  else if (!framed || frame[1] != at.lr) trace_walk(trace, (bober_at){at.lr - 1, at.sp, at.fp, 0});
+  if (trace->count < 2 && framed) trace_walk(trace, (bober_at){frame[1] - 1, at.fp + 2 * sizeof *frame, frame[0], 0});
   return trace;
 }
 
