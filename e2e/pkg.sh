@@ -14,10 +14,10 @@ bad pkg add @acme.com/api
 bad pkg ls
 bad pkg keygen now
 export HOME="$PWD"
-bad pkg publish 1.2.0 https://acme.com/api.tgz | sed "s|$PWD|~|"
+bad pkg publish 1.2.0 https://acme.com/api.tgz 2>&1 | sed "s|$PWD|~|"
 "$bober" pkg keygen 2> told | cut -d ' ' -f 1
 sed "s|$PWD|~|" told
-"$bober" pkg keygen | sed "s|$PWD|~|"
+"$bober" pkg keygen 2>&1 | sed "s|$PWD|~|"
 bad pkg publish 1.2 https://acme.com/api.tgz
 mkdir -p app/sub lib api
 echo '{"name": "@local/app", "deps": {"@acme.com/api": "../api"}}' > app/bober.pkg
