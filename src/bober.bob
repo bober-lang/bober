@@ -15,7 +15,7 @@ import { endsWith, indexOf, lastIndexOf, sort, sortBy, startsWith, unique } from
 import { fromCString } from "../std/c"
 import * as base64 from "../std/encoding/base64"
 import { Reader, Writer } from "../std/encoding/binary"
-import { Keys, decode as decodeJson, encode, quoted } from "../std/encoding/json"
+import { EncodeError, Keys, decode as decodeJson, encode, quoted } from "../std/encoding/json"
 import * as yaml from "../std/encoding/yaml"
 import * as optarg from "../std/encoding/optarg"
 import { appendFile, chmod, exists, found, glob, mapFile, mkdirAll, open, readDir, readFile, remove, removeAll, rename,
@@ -370,7 +370,7 @@ export const machine = if (arch == "arm64") arm64 else x64
 export const format = if (target.format == "macho") macho else elf
 
 /// Links a standalone program. Keep PCs of identical code with different DWARF locations distinct.
-export function ld(args: string[], out: string) {
+export function ld(args: string[], out: string) throws CompileError {
 	if (link(sysroot, [...args, ...target.program(out)], out) != 0) {
 		throw new CompileError(`cannot link ${out}`)
 	}
@@ -496,7 +496,24 @@ function begun(argv: string[]): Command | null {
 }
 
 function main(): u8 {
-	const argv = args()
+	try {
+		return start(args()) as u8
+	} catch (e: CompileError | IoError | ParseError) {
+		if (e instanceof ParseError) {
+			// of a code the image holds, read once asked (Decl.code)
+			complain(`bober: the build cache ${dir}/image.so was damaged and is now removed; run the command again`)
+			try {
+				remove(`${dir}/image.so`)
+			} catch (e: IoError) {}
+			return 1
+		}
+		complain(e.toString())
+		return 1
+	}
+}
+
+/// Does what argv, bober's arguments, ask, as command does; 2 if they ask nothing bober knows.
+function start(argv: string[]): i32 {
 	let f = new Flags()
 	try {
 		f = flags(argv)
@@ -562,12 +579,7 @@ function main(): u8 {
 				}
 				if (packaged()) {
 					setenv("BOBER_TARGET", wanted, 1) // whose C processes of bober compile
-					try {
-						files = rooted(foreignRoot(pkg, wanted)) // as this starts over where bober was started
-					} catch (e: CompileError | IoError) {
-						complain(e.toString())
-						return 1
-					}
+					files = rooted(foreignRoot(pkg, wanted)) // as this starts over where bober was started
 				}
 			}
 		}
@@ -595,35 +607,31 @@ function main(): u8 {
 		deflation = if (c.compile.release) 9 else 1
 	}
 	notice()
+	const mllvm = if (c instanceof Builds) c.compile.mllvm else []
+	options(mllvm)
+	reconciles = true
+	if (here != null
+		&& (c instanceof Run
+			|| c instanceof Install
+			|| c instanceof Test
+			|| c instanceof Build
+			|| c instanceof Check
+			|| c instanceof Dbg)) {
+		load(".") // home's, as the bober it needs
+	}
+	const status = command(c)
+	if (mllvm.length > 0) {
+		shutdown()
+	}
+	return status
+}
+
+/// v as JSON, of what bober keeps or tells, none of it a float.
+function json[T](v: T): string {
 	try {
-		const mllvm = if (c instanceof Builds) c.compile.mllvm else []
-		options(mllvm)
-		reconciles = true
-		if (here != null
-			&& (c instanceof Run
-				|| c instanceof Install
-				|| c instanceof Test
-				|| c instanceof Build
-				|| c instanceof Check
-				|| c instanceof Dbg)) {
-			load(".") // home's, as the bober it needs
-		}
-		const status = command(c)
-		if (mllvm.length > 0) {
-			shutdown()
-		}
-		return status as u8
-	} catch (e: CompileError | IoError | ParseError) {
-		if (e instanceof ParseError) {
-			// of a code the image holds, read once asked (Decl.code)
-			complain(`bober: the build cache ${dir}/image.so was damaged and is now removed; run the command again`)
-			try {
-				remove(`${dir}/image.so`)
-			} catch (e: IoError) {}
-			return 1
-		}
-		complain(e.toString())
-		return 1
+		return encode(v)
+	} catch (e: EncodeError) {
+		throw bug(e.toString())
 	}
 }
 
@@ -780,7 +788,7 @@ function command(c: Command): i32 {
 				chdir(here ?? ".")
 				if (c.launch) {
 					const env: string[] = []
-					print(encode({ program: argv[0], args: argv.slice(1, argv.length), cwd: rooted("."), env: env }))
+					print(json({ program: argv[0], args: argv.slice(1, argv.length), cwd: rooted("."), env: env }))
 					return 0
 				}
 				// The embedded driver sets up the program directly for dbg, leaving lldb's own CLI alone.
@@ -1055,7 +1063,7 @@ class TestCache {
 /// report, the JSON object src/rt.c prints, ended by the exit status if a crash cut it off, or else what failed as a
 /// JSON string.
 export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
-	names = new HashMap[string, Set[string]](), explain = false): (() => [i32, string])[] {
+	names = new HashMap[string, Set[string]](), explain = false): (() => [i32, string])[] throws IoError | ParseError {
 	const code = if (f.wasm || f.js) "" else [`${compilerId()}`, ...f.headers.I, "--", ...args].map(quoted).join(" ")
 	const held = mains.map(main => hold(main, code, names.get(main), explain))
 	const command = together(held.filter(h => h instanceof Held).map(h => (h as Held).main), f)
@@ -1189,15 +1197,18 @@ function hold(main: string, code: string, selected: Set[string] | null, explain:
 	}
 }
 
+/// Builds main, one of those it is of, and returns the command that runs it, as build does.
+type Builder = (main: string) => string[] throws CompileError | IoError | ParseError
+
 /// What builds the tests of each of mains as f says: natively of a package's at once, one program, but those of one
 /// that fails to compile, each alone.
-function together(mains: string[], f: Compile): (main: string) => string[] throws CompileError {
-	const commands = new HashMap[string, (main: string) => string[] throws CompileError]()
+function together(mains: string[], f: Compile): Builder {
+	const commands = new HashMap[string, Builder]()
 	return main => {
 		if (!commands.has(main)) {
 			const w = world(main)
 			const g = if (f.wasm || f.js || f.release) [main] else mains.filter(x => x == main || w.includes(normal(x)))
-			let c: (x: string) => string[] throws CompileError = x => build(x, true, f, true)
+			let c: Builder = x => build(x, true, f, true)
 			if (g.length > 1) {
 				try {
 					c = programs(g, true, f, true)
@@ -1272,7 +1283,7 @@ function tested(p: process.Process | null, h: Held, code: string, files: string[
 		// The report, which a crash cuts off after the key of the test it was in, then the files each test read, and
 		// those the initialization read.
 		const text = if (p == null) passedReport(h.selected?.values().toArray() ?? tests.map(t => t[0]))
-				+ `\n{}\n${encode(h.kept!.init)}`
+				+ `\n{}\n${json(h.kept!.init)}`
 			else trim(readFile(out))
 		const nl = indexOf(text, "\n")
 		const report = if (nl < 0) text else text.slice(0, nl)
@@ -1322,7 +1333,7 @@ function tested(p: process.Process | null, h: Held, code: string, files: string[
 						}
 					}
 					mkdirAll(`${dir}/kept`)
-					save(`${dir}/kept/${flat(h.main)}`, encode(k))
+					save(`${dir}/kept/${flat(h.main)}`, json(k))
 				}
 				return [status, r]
 			} catch (e: ParseError) {}
@@ -1444,7 +1455,8 @@ function hasTests(path: string, names: TestNames): bool {
 /// build/<name>.test, is linked (executable). Returns the command that runs it, or its tests: the executable, or the
 /// launcher on the image's entry, named with the program's version, run by the C library's loader where it is the
 /// sysroot's, the image as image has it if pin. Throws the errors, or what failed, as a CompileError or IoError.
-export function build(main: string, tests: bool, f: Compile, pin: bool): string[] {
+export function build(main: string, tests: bool, f: Compile,
+	pin: bool): string[] throws CompileError | IoError | ParseError {
 	return if (f.wasm || f.js) toTarget(main, tests, f) else programs([main], tests, f, pin)(main)
 }
 
@@ -1525,7 +1537,7 @@ function streamSources(mains: string[]): HashMap[string, string] {
 /// what kept modules' units name, all are compiled again, as the Unkept thrown says; the image linked anew if fresh.
 export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 	stale: string[] = [], round = 0, fresh = false, sources: HashMap[string, string] | null = null):
-	(main: string) => string[] throws CompileError {
+	Builder throws CompileError | IoError | ParseError {
 	const streams = sources ?? streamSources(mains)
 	const [p, hashed, streamed] = monomorphized(mains, tests, f, streams, stale, round)
 	let s = streamed
@@ -1539,7 +1551,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		return objects!
 	}
 	let failed: CompileError | null = null
-	let instead: ((main: string) => string[] throws CompileError) | null = null
+	let instead: Builder | null = null
 	return main => {
 		if (instead != null) {
 			return instead(main)
@@ -1659,7 +1671,7 @@ type Stream = { mono: Mono, units: bool[] }
 /// as mono decided it again (same), as relink checks the others' in their turns, else all is read again whole; of
 /// modules kept, that none names what mono now decides otherwise (changed), nor is kept by its bytecode alone, else
 /// those are made anew. Throws Unkept for that.
-function settle(p: Program, mains: i32[], s: Stream) throws CompileError | Unkept {
+function settle(p: Program, mains: i32[], s: Stream) throws CompileError | Unkept | ParseError {
 	s.mono.finish()
 	if (p.need != null && p.modules.some(x => x.kept && !same(p, x))) {
 		throw new Unkept("the world read in part", [], false)
@@ -1694,7 +1706,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 		const others = if (f.O2 || f.Og) ["O1", "O2", "Og"].filter(by => by != maker(f)) else ["Og"]
 		const copying = copiesBy(l, held.get("") ?? [], p.world, others)
 		const defined = new Set[string]()
-		const tuned = encode(f.tuned)
+		const tuned = json(f.tuned)
 		for (const m of 0 ... p.modules.length - 1) {
 			const x = p.modules[m]
 			const spec = symbolPath(p, m)
@@ -2367,7 +2379,7 @@ function loweredFor(file: string): string {
 
 /// The object LLVM makes at -O2 of the module of unit, as writeUnit writes it, of the heuristics tuned, for the target
 /// (src/target.bob): another than the unit was lowered for only if it names no C (namesC).
-export function compileUnit(unit: string, tuned = new Tune(), verify = false): string {
+export function compileUnit(unit: string, tuned = new Tune(), verify = false): string throws CompileError | IoError {
 	try {
 		const read = readUnit(unit, compilerId())
 		if (read == null) {
@@ -2559,7 +2571,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 	// It is compiled as tuned; a release build's, <path>^R@..., as its program whole learns, as LLVM is
 	// told, and against builtin/ as it is: of those too.
 	let facts: Facts | null = if (c.release) learned(p, o, ms, c.Os) else new Facts()
-	const told = encode(c.tuned)
+	const told = json(c.tuned)
 		+ (if (c.release) `${p.compares}${facts!.names}${c.Os}${c.baseline}${c.mllvm}${ms.filter(m => builtin(p.modules[m].path)).map(m => abi(p, m))}`
 			else "")
 	const parts: string[] = []
@@ -2913,7 +2925,7 @@ function reconcileLater() {
 /// Has LLVM compile the units TPDE made of the modules r found unchanged, unless another does, under
 /// build/image.reconcile: of each, not kept, as -O2 keeps none of those (keep), the units whose TPDE's of the same
 /// version the image holds, each swapped in for that one (swap), unless the image is of another compiler by then.
-export function reconcile(r: Reconcile) {
+export function reconcile(r: Reconcile) throws CompileError | IoError | ParseError {
 	if (!exists(`${dir}/image.so`)) {
 		return
 	}
@@ -2978,7 +2990,7 @@ function heldNow(): string[] {
 function swap(xs: [string, Object][][], archives: string[], stubs: string[], sink: Sink): bool {
 	try {
 		return swapAll(xs, archives, stubs, sink)
-	} catch (e: Stale | CompileError) {
+	} catch (e: Stale | CompileError | Unkept) {
 		return xs.length == 1 || xs.every(x => swap([x], archives, stubs, sink))
 	}
 }
@@ -3024,7 +3036,7 @@ function swapAll(xs: [string, Object][][], archives: string[], stubs: string[], 
 
 /// Has the image l links be loaded with the C library and those of stubs, as the loader finds it, of the file that has its exports: its own
 /// name, or as Apple's text stub of it says; loaded, where the format may leave it out, if the image binds in it.
-export function libraries(l: Linker, stubs: string[]) {
+export function libraries(l: Linker, stubs: string[]) throws CompileError | IoError {
 	for (const f of [...target.shared.map(f => `${sysroot}/${f}`), ...stubs]) {
 		const bytes = mapFile(f)
 		const at = indexOf(bytes, "install-name:") + 13
@@ -3095,12 +3107,13 @@ function pinned(at: string, tmp: string): string {
 
 /// What emitting p's program of the modules ms whole, a release build's, learns, each made and dropped once for it;
 /// if small, for -Os.
-function learned(p: Program, o: Options, ms: i32[], small: bool): Facts throws CompileError {
+function learned(p: Program, o: Options, ms: i32[], small: bool): Facts throws CompileError | ParseError {
 	return learn(p, o, m => new LLVM(p.modules[m].sourcePath), ms, small)
 }
 
 /// Module m of p for LLVM to optimize and compile, as o says and facts (learned) say, of a release build.
-function releaseModule(p: Program, m: i32, o: Options, f: Compile, facts: Facts): LLVM throws CompileError {
+function releaseModule(p: Program, m: i32, o: Options, f: Compile,
+	facts: Facts): LLVM throws CompileError | ParseError {
 	const b = new LLVM(p.modules[m].sourcePath, 2, !f.baseline, f.Os, true)
 	emit(p, m, b, o, facts)
 	if (f.verify) {
@@ -3131,12 +3144,12 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 /// once none names it (Linker.add). With drop, free each compiled function body after emission.
 function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sink: Sink, defs: u64[], names: string[],
 	bodies: Bodies, copies: HashMap[string, i32], facts: Facts, lacks: (name: string) => bool,
-	drop = false): Object[] throws CompileError {
+	drop = false): Object[] throws CompileError | IoError | ParseError {
 	const by = maker(f)
 	const llvm = by != "O1"
 	const b: LLVM | Tpde = if (llvm) new LLVM(p.modules[m].sourcePath, if (by == "Og") 0 else 2)
 		else new Tpde(p.modules[m].path)
-	const version = hash(`${compilerId()}${encode(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
+	const version = hash(`${compilerId()}${json(f.tuned)}${names[0]}`) // names[0] of builtin/'s signatures
 	const spec = symbolPath(p, m)
 	// of each key, the unit's name, the marks it names and whether it is made
 	const named = new HashMap[string, [string, u64[], bool]]()
@@ -3583,7 +3596,7 @@ function pack(lib: string) {
 
 /// The run time's objects, src/rt.c's, src/gc.c's, src/fiber.c's and src/io.c's of bober's root, compiled by bobcc into
 /// out where older than their source or src/rt.h.
-export function runtime(out: string): string[] {
+export function runtime(out: string): string[] throws CompileError | IoError {
 	const objects: string[] = []
 	mkdirAll(out)
 	for (const c of runtimeSources) {
@@ -3618,7 +3631,7 @@ function network(out: string): string[] {
 
 /// LLDB needs the launcher as its target to see the image load. On Linux let the kernel start musl via PT_INTERP
 /// for dbg only, keeping the distributed launcher relocatable. On macOS the packaged launcher is hardened.
-export function launchCommand(debug: bool): string[] {
+export function launchCommand(debug: bool): string[] throws CompileError | IoError {
 	const loader = if (target.loader == "") "" else rooted(`${sysroot}/${target.loader}`)
 	if (debug) {
 		return [rooted(launcher(dir, loader))]
@@ -3685,7 +3698,7 @@ function archive(c: CLib, out: string, pkg: string, includes: string[]): string 
 				}
 			})
 			const tmp = `${deps}.${getpid()}`
-			save(tmp, encode([stampOf(o), reads] as Dependencies))
+			save(tmp, json([stampOf(o), reads] as Dependencies))
 			rename(tmp, deps)
 		}
 		objects.push(o)
@@ -3741,7 +3754,7 @@ function cmake(h: string) {
 		const tmp = `${sides}.${getpid()}` // its own, as another bober may be at it too
 		save(tmp, hashed.map(h => `${h[0]} ${h[1]} ${h[2]}\n`).join(""))
 		rename(tmp, sides) // whole, if at all
-		const entry = encode(src) + encode(c.cmake) + c.patches.map(x => readFile(x)).join("")
+		const entry = json(src) + json(c.cmake) + c.patches.map(x => readFile(x)).join("")
 			+ (if (c.toolchain == "") "" else readFile(c.toolchain)) + tools
 			+ before.map(b => `${b} ${hash(readFile(`${b}/stamp`))}\n`).join("")
 			+ hashed.map(h => `${h[0]} ${h[2]}\n`).join("")
