@@ -28,8 +28,11 @@ for how in main fiber isolate isolates; do
 	told run -O1 crash.bob $how
 	told run -O2 crash.bob $how
 done
-# A C function that makes a frame but, -release, has no unwind table is passed once; macOS's -release trace is of addresses.
-echo 'int plain(void) { return *(volatile int *)64; }' > plain.c
+# C functions that throw nothing have an unwind table too; macOS's -release trace is of addresses.
+cat > plain.c <<'X'
+__attribute__((noinline)) static int load(long p) { return *(volatile int *)p; }
+int plain(void) { return load(64) + 1; }
+X
 cat > plain.bob <<'X'
 import { plain } from "./plain.c"
 
