@@ -53,6 +53,10 @@ printf 'export function a(xs: i32[]): i32 { return xs.length as i32 }\n' > a.bob
 printf 'import { sum } from "./sum"\n\nexport function b(xs: i32[]): i32 { return sum(xs, x => x * 3) }\n' > b.bob
 printf 'import { sum } from "./sum"\n\nexport function a(xs: i32[]): i32 { return sum(xs, x => x) }\n' > a.bob
 "$bober" run -release -Os shared.bob
+# Nor does it link mimalloc, but C's malloc of the C library.
+"$bober" build -release -Os -o small shared.bob
+./small
+if grep -q mi_malloc small; then echo "-Os links mimalloc"; fi
 # It holds nothing the program does not reach, of Bober or C, though another program of the same modules does; and runs
 # the initializers that do something, also those of a module imported by one that holds nothing.
 cat > both.c <<'X'
