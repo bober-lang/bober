@@ -85,7 +85,7 @@ Use a blank line to group statements, declarations, fields, or comments. The for
 - `-Og` compiles with LLVM without optimizing, and keeps lines and local variables for a debugger. It wins over both.
 - `-release` compiles with LLVM, optimizes the most and leaves out the functions the program does not use. On x86-64 it needs a CPU with x86-64-v2, from about 2009 on; add `-baseline` to support older ones. Add `-Os` for a smaller program that runs slower: LLVM optimizes for size, a function that many modules use is compiled once rather than for each, and on Linux C's `malloc` is musl's rather than mimalloc, which is faster but bigger and holds more memory.
 
-`bober build -release main.bob` builds a program to ship without running it, as `build/main`, or as the file `-o` names. With no file it builds the package's `main.bob`.
+`bober build -release main.bob` builds a program to ship without running it, as `build/main`, or as the file `-o` names. With no file it builds the `main.bob` in the package's `src` directory.
 
 `bober run --help -v` lists all options.
 
@@ -185,6 +185,17 @@ function main() {
 bober pkg add @acme.com/json        # the newest version, or @acme.com/json@1.2.0, into bober.pkg
 bober pkg ls                        # the packages this one is built with
 ```
+
+`src` in `bober.pkg` is the directory a package's modules are imported from, by default the one `bober.pkg` is in. With this one, `@acme.com/json/lex` is `src/lex.bob`, `@acme.com/json` is `src/json.bob`, and `bober run @acme.com/json` runs `src/main.bob`:
+
+```json
+{
+    "name": "@acme.com/json",
+    "src": "src"
+}
+```
+
+Other packages cannot import files outside `src`, such as examples and tools; the package's own files import them by relative paths. All other paths in `bober.pkg` are relative to its own directory.
 
 To publish, make a key once and put the public line it prints at `https://acme.com/.well-known/bober.keys`. Then publish the url of an archive, such as a GitHub release, whose `bober.pkg` names the package:
 

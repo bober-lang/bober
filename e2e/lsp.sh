@@ -1,13 +1,16 @@
-# The language server's fix that lists an error imports it as its package may: from a dependency by that one's name,
-# from another directory of its own by a relative path.
-mkdir -p app/sub lib/in
-echo '{ "name": "@local/lib" }' > lib/bober.pkg
+# The language server's fix that lists an error imports it as its package may: from a dependency by that one's name
+# and its place in that one's src, not at all from outside that, from another directory of its own by a relative path.
+mkdir -p app/sub lib/src/in
+echo '{ "name": "@local/lib", "src": "src" }' > lib/bober.pkg
 echo '{ "name": "@local/app", "deps": { "@local/lib": "../lib" } }' > app/bober.pkg
-echo 'export class Deep {}' > lib/in/deep.bob
-cat > lib/lib.bob <<'X'
+echo 'export class Deep {}' > lib/src/in/deep.bob
+echo 'export class Hidden {}' > lib/hidden.bob
+cat > lib/src/lib.bob <<'X'
+import { Hidden } from "../hidden"
 import { Deep } from "./in/deep"
 export class Top {}
 export function deep() throws Deep { throw new Deep() }
+export function hidden() throws Hidden { throw new Hidden() }
 export function top() throws Top { throw new Top() }
 X
 echo 'export class Up {}' > app/up.bob
@@ -16,7 +19,7 @@ import { Up } from "./up"
 export function up() throws Up { throw new Up() }
 X
 send() { printf 'Content-Length: %d\r\n\r\n%s' ${#1} "$1"; }
-for f in deep top up; do
+for f in deep hidden top up; do
 	from=@local/lib
 	[ $f = up ] && from=../near
 	uri="file://$PWD/app/sub/$f.bob"
@@ -27,5 +30,5 @@ for f in deep top up; do
 		send '{"id":1,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"'"$uri"'"},"range":{"start":'"$at"'}}}'
 		send '{"id":2,"method":"shutdown"}'
 		send '{"method":"exit"}'
-	} | "$bober" lsp | tr '\r' '\n' | grep -oE '"title":"List [A-Z][a-z]*"|"newText":"([^"\\]|\\.)*"'
+	} | "$bober" lsp | tr '\r' '\n' | grep -oE '"title":"List [A-Z][a-z]*"|"newText":"([^"\\]|\\.)*"' || [ $f = hidden ]
 done
