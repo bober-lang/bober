@@ -457,7 +457,8 @@ void bober_start(int argc, char **argv, int32_t tested) {
     // Older drivers bound concurrent files but use a socket pool. Run one test at a time per file there.
     if (!j || sscanf(j, "locks %d %d", &jobs, &limit) != 2 || limit < 1) limit = pool(&jobs, j ? 1 : 0);
     take();
-    unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN");  // not for the programs tests run
+    // Not for the programs tests run.
+    unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN"), unsetenv("BOBER_TTY");
   } else bober_os_entropy(&seed, sizeof seed);
   signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
   altStack();
