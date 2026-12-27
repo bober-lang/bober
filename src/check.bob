@@ -4164,8 +4164,7 @@ class Checker {
 					return "either"
 				}
 				return if (this.isType(p)) "type" else "value"
-			case "member":
-				return if (this.namespace(p)?.exports?.get(this.text(ps[1].t))?.isType == true) "type" else "value"
+			case "member": return if (this.isType(p)) "type" else "value"
 			case "unary": switch (p.t.kind) {
 				case "typeof": return "type"
 				case "-": return if (isTok(ps[0], "int")) "either" else "value"
@@ -4815,8 +4814,18 @@ class Checker {
 		}
 	}
 
-	/// A string of one ASCII character where a `u8` or a distinct type of it is wanted is that character's code
-	/// ([Numbers and constants]).
+	/// The type of string literal t where want is a `u8`, a distinct type of it or literals of one, and t a character it
+	/// is the code of ([Numbers and constants]): that `u8`, or of literals, the code's; else null.
+	private character(t: Tok, want: Type | null): Type | null {
+		const ms = want?.nonNull().alternatives() ?? noTypes
+		const b = Type.union(ms.map(based))
+		const s = unquoted(this.text(t))
+		return if (erased(b) != U8 || !isChar(s, U8)) null
+			else if (ms.includes(b)) b
+			else Type.literal(`${codePoint(s, 0)[0]}`, b)
+	}
+
+	/// The type of token p where want is wanted, if a type is.
 	private atom(p: Node, want: Type | null): Type {
 		const t = p.t
 		switch (t.kind) {
@@ -4826,9 +4835,8 @@ class Checker {
 			case "string":
 				const w = want?.nonNull()
 				// where a string is wanted, no literal type is made for it ([Literal types])
-				return if (w != null && erased(w) == U8 && isChar(unquoted(this.text(t)), U8)) w
-					else if (w != null && String.fits(w)) String
-					else Type.literal(this.text(t), String)
+				return this.character(t, want)
+					?? (if (w != null && String.fits(w)) String else Type.literal(this.text(t), String))
 			case "template": return String
 			case "true", "false":
 				// Keep the constant for a literal or distinct bool, but infer ordinary booleans as bool.
@@ -5429,9 +5437,9 @@ class Checker {
 		return if (ls.every(l => plain(l) || this.constant(l) != null)) this.having(p, k => ls.map(l => {
 			// an integer as k's integer type has it
 			const int = bases(k).alternatives().find(m => m.isInt()) ?? I32
-			return if (isTok(l, "string")) Type.literal(this.text(l.t), String)
-				else if (plain(l)) Type.literal(this.text(l.t), Bool)
-				else Type.literal(this.constant(l)!, int)
+			const c = this.constant(l)
+			return if (c != null) Type.literal(c, int)
+				else Type.literal(this.text(l.t), if (isTok(l, "string")) String else Bool)
 		})) else null
 	}
 
@@ -5716,15 +5724,12 @@ class Checker {
 	/// What chain p of members, subscripts and `!` starts at: `this`, a top-level const or a top-level class's static
 	/// readonly field by name, else "".
 	private root(p: Node): string {
-		const space = this.namespace(p)
-		const name = if (space != null) p.parts![1] else p
-		const b = if (space != null) space.exports!.get(this.text(name.t))
-			else if (isTok(p, "ident")) this.find(this.text(p.t))
-			else null
-		const s = if (p.kind == "member" && space == null) standsFor(p.parts![0].type!) else null
+		const b = this.bound(p)
+		const s = if (p.kind == "member" && b == null) standsFor(p.parts![0].type!) else null
 		const k = if (s?.kind == "class" && s!.params == null) this.text(p.parts![1].t) else ""
 		const a = if (k == "") null else about(declarer(s!, k, true) ?? s!, k, true)
 		if (b != null) {
+			const name = if (p.kind == "member") p.parts![1] else p
 			return if (!b.mutable && b.decl?.kind == "var") this.text(name.t) else ""
 		} else if (a != null && a.readonly && a.decl != null) {
 			return `${show(s!)}.${k}` // not a generic class's, which each isolate makes
@@ -5739,6 +5744,12 @@ class Checker {
 		if (n.kind != "member" || !isTok(n.parts![0], "ident")) { return null }
 		const b = this.find(this.text(n.parts![0].t))
 		return if (b?.exports == null) null else b
+	}
+
+	/// The binding that p is the name of, by itself or as ns.name of a namespace import; null if it is no such name.
+	private bound(p: Node): Binding | null {
+		return if (isTok(p, "ident")) this.find(this.text(p.t))
+			else this.namespace(p)?.exports?.get(this.text(p.parts![1].t))
 	}
 
 	/// The type of n, the member of namespace import space that is an export of its module, as one imported by name.
@@ -6460,7 +6471,8 @@ class Checker {
 				return true
 			}
 			const f = m.member(this.key(q.t))
-			return f != null && (if (base != null) Type.literal(this.text(v.t), base).fits(f)
+			const ch = if (base == String) this.character(v.t, f) else null
+			return f != null && (if (base != null) (ch ?? Type.literal(this.text(v.t), base)).fits(f)
 				else f.alternatives().some(a => if (a.kind == "literal") a.text == c && UntypedInt.fits(a.base!)
 					else UntypedInt.fits(a)))
 		}))
@@ -6813,6 +6825,10 @@ class Checker {
 			const t = standsFor(m)
 			if (t != null) {
 				return [t, m.params!.slice(1, m.params!.length)]
+			}
+			const l = this.bound(p)?.literal
+			if (l != null) {
+				return [l, []]
 			}
 			const s = standsFor(p.parts![0].type!)
 			const k = this.text(p.parts![1].t)
@@ -7194,12 +7210,9 @@ class Checker {
 
 	/// Whether p reads as a type, so that a case label is one.
 	private isType(p: Node): bool {
-		if (p.kind == "token") {
-			const b = if (p.t.kind == "ident") this.find(this.text(p.t)) else null
-			return b != null && b.isType
-		}
-		return (p.kind == "paren" || p.kind == "index" || p.kind == "binary" && p.t.kind == "|")
-			&& this.isType(p.parts![0])
+		return this.bound(p)?.isType == true
+			|| (p.kind == "paren" || p.kind == "index" || p.kind == "binary" && p.t.kind == "|")
+				&& this.isType(p.parts![0])
 	}
 
 	/// Reports v not fitting want, or an integer constant not representable in it; an untyped one takes the literal type
@@ -7317,13 +7330,20 @@ class Checker {
 	}
 
 	/// The value of p, in decimal, where it is an integer constant, possibly negated, or cast to an integer type that
-	/// holds it: a literal, or a const one initialized, but of C's value outside a C file's names ([C headers]).
+	/// holds it: a literal, a string checked as its character's code, or a const one initialized, but of C's value
+	/// outside a C file's names ([C headers]).
 	private constant(p: Node): string | null {
-		if (p.kind == "token") {
-			const b = if (p.t.kind == "ident") this.find(this.text(p.t)) else null
-			const l = if (b?.c == "" || this.ofC) b?.literal else null
-			const s = if (p.t.kind == "int") this.text(p.t) else if (l?.base?.kind == "int") l!.text else null
-			return if (s == null) null else decimal(s)
+		if (isTok(p, "int")) {
+			return decimal(this.text(p.t))
+		}
+		if (isTok(p, "string")) {
+			const isInt = p.type != null && based(p.type).kind == "int"
+			return if (isInt) `${codePoint(unquoted(this.text(p.t)), 0)[0]}` else null
+		}
+		const b = this.bound(p)
+		if (b != null) {
+			const l = if (b.c == "" || this.ofC) b.literal else null
+			return if (l?.base?.kind == "int") decimal(l!.text) else null
 		}
 		if (p.kind == "paren") {
 			return this.constant(p.parts![0])
