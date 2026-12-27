@@ -15,9 +15,11 @@ import { Imm } from "./bc/op"
 import { Code, ConstComposite, Module, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { Instances, embedded, fits, mixin, redacts } from "./resolve"
+import { Instances, embedded, fieldOf, fits, mixin, redacts } from "./resolve"
 import { builtin, builtinPath } from "./root"
-import { Generics, Names, World, base, member } from "./world"
+
+/// The fact (Names, a, 0) that the code of a module names a, an instance of a generic class.
+const Names = op.Is
 
 /// Monomorphizes p, whose module main holds the main function and tests: those, or if units every module's tests,
 /// and functions, classes and their methods that are not generic, every
@@ -43,18 +45,15 @@ export function mono(p: Program, main: i32, units = false, small = 0, whole = fa
 	s.finish()
 }
 
-/// Monomorphizes a program as mono does, a module at a time (module), each as soon as made, but those that wait for the
-/// others (holds), written out and its code dropped by the caller; if units, the code of a module's own decls copied only
-/// in its turn, so that the code of about one module is held at once.
+/// Monomorphizes a program as mono does: all its code copied, folded and unrolled first (prepare), what interfaces and
+/// object types hold gathered of that, not of the generic code, which cannot tell it (gather); then that lowered, and
+/// listed a module at a time (module), each written out and its code dropped by the caller.
 export class Mono {
 	p: Program
 	ins: Instances
 	/// The interfaces and object types something is converted into, and per one, what: itself for a literal of it, and
 	/// of an interface or object type what that holds having its members.
 	private abstracts: i32[] = []
-	/// How many of those settle saw, and whether a fact came since.
-	private settled = 0
-	private dirty = false
 	private sources = new HashMap[i32, i32[]]()
 	/// The pairs of types convert has seen.
 	private converted = new HashMap[i64, bool]()
@@ -86,7 +85,6 @@ export class Mono {
 	/// The values each object spreads and its type, those of which bind did, and the methods of classes those bind,
 	/// which a class holds.
 	private binds: [i32, i32][] = []
-	private bindsDone = 0
 	private bound = new HashMap[i32, bool]()
 	/// Per method bound, the module of it and its mark, the hash of its class type and name (marks).
 	private spread: [i32, u64][] = []
@@ -102,26 +100,24 @@ export class Mono {
 	/// Per decl d, what signed adds of it with none seen, at 2 * d, or with members at 2 * d + 1 (sign).
 	private signs = new HashMap[i32, i32[]]()
 	private lowered: i32[] = []
-	/// Lowered of its whole world: its classes, the instances of generic ones among them (settleWorld), and the
-	/// interfaces held as those that fit them; those and the object literals' types, and per member name, those having
-	/// one.
+	/// Lowered of its whole world: its classes, the instances of generic ones among them (known), and the interfaces held
+	/// as those that fit them; those and the object literals' types, and per member name, those having one.
 	private classes: i32[] = []
 	private interfaces: i32[] = []
 	private having: HashMap[i32, i32[]] | null = null
 	private values: i32[] = []
-	/// Per module, its decls neither generic nor in one that is; and of those not kept, what src/world.bob found of
-	/// their code, which its facts hold. The generic decls they reach, of which that is found.
-	private plains: i32[][] = []
-	private found: i32[][] = []
-	private generics: Generics
+	/// Those of the modules kept, their own and the instances of generic ones their facts name.
+	private keptClasses: i32[] = []
+	/// Per instance copied, of its ops what lowering them needs (Copy.info), until it is lowered.
+	private infos = new HashMap[i32, i32[]]()
+	/// The types and names of the members accessed through a union in the code copied, whose dispatch it makes.
+	private calls: [i32, i32][] = []
+	private called = new HashMap[i64, bool]()
+	private isLowered = false
 	/// Of the instances whose code is lowered, its ops as copied.
 	private sizes = new HashMap[i32, i32]()
-	/// Of a type and member name, the member's type (src/world.bob's member), as settling asks it again each round.
+	/// Of a type and member name, the member's type (member), as settling asks it again each round.
 	private memberTypes = new HashMap[i64, i32]()
-	/// If units, per module whether it is over (end), after which what it lists and its marks are fixed; and whether it
-	/// declares a class with statics that is generic or in a function, which may be (holds).
-	private streamed: bool[] = []
-	private holding: bool[] = []
 	/// How many instances and dispatch functions write lowered.
 	private written = 0
 	private writtenMade = 0
@@ -130,12 +126,9 @@ export class Mono {
 	private of = new HashMap[i32, i32[]]()
 	private owned = new HashMap[i32, i32[]]()
 	private staticVars: i32[] = []
-	/// Per module, the hashes of the instances of its generic classes with statics (marks); the types of the Init facts
-	/// of the modules whose turn is over.
+	/// Per module, the hashes of the instances of its generic classes with statics (marks).
 	private demands: u64[][] = []
-	private keptStatics: i32[] = []
 	private shapes: u64[] = []
-	private inited = new HashMap[i32, bool]()
 	/// Of each decl apart that copies walked, what it finds (walked), as its code is dropped once written out.
 	private walks = new HashMap[i32, [i32[], i32[]]]()
 	/// Of the decl walked, the types named and Type facts: those the nth walk marked.
@@ -148,37 +141,24 @@ export class Mono {
 	constructor(p: Program, units: bool, small: i32, whole = false) {
 		this.p = p
 		this.ins = new Instances(p)
-		this.generics = new Generics(p)
 		this.units = units
 		this.streams = units && !whole
 		this.small = small
 	}
 
 	/// Readies p for its modules' turns: the roots, as of a module kept, but builtin/'s, its own instances, of env 0, made
-	/// only as others reach them; the unions settled; the instances of generic classes with statics named, of whose
-	/// module a unit lists the statics, and the methods spreads bind, which a class holds, as later ones change what was
-	/// written out.
+	/// only as others reach them; the code of the others copied, and all it reaches, and the unions settled (gather).
 	prepare(main: i32) throws CompileError | ParseError {
 		const p = this.p
 		this.main = main
 		p.rawTypes = new HashMap[i32, i32]()
 		p.rawMembers = new HashMap[i32, i32[]]()
-		this.streamed = p.modules.map(_ => false)
-		this.holding = p.modules.map(_ => false)
 		for (const d of 0 ... p.decls.length - 1) {
-			const x = p.decls[d]
-			if (x.kind == decl.Class && x.module >= 0) {
-				if ((x.params.length > 0 || x.owner >= 0) && this.statics(d)) {
-					this.holding[x.module] = true
-				}
-				if (this.nested(d)) {
-					p.modules[x.module].decls.push(d)
-				}
+			if (this.nested(d)) {
+				p.modules[p.decls[d].module].decls.push(d)
 			}
 		}
 		this.demands = p.modules.map(_ => [] as u64[])
-		this.plains = p.modules.map(_ => [] as i32[])
-		this.found = p.modules.map(_ => [] as i32[])
 		this.shapes = shapes(p)
 		// Lowered of part of its world, the unions as the facts read hold them (marks), which settle does not make; as a
 		// Member fact does only one no Type fact holds, which a module kept by it alone holds as it was.
@@ -200,10 +180,93 @@ export class Mono {
 				this.own.set(d, true)
 			}
 		}
-		// Of a module kept, its facts, and the instances of the generic classes of others with statics, which they hold;
-		// of part of its world, those the records of the others name, and their spreads.
 		this.ins.defer = k => this.deferred(k)
-		const named: i32[] = []
+		// Lowered of part of its world, the classes its unions hold, which code not lowered again made and the code
+		// lowered may name, as lowering it would make them, but too late to be copied.
+		for (const u of if (p.need != null) this.ins.held.values().toArray() else []) {
+			for (const m of p.members(u).filter(m => this.ins.nominal(m) == decl.Class)) {
+				this.ins.instance(p.a(m), p.b(m))
+			}
+		}
+		this.ins.done = (k, info, facts) => this.copied(k, info, facts)
+		this.gather()
+	}
+
+	/// Instances the roots of module mi, but of one kept; and the instances its unit holds the statics of that modules
+	/// kept name.
+	private start(mi: i32) throws CompileError {
+		const p = this.p
+		const m = p.modules[mi]
+		if (!m.kept || builtin(m.path)) {
+			for (const d of [...m.inits.filter(d => this.lowers(d) && !(this.units && !this.streams && this.idle(d))),
+				...m.decls.filter(d => this.root(mi, d, this.streams))]) {
+				this.ins.instance(d, 0)
+				// If units, the fields and plain methods of a class too, instanced else only where named.
+				for (const k of p.rawMembersOf(d).filter(k => this.streams
+					&& !m.kept
+					&& (p.decls[k].kind == decl.Var || p.decls[k].kind == decl.Function && this.plain(k)))) {
+					this.ins.instance(k, 0)
+				}
+			}
+		}
+		for (const c of if (m.kept) [] else this.keptClasses) {
+			if (p.decls[p.a(c)].module == mi && p.b(c) != 0 && this.statics(p.a(c))) {
+				this.ins.instance(p.a(c), p.b(c))
+			}
+		}
+	}
+
+	/// Copies the code of the modules not kept and all it reaches, then gathers what that and the facts of those kept
+	/// make: the unions, settled, and the methods spreads bind. The members the code accesses through a union, and those
+	/// methods, are instanced and copied too, which may tell more, until none does. Then the instances of generic classes
+	/// with statics are the demands of their modules.
+	private gather() throws CompileError | ParseError {
+		const p = this.p
+		const ins = this.ins
+		this.refold()
+		for (const mi of 0 ... p.modules.length - 1) {
+			this.start(mi)
+		}
+		let n = -1
+		while (n < ins.order.length) {
+			n = ins.order.length
+			ins.copy()
+			if (p.need == null) {
+				this.known()
+				this.settle()
+			}
+			for (const [t, name] of this.calls) {
+				this.access(t, name)
+			}
+			this.bind()
+		}
+		this.demands = p.modules.map(_ => [] as u64[])
+		for (const c of [...this.keptClasses, ...this.classes]) {
+			if (p.b(c) != 0 && this.statics(p.a(c))) {
+				this.demands[p.decls[p.a(c)].module].push(p.hash(c))
+			}
+		}
+	}
+
+	/// Folds the facts there are, anew: of the modules kept, whose classes, and the instances of generic ones their code
+	/// holds or names, are noted too; of part of its world, also the instances and spreads the records of the others
+	/// name; and of the code copied.
+	private refold() {
+		const p = this.p
+		this.thrown = []
+		this.caught = []
+		this.reached.clear()
+		this.binds = []
+		this.bound.clear()
+		this.spread = []
+		this.binding.clear()
+		this.converted.clear()
+		this.abstracts = []
+		this.sources.clear()
+		this.keptClasses = []
+		if (p.need == null) {
+			this.ins.held.clear()
+		}
 		for (const m of p.modules.filter(m => m.kept || p.need != null)) {
 			if (m.kept) {
 				this.fold(m.facts)
@@ -211,56 +274,73 @@ export class Mono {
 			for (const j of 0 ... m.facts.length / 3 - 1) {
 				const o = m.facts[3 * j]
 				if (o == op.Init || o == Names) {
-					named.push(m.facts[3 * j + 1])
+					this.keptClasses.push(m.facts[3 * j + 1])
 				} else if (o == op.Object && !m.kept) {
 					this.binds.push([m.facts[3 * j + 1], m.facts[3 * j + 2]])
 				}
 			}
 		}
-		// Lowered of part of its world, the classes its unions hold, which code not lowered again made and the code
-		// lowered may name, as lowering it would make them, but too late to be copied and collected.
-		for (const u of if (p.need != null) this.ins.held.values().toArray() else []) {
-			for (const m of p.members(u).filter(m => this.ins.nominal(m) == decl.Class)) {
-				this.ins.instance(p.a(m), p.b(m))
-			}
-		}
 		for (const d of 0 ... p.decls.length - 1) {
 			const x = p.decls[d]
-			if (x.module >= 0 && x.generic < 0 && p.identity(d).length == 0) {
-				this.plains[x.module].push(d)
+			if (x.kind == decl.Class
+				&& x.module >= 0
+				&& p.modules[x.module].kept
+				&& x.generic < 0
+				&& p.identity(d).length == 0
+				&& !base(p, d)) {
+				this.keptClasses.push(p.type(kind.Named, d, 0))
 			}
 		}
-		for (const mi of 0 ... (if (this.streams) p.modules.length else 0) - 1) {
-			if (!p.modules[mi].kept) {
-				p.modules[mi].made = this.generics.marks(mi, this.plains[mi])
+		for (const k of this.ins.order) {
+			this.fold(this.facts.get(k) ?? [])
+		}
+	}
+
+	/// The classes there are: those instanced, and those of modules kept. If more than before, the interfaces are held
+	/// anew as those that fit them (world).
+	private known() {
+		const p = this.p
+		const seen = new HashMap[i32, bool]()
+		this.classes = []
+		const add = (t: i32) => {
+			if (!seen.has(t)) {
+				seen.set(t, true)
+				this.classes.push(t)
 			}
 		}
-		if (p.need == null) {
-			this.settleWorld()
-			named.append(this.classes)
-		} else {
-			// what the types of the code made anew tell: of its record's facts too, else all is read (src/bober.bob's same)
-			const w = new World(p, p.modules.map(m => !m.kept))
-			for (const mi of 0 ... p.modules.length - 1) {
-				if (!p.modules[mi].kept) {
-					this.found[mi] = w.module(mi, this.plains[mi])
-				}
+		for (const t of this.keptClasses) {
+			add(t)
+		}
+		for (const k of this.ins.order) {
+			const x = p.decls[k]
+			const d = if (x.generic < 0) k else x.generic
+			if (x.kind == decl.Class && !base(p, d)) {
+				add(p.type(kind.Named, d, x.env))
 			}
 		}
-		// The instances with statics named, which their module holds: of one kept, its demand, as its unit does.
-		for (const c of named.filter(c => p.b(c) != 0 && this.statics(p.a(c)))) {
-			const home = p.decls[p.a(c)].module
-			if (p.modules[home].kept) {
-				this.demands[home].push(p.hash(c))
-				this.keptStatics.push(c)
-			} else {
-				this.ins.instance(p.a(c), p.b(c))
+		this.having = null
+		for (const t of this.interfaces) {
+			this.ins.held.delete(t)
+		}
+		this.interfaces = []
+		this.ins.world = t => {
+			this.interfaces.push(t)
+			return this.world(t)
+		}
+	}
+
+	/// Instances what a dispatch function of member name of t names (dispatch): of each type a value of t is, the member,
+	/// the show standing in for it, and of a method read, what compares its receiver.
+	private access(t: i32, name: i32) throws CompileError {
+		const p = this.p
+		for (const m of this.ins.flat(t)) {
+			const o = this.ins.owner(m, name)
+			const d = this.ins.memberOf(o, name)
+			this.shows(m, name)
+			if (p.compares && d >= 0 && p.decls[d].kind == decl.Function) {
+				this.ins.instance(p.lang("equal"), p.list([o]))
 			}
 		}
-		// Each instance lowered as soon as copied, what it holds settled, its dispatch functions instancing the members
-		// they reach.
-		this.ins.done = (k, info, facts) => this.copied(k, info, facts)
-		this.bind()
 	}
 
 	/// The marks kept module mi already has from prepare(), without mutating it, so monomorphized can unkeep stale
@@ -293,92 +373,64 @@ export class Mono {
 		return unique(marks)
 	}
 
-	/// Marks kept module mi not kept before any module's turn runs, preserving its non-Type/Member world facts and
-	/// instancing any static-bearing generic classes demanded of it.
-	unkeep(mi: i32) throws CompileError | ParseError {
-		const p = this.p
-		const m = p.modules[mi]
-		m.kept = false
-		for (const j of 0 ... m.facts.length / 3 - 1) {
-			const o = m.facts[3 * j]
-			if (o != op.Type && o != op.Member) {
-				this.found[mi].push(o)
-				this.found[mi].push(m.facts[3 * j + 1])
-				this.found[mi].push(m.facts[3 * j + 2])
-			}
+	/// Makes the modules ms, kept before, anew as well: before any module's turn, copies their code and gathers again.
+	unkeep(ms: i32[]) throws CompileError | ParseError {
+		for (const m of ms) {
+			this.p.modules[m].kept = false
 		}
-		m.made = this.generics.marks(mi, this.plains[mi])
-		this.demands[mi] = []
-		for (const c of this.keptStatics) {
-			if (p.decls[p.a(c)].module == mi) {
-				this.ins.instance(p.a(c), p.b(c))
+		this.ins.undefer()
+		this.gather()
+	}
+
+	/// Module mi's turn, once all code is lowered: if units, lists it and gives it its marks, but one kept, whose marks
+	/// finish gives it.
+	module(mi: i32) throws CompileError | ParseError {
+		if (!this.isLowered) {
+			this.lowerAll()
+		}
+		if (this.streams) {
+			this.list(mi)
+			if (!this.p.modules[mi].kept) {
+				this.marks(mi)
 			}
 		}
 	}
 
-	/// Module mi's turn: its roots, but of a module kept, copied, and all they reach; if units, all made lowered (write)
-	/// and its decls, copies, facts and marks listed (list), which so are fixed: those of another module mi's code
-	/// reaches, its own, are copied and lowered now, but listed in its turn, or once all are over, if it holds more by
-	/// then (holds).
-	module(mi: i32) throws CompileError | ParseError {
+	/// Lowers all code copied, the unions settled, which makes the dispatch functions, but no instance whose code is to be
+	/// copied, as gather made those (access).
+	private lowerAll() throws CompileError {
 		const p = this.p
-		const m = p.modules[mi]
-		if (!m.kept || builtin(m.path)) {
-			for (const d of [...m.inits.filter(d => this.lowers(d) && !(this.units && !this.streams && this.idle(d))),
-				...m.decls.filter(d => this.root(mi, d, this.streams))]) {
-				this.ins.instance(d, 0)
-				// If units, the fields and plain methods of a class too, instanced else only where named, as they are
-				// listed now.
-				for (const k of p.rawMembersOf(d).filter(k => this.streams
-					&& !m.kept
-					&& (p.decls[k].kind == decl.Var || p.decls[k].kind == decl.Function && this.plain(k)))) {
-					this.ins.instance(k, 0)
+		const ins = this.ins
+		this.isLowered = true
+		let n = 0
+		while (n < ins.order.length || this.written < ins.order.length || this.writtenMade < this.dispatches.length) {
+			while (n < ins.order.length) {
+				const k = ins.order[n]
+				const i = ins.insts.get(k)!
+				if (i.code != null && this.kept(k)) {
+					ins.mod = p.decls[k].module
+					ins.pos = -1
+					ins.cur = k
+					this.lowered = []
+					if (this.small > 0) {
+						this.sizes.set(k, i.code!.ops.length)
+					}
+					i.code = this.lower(p.decls[k].module, i.code!, this.infos.get(k)!)
+					this.infos.delete(k)
+					this.typeFacts(k)
+				} else if (i.code == null && !i.copied && ins.waits(k)) {
+					throw bug(`${qualified(p, k)} turned out to be needed after all code was copied`)
 				}
-			}
-		}
-		while (true) {
-			this.ins.copy()
-			while (this.bind()) {
-				this.ins.copy()
-			}
-			if (!this.units || this.written == this.ins.order.length && this.writtenMade == this.dispatches.length) {
-				break
+				n++
 			}
 			this.write()
 		}
-		if (this.streams && !this.holds(mi)) {
-			this.end(mi)
-		}
 	}
 
-	/// Whether module mi is over (end) only once all modules' turns are: as its unit holds the statics of all instances
-	/// of its generic classes, and any module's code may make one that none names, as of a field's type (typeInfo).
-	holds(mi: i32): bool { return this.streams && this.holding[mi] && !this.p.modules[mi].kept }
-
-	/// Lists module mi and gives it its marks, but one kept, whose marks finish gives it.
-	end(mi: i32) throws CompileError | ParseError {
-		this.list(mi)
-		if (!this.p.modules[mi].kept) {
-			this.marks(mi)
-		}
-		this.streamed[mi] = true
-	}
-
-	/// Ends monomorphizing, all modules' turns over: ends those not ended, checks the code copied, lists the modules
-	/// unless units did, and gives those it has not their marks; unless units, numbers the tags.
+	/// Ends monomorphizing, all modules' turns over: lists the modules unless units did, and gives those it has not their
+	/// marks; unless units, numbers the tags.
 	finish() throws CompileError | ParseError {
 		const p = this.p
-		for (const mi of 0 ... p.modules.length - 1) {
-			if (this.streams && !this.streamed[mi]) {
-				this.end(mi)
-			}
-		}
-		if (p.need == null) {
-			this.check()
-		}
-		if (!this.units) {
-			this.write()
-		}
 		for (const mi of 0 ... p.modules.length - 1) {
 			if (!this.streams) {
 				this.list(mi)
@@ -415,7 +467,6 @@ export class Mono {
 		for (const j of 0 ... m.facts.length / 3 - 1) {
 			const c = m.facts[3 * j + 1]
 			if (m.facts[3 * j] == op.Init) {
-				this.inited.set(c, true)
 				for (const name of this.binding.get(c) ?? []) {
 					ds.push(combine(p.hash(c), hash(p.strings[name])))
 				}
@@ -540,41 +591,6 @@ export class Mono {
 	}
 
 	// Interfaces and object types.
-	/// Before any code is copied, as what is lowered is all known: the classes of the world, its own and the instances
-	/// of generic ones its code names or kept modules' facts hold, each interface holding those that fit it (world); and
-	/// what its code converts into object types, as their types tell (src/world.bob), which settles theirs.
-	private settleWorld() throws CompileError | ParseError {
-		const p = this.p
-		const walked = p.modules.map(m => !m.kept || builtin(m.path))
-		const w = new World(p, walked)
-		for (const ds of this.plains) {
-			this.classes.append(ds.filter(d => p.decls[d].kind == decl.Class && !base(p, d)).map(d => p.type(kind.Named, d, 0)))
-		}
-		// of a module kept, but builtin/'s, which mono copies anew, what it found as made, among its facts
-		const named: i32[] = []
-		for (const m of 0 ... p.modules.length - 1) {
-			const fs = p.modules[m].facts
-			if (walked[m]) {
-				this.found[m] = w.module(m, this.plains[m])
-				this.fold(this.found[m])
-			} else {
-				for (const j of 0 ... fs.length / 3 - 1) {
-					if (fs[3 * j] == op.Init || fs[3 * j] == Names) {
-						named.push(fs[3 * j + 1])
-					}
-				}
-			}
-		}
-		w.finish(named)
-		this.fold(w.facts)
-		this.classes.append(w.classes)
-		this.ins.world = t => {
-			this.interfaces.push(t)
-			return this.world(t)
-		}
-		this.settle()
-	}
-
 	/// The union interface t holds: each class of the world and object literal's type that fits it; none if a constraint,
 	/// a set of types no value has.
 	private world(t: i32): i32 {
@@ -638,31 +654,22 @@ export class Mono {
 		return -1
 	}
 
-	/// Of instance k, copied: what its code contributes (scan), then that code lowered, as what it holds is settled.
-	private copied(k: i32, info: i32[], facts: bool) throws CompileError {
+	/// Of instance k, copied: notes what its code contributes (scan), and the members it accesses through a union.
+	private copied(k: i32, info: i32[], facts: bool) {
 		const p = this.p
-		const ins = this.ins
 		const fs = if (facts || p.decls[k].kind == decl.Class && p.decls[k].generic >= 0) this.scan(k, info) else []
 		if (fs.length > 0) {
 			this.facts.set(k, fs)
 			this.fold(fs)
-			if (this.dirty && p.need == null) {
-				this.resettle()
+			for (const j of 0 ... fs.length / 3 - 1) {
+				const at = pair(fs[3 * j + 1], fs[3 * j + 2])
+				if (fs[3 * j] == op.Field && !this.called.has(at)) {
+					this.called.set(at, true)
+					this.calls.push([fs[3 * j + 1], fs[3 * j + 2]])
+				}
 			}
 		}
-		const i = ins.insts.get(k)!
-		if (i.code == null || !this.kept(k)) {
-			return
-		}
-		ins.mod = p.decls[k].module
-		ins.pos = -1
-		ins.cur = k
-		this.lowered = []
-		if (this.small > 0) {
-			this.sizes.set(k, i.code!.ops.length)
-		}
-		i.code = this.lower(p.decls[k].module, i.code!, info)
-		this.typeFacts(k)
+		this.infos.set(k, info)
 	}
 
 	/// Whether instance k is written out: not of an interface, a member of one, or an untyped var, which are folded.
@@ -673,82 +680,29 @@ export class Mono {
 		return !iface(k) && !iface(x.owner) && !(x.kind == decl.Var && kind.untyped(x.type))
 	}
 
-	/// That the code copied made no instance of a generic class an interface held before it was lowered lacks, as
-	/// src/world.bob found what the code names by types alone, nor an object literal's type one lacks.
-	private check() throws CompileError {
+	/// Instances the methods of classes the values objects spread bind, and what compares those values (namesEquals).
+	private bind() throws CompileError {
 		const p = this.p
-		if (this.having == null) {
-			return
-		}
-		const known = new HashMap[i32, bool]()
-		for (const t of this.values) {
-			known.set(t, true)
-		}
-		let grew = false
-		for (const k of this.ins.order) {
-			const x = p.decls[k]
-			const t = if (x.kind == decl.Class && x.generic >= 0) p.type(kind.Named, x.generic, x.env) else 0
-			if (t != 0 && !known.has(t) && !base(p, x.generic) && !p.holdsType(t)) {
-				known.set(t, true)
-				this.classes.push(t)
-				grew = true
-			}
-		}
-		grew = grew || this.abstracts.some(x => p.kind(x) == kind.Object && !known.has(x) && !p.holdsType(x)
-			&& this.sources.get(x)!.includes(x))
-		if (!grew) {
-			return
-		}
-		this.having = null
-		for (const t of this.interfaces) {
-			if (this.world(t) != this.ins.union(t)) {
-				throw bug(`${showType(p, t)} turned out to hold ${showType(p, this.world(t))} too late`)
-			}
-		}
-	}
-
-	/// Settles the unions again, as code copied converted what src/world.bob did not see; the code lowered before could
-	/// not take a union that changes.
-	private resettle() throws CompileError {
-		const p = this.p
-		// of each object type lowered, as low took its union
-		const xs = this.abstracts.filter(x => p.kind(x) == kind.Object && x < this.lows.length && this.lows[x] > 0)
-		const was = xs.map(x => this.lows[x] - 1)
-		this.settle()
-		for (const j of 0 ... xs.length - 1) {
-			if (p.union(this.ins.flat(xs[j]).map(m => this.conc(m))) != was[j]) {
-				throw bug(`${showType(p, xs[j])} turned out to hold ${showType(p, this.ins.union(xs[j]))} too late`)
-			}
-		}
-	}
-
-	/// Roots the methods of classes the values objects spread bind, of the spreads not yet seen; returns whether that
-	/// made an instance.
-	private bind(): bool throws CompileError {
-		const p = this.p
-		const n = this.ins.order.length
-		for (const [s, t] of this.binds.slice(this.bindsDone, this.binds.length)) {
+		for (const [s, t] of this.binds) {
 			for (const m of this.ins.flat(s)) {
+				if (p.compares) {
+					this.equals(m)
+				}
 				for (const k of 0 ... p.items(t).length - 1) {
 					const name = p.names[p.b(t)][2 * k]
 					const o = this.ins.owner(m, name)
 					const d = this.ins.member(o, name)
 					if (d >= 0 && p.decls[d].kind == decl.Function) {
 						const k = this.ins.memberOf(o, name)
-						// as late, a class written out may lack it, or a mark of a module listed
-						if (this.units && !this.bound.has(k)
-							&& (this.ins.wrote.has(k) || this.ins.wrote.has(p.decls[k].owner) || this.inited.has(o))) {
-							throw bug(`the method ${qualified(p, k)} turned out to be copied by a spread too late`)
+						if (!this.bound.has(k)) {
+							this.bound.set(k, true)
+							this.spread.push([p.decls[k].module, combine(p.hash(o), hash(p.strings[name]))])
+							add(this.binding, o, name)
 						}
-						this.bound.set(k, true)
-						this.spread.push([p.decls[k].module, combine(p.hash(o), hash(p.strings[name]))])
-						add(this.binding, o, name)
 					}
 				}
 			}
 		}
-		this.bindsDone = this.binds.length
-		return this.ins.order.length > n
 	}
 
 	/// What the code of instance k, of its info (Copy.info), contributes to the unions, as (op, a, b) triples: a Field of
@@ -797,10 +751,7 @@ export class Mono {
 			const a = fs[3 * j + 1]
 			const b = fs[3 * j + 2]
 			if (o == op.Field) {
-				if (!this.reached.has(pair(a, b))) {
-					this.reached.set(pair(a, b), [a, b])
-					this.dirty = true
-				}
+				this.reached.set(pair(a, b), [a, b])
 			} else if (o == op.Cast) {
 				this.convert(a, b)
 			} else if (o == op.New) {
@@ -819,14 +770,12 @@ export class Mono {
 	/// each type caught, and so the unions; an interface's the world's (world).
 	private settle() {
 		const p = this.p
-		const thrown = this.thrown
-		const caught = if (p.need != null) [] else this.caught
-		for (const t of caught) {
-			for (const s of thrown) {
+		for (const t of this.caught) {
+			for (const s of this.thrown) {
 				this.convert(s, t)
 			}
 		}
-		let changed = p.need == null
+		let changed = true
 		while (changed) {
 			changed = false
 			for (const [t, name] of this.reached.values().toArray()) {
@@ -842,8 +791,6 @@ export class Mono {
 				}
 			}
 		}
-		this.settled = this.abstracts.length
-		this.dirty = false
 	}
 
 	/// Notes what a dispatch function of member name of t converts, of each type a value of t is: the result of the
@@ -904,10 +851,8 @@ export class Mono {
 		if (ss == null) {
 			this.abstracts.push(x)
 			this.sources.set(x, [s])
-			this.dirty = true
 		} else if (!ss.includes(s)) {
 			ss.push(s)
-			this.dirty = true
 		}
 	}
 
@@ -1007,15 +952,8 @@ export class Mono {
 		// The statics of class instances, one per program, which those of a generic class demand of its module.
 		for (const k of kept) {
 			if (p.decls[k].kind == decl.Var && !this.held(k)) {
-				const c = p.decls[p.decls[k].owner]
-				if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept) {
-					throw bug(`${qualified(p, k)} turned out to be used after its module was written`)
-				}
 				this.own.set(k, true)
 				this.staticVars.push(k)
-				if (c.generic >= 0) {
-					this.demands[p.decls[k].module].push(p.hash(p.type(kind.Named, c.generic, c.env)))
-				}
 			}
 		}
 		// Apart, a function or method of fewer than small ops, or tagged @Inline, but a closure or a method a spread
@@ -1042,9 +980,6 @@ export class Mono {
 			}
 			const o = p.decls[k].owner
 			if (o >= 0 && this.held(k)) {
-				if (this.streamed[p.decls[k].module] && !p.modules[p.decls[k].module].kept && this.own.has(this.top(k))) {
-					throw bug(`${qualified(p, k)} turned out to be used after its module was written`)
-				}
 				add(this.owned, o, k)
 				if (this.ins.wrote.has(o) && !seen.has(o)) {
 					seen.set(o, true)
@@ -1125,7 +1060,7 @@ export class Mono {
 
 	/// Lists module mi's decls kept and inits, its dispatch functions after its decls, each instance's in the order of
 	/// their hashes, the same however p is read; if units, its decls its own and the statics of its classes' instances;
-	/// and but of one kept, its copies (copies), uses and facts, those src/world.bob found of it among them.
+	/// and but of one kept, its copies (copies), uses and facts.
 	private list(mi: i32) throws CompileError | ParseError {
 		const p = this.p
 		const m = p.modules[mi]
@@ -1156,8 +1091,8 @@ export class Mono {
 			m.facts = []
 			m.uses = []
 			m.decides = new HashMap[i32, u64[]]()
+			m.made = []
 			m.copies = this.copies(m)
-			m.facts.append(this.found[mi])
 			this.canonical(m)
 		}
 	}
@@ -1213,10 +1148,9 @@ export class Mono {
 	/// reached, with what it holds, but a closure no code reached names, which so is not made: a module's copies; the
 	/// modules of the own and copied ones named, and of the decls whose values the code took (Program.taken), m's uses,
 	/// whose units define the marks a copy names, though m imports none, those of the decls the args of an instance name
-	/// among them, which lay it out though its code names none; the facts of all those, m's facts, with a Names
-	/// fact of each instance of a generic class whose statics they name, as src/world.bob finds none only copying the
-	/// code tells; of each decl the marks of its own (Module.decides); and the marks of what of others all those are
-	/// made of (Module.made).
+	/// among them, which lay it out though its code names none; the facts of all those, m's facts, with a Names fact of
+	/// each instance of a generic class whose statics they name; of each decl the marks of its own (Module.decides);
+	/// and the marks of what of others all those are made of (Module.made).
 	private copies(m: Module): i32[] {
 		const p = this.p
 		const out: i32[] = []
@@ -1696,7 +1630,7 @@ export class Mono {
 				if (o == op.Const) {
 					a = this.lowerConst(rawA)
 				}
-				const spreads = p.compares && o == op.Object && r >= 0
+				const spreads = p.compares && o == op.Object && r >= 0 && p.kind(rawA) == kind.Object
 				if ((castTo >= 0 || spreads) && to == null) {
 					to = copied(j)
 					to.at = c.pos[j]
@@ -1730,13 +1664,22 @@ export class Mono {
 	/// Adds to c what names the instances of builtin/'s equal comparing the values the methods of t, spread, are of, if
 	/// it is a class: it, and what it embeds (Uses).
 	private namesEquals(c: Code, t: i32): void throws CompileError {
+		for (const k of this.equals(t)) {
+			c.add(op.Uses, k)
+		}
+	}
+
+	/// The instances of builtin/'s equal comparing t, if a class, and what it embeds.
+	private equals(t: i32): i32[] throws CompileError {
 		const p = this.p
+		const out: i32[] = []
 		if (this.ins.nominal(t) == decl.Class) {
-			c.add(op.Uses, this.ins.instance(p.lang("equal"), p.list([t])))
+			out.push(this.ins.instance(p.lang("equal"), p.list([t])))
 			for (const m of p.rawMembersOf(p.a(t)).filter(m => mixin(p, m))) {
-				this.namesEquals(c, p.subst(p.rawType(m), p.b(t)))
+				out.append(this.equals(p.subst(p.rawType(m), p.b(t))))
 			}
 		}
+		return out
 	}
 
 	/// Immediate x of kind k lowered in place.
@@ -1935,3 +1878,27 @@ function shape(p: Program, how: string, ft: i32): [i32[], i32] {
 }
 
 const noTypes: i32[] = []
+
+/// Whether class d is the methods of strings or arrays, values of no class.
+function base(p: Program, d: i32): bool {
+	const path = p.modules[p.decls[d].module].path
+	return path == builtinPath("array") || path == builtinPath("string")
+}
+
+/// The type of member name of t, of each member of a union, or of a method of one; -1 if unknown.
+function member(p: Program, t: i32, name: i32): i32 {
+	if (t < 0) {
+		return -1
+	}
+	if (p.kind(t) == kind.Union) {
+		const fs = p.items(t).map(m => member(p, m, name))
+		if (fs.includes(-1)) {
+			return -1
+		}
+		return if (fs.length > 0 && fs.every(f => p.kind(f) == kind.Func))
+			p.type(kind.Func, p.a(fs[0]), p.union(fs.map(f => p.b(f))))
+			else p.union(fs)
+	}
+	const f = fieldOf(p, t, name)
+	return if (f != 0) f else if (p.strings[name] == "toString") p.type(kind.Func, p.list([]), kind.String) else -1
+}
