@@ -2207,7 +2207,47 @@ void *bober_alias(void *di, void *file, const char *name, size_t n, void *type, 
 }
 void *bober_variants(void *di, void *file, void *tag, unsigned at, void **types, int64_t *values, int32_t *offsets,
                      size_t count) { return 0; }
-void bober_edges(void *m) {}
+
+void *LLVMGetFirstFunction(void *), *LLVMGetNextFunction(void *), *LLVMGetFirstBasicBlock(void *);
+void *LLVMGetNextBasicBlock(void *), *LLVMGetBasicBlockTerminator(void *), *LLVMGetNormalDest(void *);
+void *LLVMGetFirstInstruction(void *), *LLVMGetNextInstruction(void *), *LLVMIsAInvokeInst(void *);
+void *LLVMIsAPHINode(void *), *LLVMTypeOf(void *), *LLVMGetModuleContext(void *), *LLVMCreateBuilderInContext(void *);
+void *LLVMInsertBasicBlockInContext(void *, void *, const char *), *LLVMBuildBr(void *, void *);
+void *LLVMBuildPhi(void *, void *, const char *), *LLVMGetIncomingBlock(void *, unsigned);
+void *LLVMGetIncomingValue(void *, unsigned);
+unsigned LLVMCountIncoming(void *);
+void LLVMAddIncoming(void *, void **, void **, unsigned), LLVMReplaceAllUsesWith(void *, void *);
+void LLVMInstructionEraseFromParent(void *), LLVMSetNormalDest(void *, void *), LLVMDisposeBuilder(void *);
+void LLVMPositionBuilderAtEnd(void *, void *), LLVMPositionBuilderBefore(void *, void *);
+
+/// Stands in for lld.cpp's, as for bober_lld, by which spill (src/backend/llvm.bob) finds where to store the value of
+/// an invoke and load it again: gives each invoke a normal block of its own that only goes on to the one it had. Not
+/// an unwind block, which only a collection needs. LLVM's C API cannot change what a phi's block is, so each phi is
+/// made again.
+void bober_edges(void *m) {
+  void *c = LLVMGetModuleContext(m), *b = LLVMCreateBuilderInContext(c);
+  for (void *f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+    for (void *from = LLVMGetFirstBasicBlock(f); from; from = LLVMGetNextBasicBlock(from)) {
+      void *invoke = LLVMGetBasicBlockTerminator(from);
+      if (!LLVMIsAInvokeInst(invoke)) continue;
+      void *to = LLVMGetNormalDest(invoke), *own = LLVMInsertBasicBlockInContext(c, to, "");
+      LLVMPositionBuilderAtEnd(b, own), LLVMBuildBr(b, to);
+      LLVMSetNormalDest(invoke, own);
+      for (void *i = LLVMGetFirstInstruction(to), *next; LLVMIsAPHINode(i); i = next) {
+        next = LLVMGetNextInstruction(i);
+        LLVMPositionBuilderBefore(b, i);
+        void *phi = LLVMBuildPhi(b, LLVMTypeOf(i), "");
+        for (unsigned k = 0; k < LLVMCountIncoming(i); k++) {
+          void *v = LLVMGetIncomingValue(i, k), *at = LLVMGetIncomingBlock(i, k);
+          if (at == from) at = own;
+          LLVMAddIncoming(phi, &v, &at, 1);
+        }
+        LLVMReplaceAllUsesWith(i, phi), LLVMInstructionEraseFromParent(i);
+      }
+    }
+  }
+  LLVMDisposeBuilder(b);
+}
 void *bober_statepoints(void *m, void *tm) { return 0; }
 int bober_failed(void *c) { return 0; }
 
