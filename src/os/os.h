@@ -18,7 +18,8 @@
 
 /// size bytes of zeros, which take memory only once written, or 0 if there are none.
 void *bober_os_reserve(size_t size);
-/// Makes size bytes at p, whole pages of those reserved, zeros that take no memory again.
+/// Makes size bytes at p, whole pages of those reserved, zeros that take no memory again, or if the system cannot, zeros
+/// that do.
 void bober_os_renew(void *p, size_t size);
 /// Gives back what was reserved.
 void bober_os_release(void *p, size_t size);

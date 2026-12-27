@@ -310,3 +310,81 @@ function main() {
 }
 X
 "$bober" run -O1 pace.bob
+
+# What is new is zero even where the system can no longer map freed pages anew, as a process has as many mappings as it
+# may: an object, and an array where the freed one was a file, mapped to be read. macOS has no such limit.
+cat > limit.bob <<'X'
+import { MAP_ANON, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, mmap, mprotect } from "sys/mman.h"
+import { args } from "std/process"
+import { mapFile, writeFile } from "std/fs"
+import { GC } from "std/runtime"
+
+class Table {
+	left: ...u64[262144]
+	right: Table | null = null
+}
+
+let table: Table | null = null
+let bytes: u8[] = []
+let text = ""
+
+function fill() {
+	const at = mmap(0, 16 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) as u64
+	let n: u64 = 0
+	while (n < 1 << 20 && mprotect(at + n * 16384, 4096, PROT_READ) == 0) {
+		n++
+	}
+	let last = PROT_READ
+	for (const _ of 1 ... 2000000) {
+		if ((mmap(0, 4096, last, MAP_PRIVATE | MAP_ANON, -1, 0) as i64) == -1) {
+			return
+		}
+		last ^= PROT_WRITE
+	}
+}
+
+/// How many values are not `v`.
+function other(v: u8): i32 {
+	let n = 0
+	for (const x of table!.left) {
+		n += if (x != v) 1 else 0
+	}
+	for (const b of bytes) {
+		n += if (b != v) 1 else 0
+	}
+	return n
+}
+
+function main() throws IoError {
+	const xs = new u8[](200000)
+	for (const i of 0 ... 199999) {
+		xs[i] = 7
+	}
+	writeFile("big", String.fromBytes(xs))
+	text = mapFile("big")
+	if (args()[0] == "Linux") {
+		fill()
+	}
+	let stale = 0
+	let changed = 0
+	for (const _ of 1 ... 5) {
+		table = new Table()
+		bytes = new u8[](200000)
+		stale += other(0)
+		for (const i of 0 ... 262143) {
+			table!.left[i] = 9
+		}
+		for (const i of 0 ... 199999) {
+			bytes[i] = 9
+		}
+		writeFile("big", "new")
+		changed += other(9)
+		table = null
+		bytes = []
+		text = ""
+		GC.collect("full")
+	}
+	print(`${stale} stale, ${changed} changed`)
+}
+X
+"$bober" run -O1 limit.bob "$(uname)"

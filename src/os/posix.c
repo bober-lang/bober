@@ -2,6 +2,9 @@
 
 #include "os.h"
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -15,7 +18,24 @@ static void *map(void *at, size_t size, int flags) {
 }
 
 void *bober_os_reserve(size_t size) { return map(0, size, 0); }
-void bober_os_renew(void *p, size_t size) { map(p, size, MAP_FIXED); }
+void bober_os_renew(void *p, size_t size) {
+  if (map(p, size, MAP_FIXED)) return;
+#ifdef __linux__
+  // As once the process has as many mappings as it may, 65530 by default. Memory of the heap's own is given back without
+  // mapping it anew. That of a file, which madvise would give the file's content again, is what MADV_FREE refuses: the
+  // file's mapping goes as a whole, so that there is room for one again.
+  if (!madvise(p, size, MADV_FREE) && !madvise(p, size, MADV_DONTNEED)) return;
+  if (!munmap(p, size) && map(p, size, MAP_FIXED_NOREPLACE) == p) return;
+#else
+  // What was there may be a file, mapped to be read.
+  if (!mprotect(p, size, PROT_READ | PROT_WRITE)) {
+    memset(p, 0, size);
+    return;
+  }
+#endif
+  fprintf(stderr, "gc: could not clear freed memory: %s\n", strerror(errno));
+  abort();
+}
 void bober_os_release(void *p, size_t size) { munmap(p, size); }
 static int64_t physical(void) {
   long n = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
