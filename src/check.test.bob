@@ -7,7 +7,7 @@ import { split } from "../std/string"
 import { head, write } from "./bc/file"
 import { show as shown } from "./bc/show"
 import { cache } from "./cache"
-import { Binding, Checked, TypeError, check, show } from "./check"
+import { Binding, Checked, Initialization, TypeError, check, show } from "./check"
 import { CompileError } from "./error"
 import { Bound, Lift, bound, bundle, compilerId, hash, unbundle } from "./lift"
 import { Lower, lower } from "./lower"
@@ -41,7 +41,7 @@ class Render implements Checked {
 	out: string[] = []
 
 	constructor(src: string) { this.src = src }
-	done(path: string, p: Parser) {}
+	done(path: string, p: Parser, init: Initialization) {}
 	declare(n: Node, path: string, src: string) {}
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {}
 
@@ -1193,14 +1193,47 @@ test "a variable is read in its own initializer only in a function literal that 
 		== "54: `a` depends on itself; 108: `b` is used in its own initial value, so it needs a type; 149: `d` depends on itself"
 }
 
-test "top-level variables do not depend on themselves" {
+test "variables initialize in source order within each phase" {
 	assert errors("const total = double(base) + 1\nconst base = 20\n\nfunction double(x: i32): i32 { return x * 2 }")
-		== ""
+		== "6: `total` depends on `base` declared later: total -> base"
+	assert errors("const a = read()\nfunction read(): i32 { return b }\nconst b = 1")
+		== "6: `a` depends on `b` declared later: a -> read -> b"
+	assert errors("let a = b\nlet b: i32") == "4: `a` depends on `b` declared later: a -> b"
+	assert errors("let a = b\nconst b = 1") == ""
+	assert errors("const a = C.b\nclass C { static readonly b = 1 }")
+		== "6: `a` depends on `b` declared later: a -> b"
+	assert errors("class C { static a = b }\nlet b = 1")
+		== "17: `a` depends on `b` declared later: a -> b"
+	assert errors("const a = new C()\nclass C { x = b }\nconst b = 1")
+		== "6: `a` depends on `b` declared later: a -> C -> b"
+	assert errors("const a = `${new C()}`\nclass C { toString(): string { return b } }\nconst b = \"b\"")
+		== "6: `a` depends on `b` declared later: a -> toString -> b"
+	assert errors("const f: () => i32 = () => n\nconst n = 1\nconst x = f()") == ""
+	assert errors("const f: () => i32 = () => n\nconst x = f()\nconst n = 1")
+		== "35: `x` depends on `n` declared later: x -> f -> n"
+	assert errors("class G[T] { static readonly x: i32 = G[T].x }")
+		== "29: `x` depends on itself: x -> x"
+	assert errors("let a = C[i32].n\nclass C[T] { static n = 42 }") == ""
+	assert errors("let a = C[i32].n\nclass C[T] { static n = b }\nlet b = 1")
+		== "4: `a` depends on `b` declared later: a -> n -> b"
+	assert errors("import { b } from \"./m\"\nlet a = b", ["m.bob", "function unrelated() {}\nexport let b = 1"]) == ""
+}
+
+test "a generic static cycle is independent of other variables it reads" {
+	assert errors("const y: i32 = 3\nclass L[T] { static readonly n: i32 = rec() }\nfunction rec(): i32 { return L[i32].n + y }")
+		== "46: `n` depends on itself: n -> rec -> n"
+	assert errors("let y: i32 = 3\nclass L[T] { static n: i32 = rec() }\nfunction rec(): i32 { return L[i32].n + y }")
+		== "35: `n` depends on itself: n -> rec -> n"
+	assert errors("class L[T] { static readonly f: () => i32 = () => L[i32].f() }") == ""
+	assert errors("let y = 3\nclass L[T] { static n = rec(2) }\nfunction rec(i: i32): i32 { return if (i == 0) y else rec(i - 1) }") == ""
+}
+
+test "top-level variables do not depend on themselves" {
 	assert errors("function even(n: i32): bool { return n == 0 || odd(n - 1) }\nfunction odd(n: i32): bool { return n != 0 && even(n - 1) }")
 		== ""
 	assert errors("const c = d\nconst d = c") == "6: `c` depends on itself"
 	assert errors("const c: i32 = d\nconst d: i32 = c")
-		== "6: `c` depends on itself: c -> d -> c; 23: `d` depends on itself: d -> c -> d"
+		== "6: `c` depends on `d` declared later: c -> d"
 	assert errors("const e = () => g()\nconst g = () => e()") == "36: `e` is used in its own initial value, so it needs a type"
 	assert errors("const e: () => i32 = () => g()\nconst g: () => i32 = () => e()") == ""
 	assert errors("const k: i32 = h()\nfunction h(): i32 { return k }") == "6: `k` depends on itself: k -> h -> k"
@@ -1215,7 +1248,7 @@ test "top-level variables do not depend on themselves" {
 	assert errors("const n = 1\nconst e: () => i32 = if (n > 0) (() => g()) else () => 0\nconst g: () => i32 = (() => e())\nclass C { static f: () => i32 = (() => C.f()) }")
 		== ""
 	assert errors("const e: () => i32 = if (g() > 0) (() => 1) else () => 0\nconst g: () => i32 = (() => e())")
-		== "6: `e` depends on itself: e -> g -> e"
+		== "6: `e` depends on `g` declared later: e -> g"
 	assert errors("class P { ps: P[] = none }\nconst none: P[] = []") == ""
 	assert errors("const k: i32 = new C().m()\nclass C { m(): i32 { return k } }")
 		== "6: `k` depends on itself: k -> m -> k"
@@ -1362,6 +1395,22 @@ function bundled(paths: string[], files: string[], compiler = compilerId()): Has
 	return unbundle(bundle(lower(paths, [], [], path => source(path, "", files)), compiler))
 }
 
+test "a linked declaration retains its transitive dependence on a let" {
+	const files = ["lib.bob", `let n = 1
+function read(): i32 { return n }
+export function get(): i32 { return read() }
+export class Box { value = read() }
+export class C { static get(): i32 { return read() } }
+export const f: () => i32 = () => read()`]
+	const b = bundled(["lib.bob"], files)
+	for (const expr of ["get()", "new Box()", "C.get()", "f()"]) {
+		const src = `import { get, Box, C, f } from "./lib"\nconst x = ${expr}`
+		for (const out of [lowered(src, files, new HashMap[string, string]()), lowered(src, [], b)]) {
+			assert indexOf(out, "cannot depend on a \`let\`: x -> ") >= 0
+		}
+	}
+}
+
 test "future errors survive a module boundary" {
 	const files = ["lib.bob",
 		`function fail(): i32 throws string { throw "bad" }
@@ -1450,9 +1499,9 @@ class Logged implements Checked {
 	decl(n: Node, path: string, src: string) { this.next.decl(n, path, src) }
 	declare(n: Node, path: string, src: string) { this.next.declare(n, path, src) }
 
-	done(path: string, p: Parser) {
+	done(path: string, p: Parser, init: Initialization) {
 		this.checked.push(path)
-		this.next.done(path, p)
+		this.next.done(path, p, init)
 	}
 
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {

@@ -21,7 +21,7 @@ import { CompileError } from "./error"
 import { Kind, Loc, SyntaxError, Tok } from "./lex"
 import { Bound, Lift, bound, hash, searched, source } from "./lift"
 import { Node, Parser, Ref, Shape, Syntax, prec } from "./parse"
-import { builtin, builtinPath, root, runtime } from "./root"
+import { builtin, builtinModules, builtinPath, preludeModules, root, runtime } from "./root"
 import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, here, isName, load, nearest } from "./pkg"
@@ -31,17 +31,12 @@ import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, Strin
 	spells } from "./type"
 import { idOf } from "../std/hash"
 
-/// The modules of builtin/ every module outside builtin/ and C's loads first: those declaring the classes of a string's
-/// and an array's methods, then those exporting the prelude's names. A module one of them imports sees only the exports
-/// of those before it, so io.bob, which imports show.bob, comes last.
-let first = ["array", "string", "type", "c", "tag", "error", "mem", "iter", "io"].map(builtinPath)
-
-/// The exports of first that every module sees without importing them.
+/// The exports of preludeModules that every module sees without importing them.
 export const prelude = ["print", "String", "C", "Deprecated", "Distinct", "Experimental", "Redact", "Type", "IoError",
 	"Trap", "trap", "Iterator", "Iterable", "void"]
 
 /// What the compiler lowers the builtin types and the prelude to, which every program holds.
-export let lowered = [...first, ...["equal", "show", "math", "fiber"].map(builtinPath)]
+export let lowered = builtinModules
 
 function readOpt(p: string): string | null {
 	try {
@@ -74,7 +69,6 @@ export function check(paths: string[], includes: string[] = [],
 		}
 	})
 	deferred = []
-	visited = 0
 	const ms = new Modules(includes, read, next, new Linked(lift), keep)
 	const load = (ps: string[]) => {
 		for (const path of ps) {
@@ -89,11 +83,10 @@ export function check(paths: string[], includes: string[] = [],
 		load(more())
 	}
 	if (!keep) {
-		// What is left to fill in, known of members, put off or searched, which holds checkers and their trees.
+		// What is left to fill in, known of members, or put off, which holds checkers and their trees.
 		info = new HashMap[i32, HashMap[string, Member]]()
 		fills = new HashMap[i32, () => void]()
 		deferred = []
-		pending = []
 	}
 	return ms.errors
 }
@@ -345,6 +338,10 @@ class Warning {
 	}
 }
 
+/// Source positions of the variables in initialization order and of declarations that transitively use a let.
+/// Positions survive dropping the syntax trees and replaying the check into a different Program.
+export type Initialization = { order: i32[], lets: i32[] }
+
 /// The stage after the checker.
 export interface Checked {
 	/// A top-level declaration, test or import, once checked, of a module after those it imports, and after those it
@@ -355,7 +352,7 @@ export interface Checked {
 	declare(n: Node, path: string, src: string)
 	/// The module at path checked, after the modules it imports: each of its declarations handed on, or failed; p parsed
 	/// it, with its comments.
-	done(path: string, p: Parser)
+	done(path: string, p: Parser, init: Initialization)
 	/// The module at path of a file embedded ([Modules]), its source src the hash of the file's bytes, which it exports
 	/// as value: inflated as it starts by inflate if given, else as they are.
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string)
@@ -364,7 +361,7 @@ export interface Checked {
 export class Ignore implements Checked {
 	decl(n: Node, path: string, src: string) {}
 	declare(n: Node, path: string, src: string) {}
-	done(path: string, p: Parser) {}
+	done(path: string, p: Parser, init: Initialization) {}
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {}
 }
 
@@ -517,26 +514,51 @@ export class TypeError {
 /// trading the time that takes for a smaller program, a release build's the smallest; else its bytes are mapped from
 /// the program as they are read.
 ///
-/// Top-level declarations may appear in any order and may refer to each other. A variable's *dependencies* are what
-/// running its initializer may run, found lexically, whether reached at run time or not: the functions and variables
-/// it names, with their bodies and initializers, and theirs in turn; for `new C(…)`, or a class embedding `C`, `C`'s
-/// field initializers and constructor; for `new T()`, those of each class in `T`'s constraint; for `x.m` or `C.m`, the
-/// method or static member `m` of the class of `x` or of `C`, and for `${x}`, `x`'s `toString`. Types, annotations
-/// included, run nothing. A function literal may be called where it is, so its body counts, but where the initializer
-/// gives it unrun: as its value, in parentheses, cast with `as`, as a branch of an `if` or `switch` expression, or as
-/// an element or member of an array or object literal. A function's value does not depend on its body, so its body is
-/// none of that variable's dependencies, though naming the variable counts it, and may use the variable where it has a
-/// type. A variable, or static field ([Classes and interfaces]), shall not be among its own dependencies, and a `const`
-/// shall not depend on a `let`. Variables are initialized before `main`, each after its dependencies; the order is
-/// otherwise implementation-defined. A static field of a generic class is instead initialized when it is first read or
-/// written, each instantiation's apart. A variable read before it is initialized, through a member of an interface,
-/// union or object, or a function or object one initializer stores and another runs, holds its zero value, or null
-/// where its type has none.
+/// Imports declare names and shall form an acyclic graph. An import runs no code where it appears. Each phase of
+/// *module initialization* (first `const`s, then each isolate's `let`s) walks this graph in postorder, starting at
+/// the builtins and then the entry module. It visits each module's imports in lexical order of normalized path,
+/// including unused imports and those used only for types, then initializes the module's own variables. Relative
+/// paths are taken from the importing file. Named packages use their names, with the default module made explicit.
+/// If several paths name the same module, the first in that order counts. A module is initialized
+/// once per phase, however many paths lead to it. Neither import order nor the order of references to imported names
+/// affects the order of modules.
+///
+/// During initialization a module may change its own mutable state and read initialized variables of other modules.
+/// It shall not assign to another module's variables or change data reachable from them. This restriction applies
+/// through aliases and calls, including calls to functions defined in the other module. The implementation does
+/// not yet enforce this restriction in general. Initializers may have external effects, such as printing or writing
+/// a file. Those effects may depend on the order of initialization.
+///
+/// Within each module, each phase initializes variables in source order. A non-generic class's static fields
+/// take their place at the field declaration, `static readonly` with the `const`s and mutable fields with the
+/// `let`s. A variable without an initializer gets its default value when its turn comes. A generic class's static
+/// fields initialize on first read or write, separately for each instantiation. Accessing a mutable static during
+/// the `const` phase traps, even if the access is hidden by dynamic dispatch.
+///
+/// Top-level names are in scope throughout the module. An initializer may use functions or types declared later,
+/// but shall not depend on its own variable or one declared later in the same module and phase. A `const` shall
+/// not depend on a `let` in any module. A `let` may depend on any `const`, even one declared later.
+///
+/// Dependencies are found lexically, even in branches never taken. They include variables named by the initializer
+/// and by the bodies of functions and methods it names, transitively. Constructing or embedding a class includes
+/// its instance field initializers and constructor. For `new T()` this applies to each class in `T`'s constraint.
+/// Interpolating `${x}` includes `x`'s `toString`. Using a generic static includes its initializer. Types, including
+/// annotations, run nothing.
+///
+/// A function literal's body counts unless the initializer gives the function unrun, as its value, in parentheses,
+/// cast with `as`, as a branch of an `if` or `switch` expression, or as an element or member of an array or object
+/// literal. In those cases naming the variable counts the body, which may refer to the variable if it has a type.
+/// Reading a variable before its initialization finishes traps, including through an interface or a stored function
+/// where the dependency is hidden.
 ///
 /// ```
-/// const total = double(base) + 1    // base is initialized first
+/// let result = total                 // ok, all consts run before any let
 /// const base = 20
+/// const total = double(base) + 1
 /// function double(x: i32): i32 { return x * 2 }
+/// const early = read()               // error, read uses later
+/// function read(): i32 { return later }
+/// const later = 42
 ///
 /// function even(n: i32): bool { return n == 0 || odd(n - 1) }
 /// function odd(n: i32): bool { return n != 0 && even(n - 1) }   // ok: only functions in the cycle
@@ -545,8 +567,8 @@ export class TypeError {
 /// const i = 1
 /// let j = f()
 /// function f(): i32 { return if (i == 2) j else 0 }   // error: `j` depends on itself, though never reached
-/// const c: i32 = d
-/// const d: i32 = c                   // error: cycle
+/// const c: i32 = d                   // error, d is declared later
+/// const d: i32 = c
 /// const fact: (n: i64) => i64 = n => if (n == 0) 1 else n * fact(n - 1)   // ok: its value is the function
 /// const e: () => i32 = () => g()
 /// const g: () => i32 = () => e()     // ok: neither is run
@@ -875,10 +897,10 @@ class Modules {
 		const p = new Parser(src, header || builtin(path)) // builtin/'s intrinsics have no body
 		p.recovered = if (handsOnFailed) [] else null
 		const c = new Checker(m, src, p, this)
-		c.check()
+		const init = c.check()
 		c.expected()
 		m.done = true
-		this.handOn(path, n => n.done(path, p))
+		this.handOn(path, n => n.done(path, p, init))
 		stableSort(c.errors, (a, b) => a.loc.pos < b.loc.pos)
 		for (const e of c.errors) {
 			const [line, col] = p.lineCol(e.loc.pos)
@@ -944,7 +966,7 @@ class Module {
 /// checked, each decl known to lift by its checker type, as one checked and lowered is, made of its exact type
 /// (Decl.exact). What the checker keeps of a declaration but a decl does not tell is lost: a literal type spelled
 /// otherwise than quoted spells it, a type a const holds, the value of an untyped int const but a literal, negated or not,
-/// whether a const depends on a let, the errors a function infers rather than lists, and what its tags warn of.
+/// the errors a function infers rather than lists, and what its tags warn of.
 class Linked {
 	private lift: Lift
 	private p: Program
@@ -1083,6 +1105,8 @@ class Linked {
 		const e = new Decl(name, null, new Tok("eof", Loc.at(0, name.length)),
 			["class", "class", "var", "function", "test", "type"][x.kind] as Syntax)
 		e.mutable = x.kind == decl.Var && (x.mods & decl.Readonly) == 0
+		e.lets = (x.mods & decl.UsesLet) != 0
+		e.users = null // summarized, like a module already checked from source
 		e.state = "done"
 		e.ahead = true
 		return e
@@ -1276,6 +1300,10 @@ class Failed { toString(): string { return "failed" } }
 
 /// A top-level declaration or test, checked in order or when first needed.
 class Decl {
+	/// Position of the declaration, kept after its syntax tree is dropped.
+	pos: i32
+	/// A variable initialized in source order, excluding generic statics.
+	eager = false
 	/// Dropped once handed on.
 	node: Node | null
 	/// Whether it was declared to the next stage ahead of being handed on.
@@ -1294,16 +1322,11 @@ class Decl {
 	/// The top-level declarations it references, and the last that recorded it as one.
 	deps: Decl[] = []
 	depOf: Decl | null = null
-	/// What running it may run ([Modules]): the functions, variables and class members it names and the classes it
-	/// constructs; a class's are those of its constructor and instance field initializers. And the last that recorded
-	/// it as one.
-	uses: Decl[] = []
-	userOf: Decl | null = null
-	/// Its order in the search of uses (strong): 0 before it, negated once its strongly connected uses are all found;
-	/// and the least order it reaches back to meanwhile. Then whether those loop, and whether it uses a let, transitively.
-	index = 0
-	low = 0
-	loops = false
+	/// Declarations in this module that use this one, until the module is checked.
+	users: Decl[] | null = []
+	/// The latest variable needed, the next declaration on the path to it, and whether it is a let.
+	need: Decl | null = null
+	via: Decl | null = null
 	lets = false
 	warning: Warning | null = null
 	errors = new Errors()
@@ -1314,6 +1337,7 @@ class Decl {
 	constructor(src: string, node: Node | null, at: Tok, kind = node!.kind) {
 		this.src = src
 		this.node = node
+		this.pos = node?.t.loc.pos ?? -1
 		this.kind = kind
 		this.at = at
 		this.mutable = node?.t.kind == "let"
@@ -1506,6 +1530,9 @@ class Checker {
 	/// C exports in this module. The linker checks names shared by different modules.
 	private cExports = new Set[string]()
 	private vars: Decl[] = []
+	private memberDecls: Decl[] = []
+	/// Uses of a let in a module already initialized, directly or through one of its declarations.
+	private importedLets: [Decl, Decl][] = []
 	/// Whether a type param's default is being read, whose constraints are checked where it is used.
 	private defaulting = false
 	private locals = new ScopedMap[Binding]()
@@ -1580,7 +1607,7 @@ class Checker {
 			this.prelude.set(show(t), new Binding(t, false, true))
 		}
 		const ts = endsWith(m.path, " @TypeScript") // whose functions may be tagged @Promise
-		for (const p of if (builtin(m.path) || indexOf(m.path, ": ") >= 0 && !ts) [] else first) {
+		for (const p of if (builtin(m.path) || indexOf(m.path, ": ") >= 0 && !ts) [] else preludeModules) {
 			const loaded = modules.load(p)
 			if (loaded instanceof Module) {
 				m.imports.push(loaded.bound())
@@ -1598,7 +1625,7 @@ class Checker {
 	/// and checks what each import names as soon as it is parsed, so that only the imports of the modules importing it
 	/// are kept meanwhile; in builtin/, once all its names are declared, so that its String and Array are known before
 	/// the modules it imports make strings and arrays. Then checks each.
-	check() {
+	check(): Initialization {
 		const ds: Decl[] = []
 		const imports: Node[] = []
 		const early = !builtin(this.m.path)
@@ -1641,9 +1668,17 @@ class Checker {
 		}
 		this.escapes()
 		this.reportFrozen()
-		for (const d of this.vars) {
-			this.cycles(d)
+		// Class members are checked on demand, so merge them back into source order within each phase.
+		stableSort(this.vars, (a, b) => if (a.mutable == b.mutable) a.pos < b.pos else !a.mutable)
+		this.initialization()
+		const lets: i32[] = []
+		for (const d of [...ds, ...this.memberDecls]) {
+			d.users = null
+			if (d.lets) {
+				lets.push(d.pos)
+			}
 		}
+		return { order: this.vars.map(d => d.pos), lets: lets }
 	}
 
 	/// Leaves out the warnings that comments expect, and warns of a comment that covers nothing or whose warning is not
@@ -1936,6 +1971,10 @@ class Checker {
 		}
 		const names = patternNames(operands(n)[0])
 		const d = new Decl(this.src, n, names[0].t)
+		if (n.kind == "var") {
+			d.eager = true
+			this.vars.push(d)
+		}
 		d.errors.listed = isTok(n.parts![0], "export") || this.text(names[0].t) == "main"
 		if (n.kind == "function") {
 			d.errors.owner = d
@@ -2249,53 +2288,43 @@ class Checker {
 			if (result) "result " else ""}type, as the type of C's \`${c}\` depends on the platform`)
 	}
 
-	/// Reports a variable among its own dependencies, or a const depending on a let, unless checking it failed
-	/// ([Modules]).
-	private cycles(d: Decl) {
-		const v = d.value ?? d
-		if (v.index == 0) {
-			strong(v)
+	/// Check uses against the fixed order. Walk backwards from the last variable to the first, so the first
+	/// visit to any caller finds its latest prerequisite. Recursive functions need no special treatment.
+	private initialization() {
+		const vars = [...this.vars].reverse()
+		for (const d of vars.filter(d => d.mutable && d.eager)) {
+			requirement(d)
 		}
-		if (d.failed) {
-			return
+		// These uses matter to consts, but impose no ordering among this module's lets.
+		for (const d of vars.filter(d => d.mutable && !d.eager)) {
+			requirement(d)
 		}
-		if (v.loops) {
-			this.report(d.at.loc, `\`${this.text(d.at)}\` depends on itself: ${this.chain(v, e => e == v)}`)
-		} else if (!d.mutable && v.lets) {
-			this.report(d.at.loc,
-				`\`${this.text(d.at)}\` is constant, so it cannot depend on a \`let\`: ${this.chain(v, e => e.mutable)}`)
+		for (const [d, user] of this.importedLets) {
+			requirement(d, [user])
 		}
-	}
-
-	/// The names along the shortest chain of uses from d to one that end holds for, a variable's value (Decl.value)
-	/// shown as the variable.
-	private chain(d: Decl, end: (e: Decl) => bool): string {
-		const seen = [d]
-		const from = [-1]
-		let i = 0
-		while (i < seen.length) {
-			for (const e of seen[i].uses) {
-				if (end(e)) {
-					const names = [e.name()]
-					let next = e
-					let j = i
-					while (j >= 0) {
-						if (seen[j].value != next) {
-							names.push(seen[j].name())
-						}
-						next = seen[j]
-						j = from[j]
-					}
-					return names.reverse().join(" -> ")
-				}
-				if (!seen.includes(e)) {
-					seen.push(e)
-					from.push(i)
-				}
+		for (const d of vars.filter(d => !d.mutable && d.eager)) {
+			requirement(d)
+		}
+		for (const d of this.vars) {
+			if (d.failed) {
+				continue
 			}
-			i++
+			const v = d.value ?? d
+			const need = v.need
+			const cycle = if (d.eager) null else lazyCycle(d, v)
+			const name = this.text(d.at)
+			if (cycle != null) {
+				this.report(d.at.loc, `\`${name}\` depends on itself: ${cycle}`)
+			} else if (need == null) {
+				continue
+			} else if (!d.mutable && v.lets) {
+				this.report(d.at.loc, `\`${name}\` is constant, so it cannot depend on a \`let\`: ${initChain(v, need)}`)
+			} else if (need == d) {
+				this.report(d.at.loc, `\`${name}\` depends on itself: ${initChain(v, need)}`)
+			} else if (d.eager && need.eager && need.users != null && d.mutable == need.mutable && need.pos > d.pos) {
+				this.report(d.at.loc, `\`${name}\` depends on \`${need.name()}\` declared later: ${initChain(v, need)}`)
+			}
 		}
-		return ""
 	}
 
 	/// ## Tests and assertions
@@ -2578,14 +2607,14 @@ class Checker {
 	}
 
 	/// The type of initializer p of variable b, if one name, or of top-level variable or field d, which is
-	/// initialized after its dependencies ([Modules]).
+	/// checked against source order ([Modules]).
 	private initial(p: Node, want: Type | null, b: Binding | null, d: Decl | null): Type {
 		const fns = unrun(p)
-		if (d != null) {
-			this.vars.push(d)
-			if (fns.length > 0) {
-				d.value = new Decl(d.src, d.node!, d.at)
-				d.uses.push(d.value)
+		if (d != null && fns.length > 0) {
+			d.value = new Decl(d.src, d.node!, d.at)
+			// Reading a stored function may run its body. Making it does not.
+			if (!d.eager) {
+				d.value.users!.push(d)
 			}
 		}
 		const init = this.init
@@ -3141,9 +3170,15 @@ class Checker {
 			}
 			a.warning = this.warning(m)
 			a.state = state
-			if (t.kind == "class" && this.wall < 0 && (f.static || m.kind == "method") && f.name != "constructor") {
-				a.decl = new Decl(this.src, m, m.t)
-				a.decl.mutable = m.kind != "method" && !has(m, "readonly")
+			if (t.kind == "class" && (f.static || this.wall < 0 && m.kind == "method") && f.name != "constructor") {
+				const d = new Decl(this.src, m, m.t)
+				d.mutable = m.kind != "method" && !has(m, "readonly")
+				a.decl = d
+				this.memberDecls.push(d)
+				if (m.kind != "method") {
+					d.eager = (t.params?.length ?? 0) == 0
+					this.vars.push(d)
+				}
 			}
 			if (t.fields?.some(e => e.name == f.name) == true) {
 				this.report(m.t.loc, `\`${f.name}\` is declared twice`)
@@ -3456,6 +3491,7 @@ class Checker {
 			const static = has(m, "static")
 			const a = about(t, this.key(m.t), static)
 			const builds = if (!static && this.key(m.t) == "constructor") t else null
+			this.user = a.decl ?? user
 			this.method = null
 			if (m.kind == "method") {
 				if (a.errors.method != null) {
@@ -3467,10 +3503,10 @@ class Checker {
 				&& a.state == "typed"
 				&& !isConstField(m)) {
 				this.initializer(m, fs[i], t)
-			} else if (fs.length == ms.length && fs[i].made) {
+			} else if (fs.length == ms.length && (fs[i].made || static && after(m, "=") == null)) {
 				if (fs[i].type.hasZero()) {
 					this.newed(m.t.loc, fs[i].type)
-				} else {
+				} else if (fs[i].made) {
 					this.report(m.t.loc, `\`${show(fs[i].type)}\` has no default value; give \`${
 						fs[i].name}\` an initial value or set it in the constructor`)
 				}
@@ -4856,9 +4892,16 @@ class Checker {
 	/// Records d as a use of the class member being checked, else of the declaration.
 	private use(d: Decl | null) {
 		const u = this.user ?? this.owner
-		if (u != null && d != null && d.userOf != u) {
-			d.userOf = u
-			u.uses.push(d)
+		if (u == null || d == null) {
+			return
+		}
+		const users = d.users
+		if (users != null) {
+			if (users.length == 0 || users[users.length - 1] != u) {
+				users.push(u)
+			}
+		} else if (d.mutable || d.lets) {
+			this.importedLets.push([d, u])
 		}
 	}
 
@@ -8315,41 +8358,69 @@ function aim(want: Type | null, kinds: TypeKind[]): Type | null {
 	return if (found.length == 1) found[0] else null
 }
 
-/// How many declarations the searches of uses visited, and those visited whose strongly connected uses are not all
-/// found yet.
-let visited = 0
-let pending: Decl[] = []
+/// A generic static has no fixed position. Its latest eager prerequisite says nothing about whether its
+/// initializer can reach the static again. Follow callers back to the initializer, stopping at eager values.
+function lazyCycle(d: Decl, init: Decl): string | null {
+	const work = [d]
+	const next = new HashMap[u64, Decl]()
+	let i = 0
+	while (i < work.length) {
+		const via = work[i]
+		i++
+		for (const u of via.users!) {
+			if (u == init) {
+				const names = [d.name()]
+				let at = via
+				while (at != d) {
+					names.push(at.name())
+					at = next.get(idOf(at))!
+				}
+				names.push(d.name())
+				return names.join(" -> ")
+			}
+			if (u != d && (!u.eager || u.value != null) && !next.has(idOf(u))) {
+				next.set(idOf(u), via)
+				work.push(u)
+			}
+		}
+	}
+	return null
+}
 
-/// Finds the strongly connected uses of d and of all it uses (Tarjan's), each marked as it is found with whether they
-/// loop and whether they reach a let, which those of what uses them then rest on.
-function strong(d: Decl): void {
-	visited++
-	d.index = visited
-	d.low = visited
-	pending.push(d)
-	for (const e of d.uses) {
-		if (e.index == 0) {
-			strong(e)
+/// Mark the callers of d, directly and through other declarations, keeping the path for diagnostics.
+function requirement(d: Decl, direct: Decl[] | null = null) {
+	const work = [d]
+	let i = 0
+	while (i < work.length) {
+		const via = work[i]
+		for (const u of if (i == 0 && direct != null) direct else via.users!) {
+			if (u.need == null) {
+				u.need = d
+				u.via = via
+				u.lets = d.mutable || direct != null
+				// Reading an eager variable does not run its initializer again. A stored
+				// function's body, unlike its initializer (u.value), can still run.
+				if (!u.eager || u.value != null) {
+					work.push(u)
+				}
+			}
 		}
-		if (e.index > 0 && e.low < d.low) {
-			d.low = e.low
-		}
+		i++
 	}
-	if (d.low == d.index) {
-		let i = pending.length - 1
-		while (pending[i] != d) {
-			i--
-		}
-		let lets = false
-		for (const j of i ... pending.length - 1) {
-			lets = lets || pending[j].uses.some(e => e.mutable || e.lets)
-		}
-		const loops = pending.length - i > 1 || d.uses.includes(d)
-		while (pending.length > i) {
-			const e = pending.pop()
-			e.index = -e.index
-			e.loops = loops
-			e.lets = lets
-		}
+}
+
+function initChain(from: Decl, to: Decl): string {
+	const names = [from.name()]
+	let d = from.via!
+	while (d != to) {
+		names.push(d.name())
+		d = d.via!
 	}
+	names.push(to.name())
+	// A cached declaration has the effect but no private chain beyond it.
+	while (d.users == null && d.lets && !d.mutable && d.via != null) {
+		d = d.via
+		names.push(d.name())
+	}
+	return names.join(" -> ")
 }

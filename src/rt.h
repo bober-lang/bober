@@ -32,9 +32,13 @@ int bober_frozen(void *p);
 void bober_gc_undumped(void);
 /// The base address of this isolate's top-level let variables.
 char *bober_lets_base(void);
+/// True once the const phase (isolate zero) has ended, including while initializing an isolate's lets.
+int bober_lets_started(void);
 /// Freezes everything reachable from top-level consts into read-only pages and starts the primary isolate's heap.
 void bober_freeze(void);
-/// Registers the program's top-level let initializer, run by each spawned isolate before its entry function.
+/// Appends a module's let initializer while running the const pass.
+void bober_add_lets(void (*fn)(void));
+/// Appends fn if given, then runs the list for the first isolate. Each spawn replays the same list.
 void bober_set_lets_init(void (*fn)(void));
 /// Starts fn in a new isolate on a new OS thread with the exported arguments; returns a handle for bober_spawn_join.
 uint64_t bober_spawn_start(void *fn, const void *args, const uint8_t *given, int64_t nargs);
@@ -206,6 +210,9 @@ long bober_io_open(const char *path, const char *mode);
 void bober_io_temporary(int fd, void *buffer);
 /// Closes fd, waking what waits on it. One waited on closes only so: the kernel watches by number, which another takes.
 long bober_io_close(int fd);
+/// Stable read storage shared until the fiber parks again, also available before let initialization.
+#define BOBER_IO_CHUNK 65536
+void *bober_io_scratch(void);
 /// Regular file reads and writes park the fiber and retain the original file across close.
 /// Up to n bytes into buf; 0 at the end.
 long bober_io_read(int fd, void *buf, unsigned long n);

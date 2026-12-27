@@ -1,14 +1,14 @@
 //! The system as std reaches it: files, sockets, paths and processes. A failure throws an IoError.
 
-import { BOBER_IO_AGAIN, BOBER_IO_HOST, bober_arg, bober_entropy, bober_io_accept, bober_io_chmod, bober_io_close,
+import { BOBER_IO_AGAIN, BOBER_IO_CHUNK, BOBER_IO_HOST, bober_arg, bober_entropy, bober_io_accept, bober_io_chmod, bober_io_close,
 	bober_io_connected, bober_io_copy, bober_io_dial, bober_io_exe, bober_io_idle, bober_io_ip, bober_io_ip_text,
 	bober_io_isatty, bober_io_kill, bober_io_kind, bober_io_list, bober_io_listen, bober_io_lock, bober_io_mkdir,
 	bober_io_name, bober_io_open, bober_io_pipe, bober_io_read, bober_io_readlink, bober_io_ready, bober_io_reap,
-	bober_io_recvfrom, bober_io_remove, bober_io_rename, bober_io_reset, bober_io_sendto, bober_io_shutdown,
+	bober_io_recvfrom, bober_io_remove, bober_io_rename, bober_io_reset, bober_io_scratch, bober_io_sendto, bober_io_shutdown,
 	bober_io_size, bober_io_start, bober_io_stat, bober_io_symlink, bober_io_sync, bober_io_write, bober_io_write_at,
 	bober_mono, bober_tz } from "../src/rt.h"
 
-import { fromC } from "./c"
+import { fromC, fromCN } from "./c"
 import { IoError, Kind } from "./error"
 import { String, fromSlice, mapped, readFd } from "./string"
 
@@ -25,22 +25,14 @@ function checked(r: i64, op: string, what: string): i64 throws IoError {
 	return r
 }
 
-const chunk: i32 = 1 << 16
+/// The runtime fills shared scratch only after resuming. Copy the bytes before parking again.
+/// Larger buffers have their own non-moving storage (src/gc.c).
+function buffer(n: i32): u8[] | u64 {
+	return if (n < 0 || n > BOBER_IO_CHUNK) new u8[](n) else bober_io_scratch()
+}
 
-// File reads need stable storage while parked. All buffers here exceed the moving heap's 8 KiB limit (src/gc.c).
-// The runtime fills shared scratch space only after resuming, and the caller copies the bytes
-// before it parks again. Initialized on demand because a const initializer may read before lets run.
-let scratch: u8[] | null = null
-
-/// What a read of up to n bytes reads into.
-function buffer(n: i32): u8[] {
-	if (n < 0 || n > chunk) {
-		return new u8[](n)
-	}
-	if (scratch == null) {
-		scratch = new u8[](chunk)
-	}
-	return scratch!
+function bytes(buf: u8[] | u64, n: i32): string {
+	return if (buf instanceof u64) fromCN(buf, n as u64) else fromSlice(buf, 0, n)
 }
 
 /// An open file or socket. A call that can wait parks its fiber alone, until by, a monotonic() time, 0 for no limit,
@@ -107,7 +99,7 @@ export class Handle {
 	read(n: i32, by: i64 = 0): string | null throws IoError {
 		const buf = buffer(n)
 		const got = this.waited(false, by, "read", () => bober_io_read(this.fd, buf, n as u64)) as i32
-		return if (got == 0) null else fromSlice(buf, 0, got)
+		return if (got == 0) null else bytes(buf, got)
 	}
 
 	/// Size of the file in bytes, or < 0 if fstat fails.
@@ -150,7 +142,7 @@ export class Handle {
 		const port = new i32[](1)
 		const got = this.waited(false, by, "receive",
 			() => bober_io_recvfrom(this.fd, buf, n as u64, host, port)) as i32
-		return [fromSlice(buf, 0, got), upToNul(host), port[0] as u16]
+		return [bytes(buf, got), upToNul(host), port[0] as u16]
 	}
 
 	/// Sends data as one datagram to host and port.
@@ -358,13 +350,13 @@ export class DirEntry {
 
 /// The entries of the directory at path.
 export function readDir(path: string): DirEntry[] throws IoError {
-	// As for read, only the resumed fiber fills scratch, and copies the entries before parking again.
-	let capacity: i32 = 1 << 12
-	let buf = buffer(capacity)
+	// Above the moving heap's limit so the address holds while parked.
+	let capacity: i32 = 1 << 13
+	let buf = new u8[](capacity)
 	let n = checked(bober_io_list(cPath("readDir", path), buf, capacity as u64), "readDir", path) as i32
 	while (n > capacity) {
 		capacity = 2 * n // with room for what is added meanwhile
-		buf = buffer(capacity)
+		buf = new u8[](capacity)
 		n = checked(bober_io_list(path, buf, capacity as u64), "readDir", path) as i32
 	}
 	const entries: DirEntry[] = []

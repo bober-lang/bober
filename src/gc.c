@@ -253,6 +253,7 @@ void bober_gc_undumped(void) {
 }
 
 char *bober_lets_base(void) { return h_.lets; }
+int bober_lets_started(void) { return h_.id != 0; }
 
 int bober_frozen(void *p) {
   uintptr_t a = (uintptr_t)p - (uintptr_t)heap;

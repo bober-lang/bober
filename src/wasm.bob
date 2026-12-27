@@ -17,7 +17,7 @@ import { showType } from "./bc/show"
 import { listed, miscast } from "./emit"
 import { CompileError, bug } from "./error"
 import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
-import { builtin, builtinPath } from "./root"
+import { builtinPath } from "./root"
 // expect-lint: nondeterministic
 import { BinaryenAddDataSegment, BinaryenAddFloat32, BinaryenAddFloat64, BinaryenAddFunctionExport,
 	BinaryenAddFunctionImport, BinaryenAddFunctionWithHeapType, BinaryenAddGlobal, BinaryenAddInt32, BinaryenAddInt64,
@@ -195,9 +195,7 @@ class Wasm {
 				this.decl(d)
 			}
 		}
-		for (const m of 0 ... p.modules.length - 1) {
-			this.init(m)
-		}
+		this.init(main)
 		this.start(main, tests)
 		this.exports()
 		while (this.pending.length > 0) {
@@ -251,6 +249,7 @@ class Wasm {
 			}
 		} else if (x.kind == decl.Var) {
 			this.made.set(this.fn(d), true)
+			BinaryenAddGlobal(this.m, `${this.fn(d)}:ready`, this.i32, true, this.i32c(0))
 			// A global's initializer must be constant. Run any loops that build its zero before module inits.
 			this.begin([], x.module)
 			const z = this.zero(x.type)
@@ -267,6 +266,10 @@ class Wasm {
 			}
 			if (this.lazy(d)) {
 				this.once(`${this.fn(d)}:set`, x.module)
+				if ((x.mods & decl.Readonly) == 0) {
+					this.check(BinaryenGlobalGet(this.m, "letsStarted", this.i32),
+						`access to mutable static \`${this.name(d)}\` during const initialization`)
+				}
 				this.initialize(d)
 				this.finish(this.accessor(d), this.none)
 			}
@@ -277,10 +280,16 @@ class Wasm {
 	private lazy(d: i32): bool { return this.p.decls[d].env != 0 }
 	private accessor(d: i32): string { return `${this.fn(d)}:at` }
 
-	/// Initializes var decl d if lazy and not yet.
-	private touch(d: i32) {
-		if (this.p.decls[d].kind == decl.Var && this.lazy(d)) {
+	/// A lazy accessor starts its initializer once. A second access while it is running still has to trap.
+	private touch(d: i32, read: bool) {
+		if (this.p.decls[d].kind != decl.Var) {
+			return
+		}
+		if (this.lazy(d)) {
 			this.emit(BinaryenCall(this.m, this.accessor(d), [], 0, this.none))
+		}
+		if (read || this.lazy(d)) {
+			this.check(BinaryenGlobalGet(this.m, `${this.fn(d)}:ready`, this.i32), `read of \`${this.name(d)}\` before initialization`)
 		}
 	}
 
@@ -297,28 +306,23 @@ class Wasm {
 		return if (this.p.method(d)) [x.code()!.locals[0].type, ...ps] else ps
 	}
 
-	/// The init of module m, which runs once: the inits of the modules it depends on, and of builtin/ but in builtin/,
-	/// then the initializers of its vars, static fields too, in order.
-	private init(m: i32) {
-		const p = this.p
-		this.once(`inited#${m}`, m)
-		const deps = p.modules[m].deps.slice(0, p.modules[m].deps.length)
-		if (!builtin(p.modules[m].path)) {
-			for (const k of 0 ... p.modules.length - 1) {
-				if (builtin(p.modules[k].path) && !deps.includes(k)) {
-					deps.push(k)
-				}
-			}
-		}
-		for (const k of deps) {
-			this.emit(BinaryenCall(this.m, `init#${k}`, [], 0, this.none))
-		}
-		for (const d of p.modules[m].inits) {
+	/// Both passes in import postorder, once even if the host calls start again.
+	private init(main: i32) {
+		BinaryenAddGlobal(this.m, "letsStarted", this.i32, true, this.i32c(0))
+		this.once("inited", main)
+		const [consts, lets] = this.p.initPhases(main)
+		this.phase(consts)
+		this.emit(BinaryenGlobalSet(this.m, "letsStarted", this.i32c(1)))
+		this.phase(lets)
+		this.finish("init", this.none)
+	}
+
+	private phase(vars: i32[]) {
+		for (const d of vars) {
 			if (this.made.has(this.fn(d)) && !this.lazy(d)) {
 				this.initialize(d)
 			}
 		}
-		this.finish(`init#${m}`, this.none)
 	}
 
 	/// Starts a function of module m that returns at once but the first time, as flag, a global, tells.
@@ -336,6 +340,7 @@ class Wasm {
 			this.pushCall(this.initName(d), [], t)
 			this.emit(BinaryenGlobalSet(this.m, this.fn(d), this.cast(this.pop(), t)))
 		}
+		this.emit(BinaryenGlobalSet(this.m, `${this.fn(d)}:ready`, this.i32c(1)))
 	}
 
 	/// The export start: main's module initialized, then main called, or each test by the host's test; the exit status.
@@ -343,7 +348,7 @@ class Wasm {
 		const p = this.p
 		const s = this.strType()
 		this.begin([], main)
-		this.emit(BinaryenCall(this.m, `init#${main}`, [], 0, this.none))
+		this.emit(BinaryenCall(this.m, "init", [], 0, this.none))
 		let r = this.i32c(0)
 		for (const d of p.modules[main].decls) {
 			const x = p.decls[d]
@@ -614,12 +619,12 @@ class Wasm {
 			case op.Uses: this.equals.set(this.norm(p.items(p.decls[n].type)[0]), n)
 			case op.Global:
 				const x = p.decls[n]
-				this.touch(n)
+				this.touch(n, true)
 				this.push(if (x.kind == decl.Function) this.value(n)
 					else BinaryenGlobalGet(this.m, this.fn(n), this.val(x.type)), x.type)
 			case op.SetGlobal:
 				const t = p.decls[n].type
-				this.touch(n)
+				this.touch(n, false)
 				this.emit(BinaryenGlobalSet(this.m, this.fn(n), this.cast(this.pop(), t)))
 			case op.False, op.True: this.push(this.i32c(if (o == op.True) 1 else 0), kind.Bool)
 			case op.Null: this.push(this.i32c(0), kind.Null)

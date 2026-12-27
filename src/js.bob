@@ -20,7 +20,7 @@ import { listed, miscast } from "./emit"
 import { specifier } from "./dts"
 import { CompileError, bug } from "./error"
 import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
-import { builtin, builtinPath } from "./root"
+import { builtinPath } from "./root"
 
 /// Translates p, monomorphized for its module main, into the ES module at path, whose export start($h) runs main, or
 /// with tests its tests, and gives the exit status.
@@ -89,9 +89,9 @@ class Js {
 	/// Thunks to make once the decls are: thrown values' showing and functions' adapters.
 	private pending: (() => void throws CompileError)[] = []
 	/// Async call-graph reverse edges: callee node -> callers that must be async if callee is. A node is d:D function
-	/// or test decl D, i:D var or field D's initializer, a:D lazy var D's accessor, m:M module M's init, c:C class C's
-	/// initializer, t:T any function value of type T, h:N host import N, s:D the showing of a thrown value by D, and
-	/// ad:F:T the adapter of a function of type F to T.
+	/// or test decl D, i:D var or field D's initializer, a:D lazy var D's accessor, init the program's initialization,
+	/// c:C class C's initializer, t:T any function value of type T, h:N host import N, s:D the showing of a thrown
+	/// value by D, and ad:F:T the adapter of a function of type F to T.
 	private rev = new HashMap[string, string[]]()
 	// The function being emitted.
 	private curNode = ""
@@ -125,7 +125,7 @@ class Js {
 		this.any = p.type(kind.Union)
 	}
 
-	/// Translates the decls, each module's init and start, then the functions pending.
+	/// Translates the decls, init and start, then the functions pending.
 	run(main: i32, tests: bool) throws CompileError | ParseError {
 		const p = this.p
 		for (const x of p.decls) {
@@ -143,9 +143,7 @@ class Js {
 				this.decl(d)
 			}
 		}
-		for (const m of 0 ... p.modules.length - 1) {
-			this.init(m)
-		}
+		this.init(main)
 		this.start(main, tests)
 		while (this.pending.length > 0) {
 			const f = this.pending.pop()
@@ -243,12 +241,18 @@ class Js {
 			}
 		} else if (x.kind == decl.Var) {
 			this.made.set(this.fn(d), true)
+			this.top.push(`let $ready_${d} = false;`)
 			this.top.push(`let ${this.fn(d)} = ${this.zero(x.type)};`)
 			if (code != null) {
 				this.define(this.initName(d), `i:${d}`, d, code, [], x.type, false)
 			}
 			if (this.lazy(d)) {
-				this.once(`set_${d}`, this.accessor(d), `a:${d}`, x.module, () => this.initialize(d))
+				this.once(`set_${d}`, this.accessor(d), `a:${d}`, x.module, () => {
+					if ((x.mods & decl.Readonly) == 0) {
+						this.check("$letsStarted", `access to mutable static \`${this.name(d)}\` during const initialization`)
+					}
+					this.initialize(d)
+				})
 			}
 		}
 	}
@@ -259,10 +263,16 @@ class Js {
 	private initName(d: i32): string { return `$init_${d}` }
 	private name(d: i32): string { return this.p.strings[this.p.decls[d].name] }
 
-	/// Initializes var decl d if lazy and not yet.
-	private touch(d: i32) {
-		if (this.p.decls[d].kind == decl.Var && this.lazy(d)) {
+	/// A lazy accessor starts its initializer once. A second access while it is running still has to trap.
+	private touch(d: i32, read: bool) {
+		if (this.p.decls[d].kind != decl.Var) {
+			return
+		}
+		if (this.lazy(d)) {
 			this.emit(`${this.calls(`a:${d}`, `${this.accessor(d)}()`)};`)
+		}
+		if (read || this.lazy(d)) {
+			this.check(`$ready_${d}`, `read of \`${this.name(d)}\` before initialization`)
 		}
 	}
 
@@ -273,27 +283,23 @@ class Js {
 		return if (this.p.method(d)) [x.code()!.locals[0].type, ...ps] else ps
 	}
 
-	/// Module init: runs once, initializing deps (and builtin/) then this module's non-lazy vars.
-	private init(m: i32) {
-		const p = this.p
-		const deps = [...p.modules[m].deps]
-		if (!builtin(p.modules[m].path)) {
-			for (const k of 0 ... p.modules.length - 1) {
-				if (builtin(p.modules[k].path) && !deps.includes(k)) {
-					deps.push(k)
-				}
+	/// Both passes in import postorder, once even if the host calls start again.
+	private init(main: i32) {
+		this.top.push("let $letsStarted = false;")
+		this.once("inited", "$init", "init", main, () => {
+			const [consts, lets] = this.p.initPhases(main)
+			this.phase(consts)
+			this.emit("$letsStarted = true;")
+			this.phase(lets)
+		})
+	}
+
+	private phase(vars: i32[]) {
+		for (const d of vars) {
+			if (this.made.has(this.fn(d)) && !this.lazy(d)) {
+				this.initialize(d)
 			}
 		}
-		this.once(`inited_${m}`, `$mod_${m}`, `m:${m}`, m, () => {
-			for (const k of deps) {
-				this.emit(`${this.calls(`m:${k}`, `$mod_${k}()`)};`)
-			}
-			for (const d of p.modules[m].inits) {
-				if (this.made.has(this.fn(d)) && !this.lazy(d)) {
-					this.initialize(d)
-				}
-			}
-		})
 	}
 
 	/// Emits function name of module m, which runs the code build emits but the first time, as $flag tells.
@@ -313,6 +319,7 @@ class Js {
 			this.pushCall(`i:${d}`, `${this.initName(d)}()`, t)
 			this.emit(`${this.fn(d)} = ${this.cast(this.pop(), t)};`)
 		}
+		this.emit(`$ready_${d} = true;`)
 	}
 
 	/// Exported entry start($h): initializes main's module, then runs main or each test; returns exit status.
@@ -320,7 +327,7 @@ class Js {
 		const p = this.p
 		this.begin("start", main)
 		this.emit("$h = _h;")
-		this.emit(`${this.calls(`m:${main}`, `$mod_${main}()`)};`)
+		this.emit(`${this.calls("init", "$init()")};`)
 		let r = "0"
 		for (const d of p.modules[main].decls) {
 			const x = p.decls[d]
@@ -536,11 +543,11 @@ class Js {
 			case op.Uses: this.equals.set(this.norm(p.items(p.decls[n].type)[0]), n)
 			case op.Global:
 				const x = p.decls[n]
-				this.touch(n)
+				this.touch(n, true)
 				this.push(if (x.kind == decl.Function) this.value(n) else this.fn(n), x.type)
 			case op.SetGlobal:
 				const t = p.decls[n].type
-				this.touch(n)
+				this.touch(n, false)
 				this.emit(`${this.fn(n)} = ${this.cast(this.pop(), t)};`)
 			case op.False, op.True: this.pushConst(if (o == op.True) "true" else "false", kind.Bool)
 			case op.Null: this.pushConst("null", kind.Null)

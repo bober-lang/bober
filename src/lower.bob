@@ -10,16 +10,17 @@ import { deflate } from "../std/compress/deflate"
 import { Writer } from "../std/encoding/binary"
 import { parseFloat } from "../std/float"
 import { readFile } from "../std/fs"
+import { clean } from "../std/fs/path"
 import { Identity, hash } from "../std/hash"
 import { inf, max, min } from "../std/math"
-import { chr, codePoint, unquoted } from "../std/string"
+import { chr, codePoint, split, unquoted } from "../std/string"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Access, Binding, Checked, Iteration, Selection, after, arrowBody, bodyOf, check, child, compared, constraint,
+import { Access, Binding, Checked, Initialization, Iteration, Selection, after, arrowBody, bodyOf, check, child, compared, constraint,
 	deflation, element, functional, has, isDistinct, isLink, isTok, isTypeValue, methodsOf, operands, optional, segment,
 	selfOf, show as showType, sourceOf, standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding, writes } from "./check"
 import { CompileError, bug } from "./error"
@@ -111,17 +112,17 @@ export class Lower implements Checked {
 		})
 	}
 
-	done(path: string, p: Parser) {
+	done(path: string, p: Parser, init: Initialization) {
 		const u = this.unit(path)
 		u.src = p.src // which decl sets, unless the module declares nothing
-		this.trying(() => u.finish(p))
+		this.trying(() => u.finish(p, init))
 	}
 
 	embed(path: string, value: Binding, bytes: string, inflate: Binding | null, src: string) {
 		const u = this.unit(path)
 		this.trying(() => {
 			const p = this.lift.prog
-			const d = u.entry(value.symbol, -1, "value", decl.Var, decl.Export | decl.Readonly, String, null, null)
+			const d = u.entry(value.symbol, -1, "value", decl.Var, decl.Export | decl.Readonly, String, null)
 			value.entry = d
 			const c = new Code()
 			if (inflate == null) {
@@ -130,7 +131,7 @@ export class Lower implements Checked {
 				const f = inflate.entry
 				p.modules[u.m].imports.push({ pos: 0, spec: p.intern("std/compress/deflate"), module: p.decls[f].module,
 					ns: 0, names: [[f, 0]] })
-				u.refer(d, f)
+				p.modules[u.m].deps = [p.decls[f].module]
 				c.add(op.Str, p.intern(deflate(bytes, deflation)))
 				c.add(op.Int, kind.I32, p.int(bytes.length as i64))
 				c.add(op.Call, f)
@@ -215,8 +216,24 @@ export class Lower implements Checked {
 		}
 		return this.top(symbol)
 			?? this.unit(path).entry(symbol, -1, name, if (name == "Future") decl.Class else decl.Function, decl.Export,
-				Null, null, null)
+				Null, null)
 	}
+}
+
+/// A stable import key, independent of the working directory and of where dependencies were installed.
+/// Keep relative paths distinct from package names and the suffix distinguishing bindings of one header.
+function initPath(spec: string, path: string): string {
+	const tag = indexOf(path, ": ")
+	let key = clean(spec)
+	if (startsWith(spec, ".") && !startsWith(key, "../")) {
+		key = "./" + key
+	} else if (startsWith(spec, "@") && split(key, "/").length == 2) {
+		key += "/" + segment(key)
+	}
+	if (tag >= 0) {
+		return key + path.slice(tag, path.length)
+	}
+	return if (endsWith(key, ".bob")) key else key + ".bob"
 }
 
 /// A module being lowered.
@@ -226,10 +243,9 @@ class Unit {
 	/// Its module.
 	m: i32
 	src = ""
-	/// Its top-level decls, and its variables and static fields, each in the order its declarations are lowered, as
+	/// Its top-level decls in the order its declarations are lowered, as
 	/// listed while listing: when a declaration is lowered, not declared ahead.
 	tops: i32[] = []
-	vars: i32[] = []
 	private listing = false
 	/// Where the declaration whose type is being lowered is.
 	private at = 0
@@ -237,8 +253,6 @@ class Unit {
 	private jobs: (() => void)[] = []
 	/// By where its node is, each decl declared by one, whose doc comments are those of the node.
 	private owners = new HashMap[i32, i32]()
-	/// Per decl, the decls of the module its code refers to or it owns, which a variable is initialized after.
-	private refs = new HashMap[i32, i32[]]()
 	/// By checker type id, the type params of the code a local class or interface is in, which its decl's owners have.
 	private outer = new HashMap[i32, Type[]]()
 
@@ -305,7 +319,7 @@ class Unit {
 				const body = bodyOf(n)
 				const extern = body == null && indexOf(this.path(), ": ") >= 0 // a C header's, not an intrinsic's
 				const d = this.entry(symbolOf(name), -1, text, decl.Function,
-					mods | (if (extern) decl.Extern else 0), t, n, null)
+					mods | (if (extern) decl.Extern else 0), t, n)
 				this.generic(ps, d)
 				this.later(() => {
 					this.prog.decls[d].params = this.typeParams(ps)
@@ -315,14 +329,14 @@ class Unit {
 						this.body(d, t, null, child(n, "params"), body, t.params ?? noTypes))
 				})
 			case "var":
-				const d = this.entry(symbolOf(name), -1, text, decl.Var, mods, t, n, this.vars)
+				const d = this.entry(symbolOf(name), -1, text, decl.Var, mods, t, n)
 				this.later(() => {
 					this.tagged(d, n)
 					this.define(d, this.ty(t, true), this.initializer(d, n, t, null, []))
 				})
 			case "class": this.klass(n, symbolOf(name), text, mods, -1)
 			case "type":
-				const d = this.entry(symbolOf(name), -1, text, decl.Alias, mods, t, n, null)
+				const d = this.entry(symbolOf(name), -1, text, decl.Alias, mods, t, n)
 				this.generic(ps, d)
 				if (isDistinct(n)) {
 					this.l.lift.nominals.set(t.alias!.id, d)
@@ -344,7 +358,7 @@ class Unit {
 		this.outer.set(t.id, outer)
 		const k: decl.Kind = if (n.t.kind == "class") decl.Class else decl.Interface
 		// A local one is new, never declared ahead, though its function may have another of its name.
-		const d = if (owner < 0) this.entry(symbol, owner, name, k, mods, t, n, null)
+		const d = if (owner < 0) this.entry(symbol, owner, name, k, mods, t, n)
 			else this.l.newDecl(this.m, owner, name, k, mods, t)
 		this.owners.set(n.t.loc.pos, d)
 		if (this.l.lift.nominals.get(t.id) == null) {
@@ -352,13 +366,9 @@ class Unit {
 			this.l.lift.nominals.set(t.id, d)
 			this.generic(t.params ?? noTypes, d)
 		}
-		// A local one is declared as its function is lowered, after listing: list its statics now.
-		const listing = this.listing
-		this.listing = listing || owner >= 0
 		for (const p of child(n, "members")!.parts!) {
 			this.member(p, t, d, mods)
 		}
-		this.listing = listing
 		this.later(() => {
 			this.at = n.t.loc.pos
 			const x = this.prog.decls[d]
@@ -386,12 +396,9 @@ class Unit {
 		const k: decl.Kind = if (p.kind == "method") decl.Function else decl.Var
 		const self = if (has(p, "static")) null else selfOf(t)
 		const pt = p.type!
-		const md = this.entry("", d, key, k, pm, pt, p, if (k == decl.Var && self == null) this.vars else null)
+		const md = this.entry("", d, key, k, pm, pt, p)
 		if (t.kind == "class") {
 			(p.ref as Access).member.entry = md
-		}
-		if (self != null && (k == decl.Var || key == "constructor")) {
-			this.depend(d, md) // what new runs ([Modules])
 		}
 		this.later(() => {
 			this.tagged(md, p)
@@ -545,9 +552,8 @@ class Unit {
 	}
 
 	/// Drops the source, keeping its hash, where its lines end and its comments, which p parsed, then lists the module's
-	/// top-level decls, and its variables in the order they are initialized: consts, then lets, each after those it
-	/// depends on ([Modules]).
-	finish(p: Parser) {
+	/// top-level decls and its variables in initialization order ([Modules]).
+	finish(p: Parser, init: Initialization) {
 		const m = this.prog.modules[this.m]
 		m.source = sourceHash(m.path, hash(this.src))
 		for (const i of 0 ... p.comments.length - 1) {
@@ -576,53 +582,27 @@ class Unit {
 				}
 			}
 		}
-		const order: i32[] = []
-		const seen = new HashMap[i32, bool]()
-		for (const consts of [true, false]) {
-			for (const v of this.vars) {
-				if (((this.prog.decls[v].mods & decl.Readonly) != 0) == consts) {
-					this.visit(v, seen, order)
-				}
+		for (const pos of init.lets) {
+			const d = this.owners.get(pos)
+			if (d != null) {
+				this.prog.decls[d].mods |= decl.UsesLet
 			}
 		}
 		m.decls = this.tops
-		m.inits = order
-	}
-
-	/// Adds to order the variables d depends on, then d if it is one.
-	private visit(d: i32, seen: HashMap[i32, bool], order: i32[]) {
-		if (seen.has(d)) {
-			return
+		m.inits = init.order.map(pos => this.owners.get(pos)).filter(d => d != null).map(d => d!)
+		// Keep the original imports for tools. Cache the ordered edges once, including aliased imports.
+		const keys = new HashMap[i32, string]()
+		for (const x of m.imports) {
+			const key = initPath(this.prog.strings[x.spec], this.prog.modules[x.module].path)
+			const old = keys.get(x.module)
+			if (old == null) {
+				m.deps.push(x.module)
+			}
+			if (old == null || key < old) {
+				keys.set(x.module, key)
+			}
 		}
-		seen.set(d, true)
-		for (const r of this.refs.get(d) ?? []) {
-			this.visit(r, seen, order)
-		}
-		const x = this.prog.decls[d]
-		if (x.kind == decl.Var && (x.owner < 0 || (x.mods & decl.Static) != 0)) {
-			order.push(d)
-		}
-	}
-
-	/// Records that d's code refers to on, of the module.
-	depend(d: i32, on: i32) {
-		const rs = this.refs.get(d)
-		if (rs == null) {
-			this.refs.set(d, [on])
-		} else if (!rs.includes(on)) {
-			rs.push(on)
-		}
-	}
-
-	/// Records that the code of decl from refers to decl d: of this module, as a dependency of from, else of the module.
-	refer(from: i32, d: i32) {
-		const m = this.prog.decls[d].module
-		const deps = this.prog.modules[this.m].deps
-		if (m == this.m) {
-			this.depend(from, d)
-		} else if (!deps.includes(m)) {
-			deps.push(m)
-		}
+		sortBy(m.deps, (a, b) => keys.get(a)! < keys.get(b)!)
 	}
 
 	/// The bytecode type of t, in code g if it is in one. A literal type is its base type unless exact: in a union,
@@ -767,10 +747,9 @@ class Unit {
 	}
 
 	/// The decl of name in owner, -1 for none, of the checker's symbol if top-level, of type t, declared by n if any:
-	/// declared ahead, or else now; added to tops if top-level and to list when lowered, so that they are in the order
+	/// declared ahead, or else now; added to tops if top-level when lowered, so that they are in the order
 	/// its declarations are lowered whatever was declared ahead, and a module is lowered the same in every program.
-	entry(symbol: string, owner: i32, name: string, k: decl.Kind, mods: i32, t: Type, n: Node | null,
-		list: i32[] | null): i32 {
+	entry(symbol: string, owner: i32, name: string, k: decl.Kind, mods: i32, t: Type, n: Node | null): i32 {
 		const ahead = if (owner < 0) this.l.lift.entries.get(symbol) ?? -1 else this.prog.find(this.m, owner, name)
 		const d = if (ahead >= 0) ahead else this.l.newDecl(this.m, owner, name, k, mods, t)
 		if (ahead >= 0) {
@@ -794,11 +773,8 @@ class Unit {
 				}
 			})
 		}
-		if (this.listing) {
-			if (owner < 0) {
-				this.tops.push(d)
-			}
-			list?.push(d)
+		if (this.listing && owner < 0) {
+			this.tops.push(d)
 		}
 		return d
 	}
@@ -950,7 +926,7 @@ class Gen {
 	u: Unit
 	prog: Program
 	code = new Code()
-	/// The decl the code is of, whose dependencies its refs are and which nested decls are in.
+	/// The decl the code is of, which nested decls are in.
 	owner: i32
 	result: Type
 	outer: Gen | null
@@ -1865,7 +1841,7 @@ class Gen {
 				this.op(op.Return)
 			case "throw":
 				this.expr(x!)
-				this.op(op.Throw, this.ref(this.u.l.builtin("thrown")), this.u.list([x!.type!], false, this))
+				this.op(op.Throw, this.u.l.builtin("thrown"), this.u.list([x!.type!], false, this))
 			case "assert":
 				const was = this.asserting
 				this.asserting = true
@@ -2132,7 +2108,7 @@ class Gen {
 		}
 		const d = this.global(p)
 		if (d != null) {
-			const at = new Place(op.Global, op.SetGlobal, this.ref(d), this.exact(this.ownerArgs(p)))
+			const at = new Place(op.Global, op.SetGlobal, d, this.exact(this.ownerArgs(p)))
 			at.type = this.varType(d, p)
 			return at
 		}
@@ -2194,7 +2170,7 @@ class Gen {
 	private slot(o: Type, name: string): Place {
 		const d = if (o.kind == "class") this.u.l.member(o, name) else null
 		if (d != null && this.prog.decls[d].kind == decl.Var) {
-			return new Place(op.Member, op.SetMember, this.ref(d))
+			return new Place(op.Member, op.SetMember, d)
 		}
 		return new Place(op.Field, op.SetField, this.prog.intern(name))
 	}
@@ -2599,7 +2575,7 @@ class Gen {
 		if (t.kind == "function") {
 			this.taint(d)
 		}
-		this.op(op.Global, this.ref(d), this.typeArgs(p))
+		this.op(op.Global, d, this.typeArgs(p))
 		this.spellArgs(p)
 		return if (this.prog.decls[d].kind == decl.Var) this.varType(d, p) else this.ty(t)
 	}
@@ -2706,7 +2682,7 @@ class Gen {
 			for (const l of ps) {
 				g.op(op.Local, l)
 			}
-			g.op(op.Call, g.ref(m), g.typeArgs(p, o))
+			g.op(op.Call, m, g.typeArgs(p, o))
 			g.op(if (f.base!.kind == "null") op.Drop else op.Return)
 		})
 		return this.ty(f)
@@ -2787,7 +2763,7 @@ class Gen {
 		if (d != null && this.prog.decls[d].kind != decl.Var) {
 			this.taint(d)
 			this.args(f, args, caller, (this.prog.decls[d].mods & decl.Extern) != 0)
-			this.op(op.Call, this.ref(d), this.typeArgs(callee))
+			this.op(op.Call, d, this.typeArgs(callee))
 			this.spellArgs(callee)
 			return r
 		}
@@ -2828,7 +2804,7 @@ class Gen {
 			else o.each(shape => fields(shape).some(member => member.name == name && !member.method))
 		if (field) {
 			if (m != null) {
-				caller.op(op.Member, caller.ref(m))
+				caller.op(op.Member, m)
 			} else {
 				caller.op(op.Field, this.prog.intern(name))
 			}
@@ -2843,7 +2819,7 @@ class Gen {
 			this.op(op.CallMethod, this.prog.intern(name), f.types?.length ?? 0)
 			this.op(op.Cast, r) // of the type it has, which an operator on it goes by; emit's callMethod gives any
 		} else {
-			this.op(op.Call, this.ref(m), this.typeArgs(callee, o))
+			this.op(op.Call, m, this.typeArgs(callee, o))
 			this.spellArgs(callee)
 		}
 	}
@@ -3088,11 +3064,11 @@ class Gen {
 	/// A call of method name of the string or array o, with it and the args on the stack.
 	private method(o: Type, name: string) {
 		const c = methodsOf(o)!
-		this.op(op.Call, this.ref(this.u.l.member(c, name)!), this.u.list(c.params ?? noTypes, false, this))
+		this.op(op.Call, this.u.l.member(c, name)!, this.u.list(c.params ?? noTypes, false, this))
 	}
 
 	/// A call of builtin/'s function name with type args ts.
-	private callBuiltin(name: string, ts: i32) { this.op(op.Call, this.ref(this.u.l.builtin(name)), ts) }
+	private callBuiltin(name: string, ts: i32) { this.op(op.Call, this.u.l.builtin(name), ts) }
 
 	/// Before a call of function d, or taking it as a value, keeps the tests from being cached where d is C's, of an
 	/// import not @Deterministic, nor of src/rt.h, whose functions tell the run time themselves; unless here is C,
@@ -3134,7 +3110,6 @@ class Gen {
 				this.op(op.Array, this.ty(t), t.types?.length ?? 0, 0)
 			default:
 				if (t.kind == "class") {
-					this.ref(this.u.nominal(t, this)) // so that a variable initialized by it comes after what its new runs
 					const c = t.member("constructor")
 					if (c != null) {
 						this.args(c, args, this)
@@ -3169,7 +3144,6 @@ class Gen {
 		body: (g: Gen) => void throws E) throws E | CompileError {
 		const nth = this.prog.decls[this.owner].members.length
 		const d = this.u.l.newDecl(this.u.m, this.owner, if (name == "") `${nth}` else name, decl.Function, mods, t)
-		this.u.depend(this.owner, d)
 		const g = new Gen(this.u, d, t.base!, this, this.typeParams)
 		g.code.at = pos
 		body(g)
@@ -3240,7 +3214,7 @@ class Gen {
 				const d = this.global(named)!
 				this.taint(d)
 				this.args(f, args, this)
-				this.op(op.Spawn, this.ref(d), this.typeArgs(callee))
+				this.op(op.Spawn, d, this.typeArgs(callee))
 				this.callBuiltin("start", this.u.list([x.type!], false, this))
 			case "await":
 				if (x.t.kind == "...") {
@@ -3494,12 +3468,6 @@ class Gen {
 			this.op(op.End)
 		}
 		return kind.Bool
-	}
-
-	/// Decl d, recorded as one the code's owner refers to.
-	private ref(d: i32): i32 {
-		this.u.refer(this.owner, d)
-		return d
 	}
 
 	private ty(t: Type): i32 { return this.u.ty(t, false, this) }

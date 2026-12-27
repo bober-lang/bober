@@ -70,7 +70,10 @@ void bober_fibers_init(void);
 void bober_fibers_reset(void);
 static _Thread_local char msg[4096];
 static _Thread_local bool in_init;
-static void (*lets_init)(void);
+// Appended in import postorder during const initialization, immutable before the first isolate starts.
+typedef void (*LetInit)(void);
+static LetInit *lets;
+static size_t nlets, caplets;
 static void (*guard)(void (*)(void *), void *);
 
 void bober_guard(void (*boundary)(void (*)(void *), void *), int fd) {
@@ -84,7 +87,17 @@ void bober_guarded(void (*f)(void *), void *env) {
   else f(env);
 }
 
-static void initialize(void *unused) { lets_init(); }
+void bober_add_lets(LetInit fn) {
+  if (nlets == caplets) {
+    caplets = caplets ? 2 * caplets : 16;
+    lets = bober_realloc(lets, caplets * sizeof *lets);
+  }
+  lets[nlets++] = fn;
+}
+
+static void initialize(void *unused) {
+  for (size_t i = 0; i < nlets; i++) lets[i]();
+}
 
 /// Runs the top-level lets' initializers, this isolate's own.
 static void init_lets(void) {
@@ -93,7 +106,10 @@ static void init_lets(void) {
   in_init = false;
 }
 
-void bober_set_lets_init(void (*fn)(void)) { lets_init = fn, init_lets(); }
+void bober_set_lets_init(LetInit fn) {
+  if (fn) bober_add_lets(fn);  // older compilers supply one initializer for the whole program
+  init_lets();
+}
 
 void *bober_malloc(uint64_t n) { return bober_realloc(0, n); }
 

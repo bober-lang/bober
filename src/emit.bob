@@ -44,36 +44,9 @@ export function entry(p: Program, m: i32, tests: bool): string {
 /// Whether p's module m has init functions: unless p is monomorphized whole each, else those of vars, and main's.
 function starts(p: Program, m: i32): bool { return p.main < 0 || m == p.main || p.modules[m].inits.length > 0 }
 
-/// The modules whose init functions that of p's module m calls, in order: those it depends on and of builtin/ but in
-/// builtin/, and in place of each that has none, those it would call.
-function startedBy(p: Program, m: i32): i32[] {
-	const out: i32[] = []
-	const seen = new HashMap[i32, bool]()
-	seen.set(m, true)
-	visit(p, p.modules[m].deps, seen, out)
-	if (!builtin(p.modules[m].path)) {
-		const all: i32[] = []
-		for (const i of 0 ... p.modules.length - 1) {
-			if (builtin(p.modules[i].path)) {
-				all.push(i)
-			}
-		}
-		visit(p, all, seen, out)
-	}
-	return out
-}
-
-/// Adds to out the modules ms but those seen, and in place of each without init functions, those it depends on.
-function visit(p: Program, ms: i32[], seen: HashMap[i32, bool], out: i32[]): void {
-	for (const m of ms) {
-		const had = seen.has(m)
-		seen.set(m, true)
-		if (!had && starts(p, m)) {
-			out.push(m)
-		} else if (!had) {
-			visit(p, p.modules[m].deps, seen, out)
-		}
-	}
+/// Whole programs call the precomputed postorder directly. An incremental unit only knows its immediate imports.
+function started(p: Program, main: i32): i32[] {
+	return if (p.main < 0) p.initRoots(main) else p.initOrder(main).filter(m => starts(p, m))
 }
 
 /// Module m's path in symbols, with its world's hash (Program.world), as each world monomorphizes it its own way, the
@@ -451,7 +424,9 @@ class Emitter {
 		const lets = declare("lets_base", ptr, [])
 		b.attr(lets, -1, "memory", 0)
 		b.attr(lets, -1, "willreturn", 0)
+		declare("lets_started", i32, [])
 		declare("freeze", v, [])
+		declare("add_lets", v, [ptr])
 		declare("set_lets_init", v, [ptr])
 		declare("spawn_start", i64, [ptr, ptr, ptr, i64])
 		declare("spawn_join", i32, [i64, ptr, ptr, ptr])
@@ -680,13 +655,20 @@ class Emitter {
 		const q = this.varPlace(d)
 		const set = this.atLet(this.letSlot(this.symbolOf(d) + ".set", this.i64))
 		const [init, done] = [this.label(), this.label()]
-		this.condBr(this.ir().icmp("eq", this.ir().load(this.i64, set, false), this.i64Const(0)), init, done)
+		const state = this.ir().load(this.i64, set, false)
+		this.condBr(this.ir().icmp("eq", state, this.i64Const(2)), done, init)
 		this.start(init)
-		this.ir().store(this.i64Const(1), set, false) // first, as d's initializer may read d
+		if ((x.mods & Readonly) == 0) {
+			this.check(this.ir().icmp("ne", this.rt("lets_started", []), b.constInt(this.i32, 0)),
+				`access to mutable static \`${this.name(d)}\` during const initialization`)
+		}
+		this.check(this.ir().icmp("eq", state, this.i64Const(0)), this.premature(d))
+		this.ir().store(this.i64Const(1), set, false)
 		this.put(q, { v: this.zero(x.type), t: this.norm(x.type) }, x.type)
 		if (x.code() != null) {
 			this.put(q, this.initial(d, x.type, []), x.type)
 		}
+		this.ir().store(this.i64Const(2), set, false)
 		this.jump(done)
 		this.start(done)
 		this.ir().ret(q)
@@ -739,50 +721,61 @@ class Emitter {
 		this.b.br(start)
 	}
 
-	/// bober.init.const.<path>, once, before freezing, and bober.init.let.<path>, once per isolate: each runs the inits
-	/// of the modules it depends on (startedBy), then its own vars and static fields.
+	/// Walk the imports once, running consts and registering let initializers in the same postorder. The list
+	/// survives freezing, so an isolate only calls the functions that have work to do.
 	private init() {
-		this.initPhase(false)
-		this.initPhase(true)
-	}
-
-	private initPhase(lets: bool) {
 		const p = this.p
 		const b = this.b
-		const phase = if (lets) "let" else "const"
-		const flag = if (lets) this.letSlot(`bober.inited.let.${this.named}`, this.i1)
-			else b.global(`bober.inited.const.${this.named}`, b.constInt(this.i1, 0), true, 0)
-		const f = b.function(`bober.init.${phase}.${this.named}`, b.fn(this.void, []), false)
-		this.wrapperScope(f)
-		this.fn = f
-		this.unwind = 0
+		const mod = p.modules[this.m]
+		const vars = mod.inits.filter(d => !this.lazy(d))
+		const lets = vars.filter(d => this.isLet(d))
+		const ft = b.fn(this.void, [])
+		const local = b.function(`bober.init.let.${this.named}`, ft, true)
+		this.wrapping(local)
+		this.start(b.block(local))
+		for (const d of lets) {
+			this.initializeVar(d)
+		}
+		b.retVoid()
+
+		const f = b.function(`bober.init.const.${this.named}`, ft, false)
+		this.wrapping(f)
 		this.start(b.block(f))
-		const done = if (lets) this.atLet(flag) else flag
-		const go = b.block(f)
-		const end = b.block(f)
-		b.condBr(b.load(this.i1, done, false), end, go)
-		this.start(go)
-		b.store(b.constInt(this.i1, 1), done, false)
-		for (const m of startedBy(p, this.m)) {
-			const g = b.function(`bober.init.${phase}.${symbolPath(p, m)}`, b.fn(this.void, []), false)
+		if (p.main < 0) {
+			const seen = b.global(`bober.inited.${this.named}`, b.constInt(this.i1, 0), true, 0)
+			const end = this.label()
+			const go = this.label()
+			this.condBr(b.load(this.i1, seen, false), end, go)
+			this.start(end)
+			b.retVoid()
+			this.start(go)
+			b.store(b.constInt(this.i1, 1), seen, false)
+			this.initCalls(mod.deps)
+		}
+		for (const d of vars.filter(d => !this.isLet(d))) {
+			this.initializeVar(d)
+		}
+		if (lets.length > 0) {
+			this.rt("add_lets", [local])
+		}
+		b.retVoid()
+	}
+
+	private initializeVar(d: i32) {
+		const x = this.p.decls[d]
+		if (this.staticConst(d) < 0) {
+			const v = if (x.code() == null) ({ v: this.zero(x.type), t: this.norm(x.type) }) else this.initial(d, x.type, [])
+			this.put(this.varPlace(d), v, x.type)
+		}
+		this.ir().store(this.bool(true), this.varPlace(d, true), false)
+	}
+
+	private initCalls(ms: i32[]) {
+		const b = this.b
+		for (const m of ms) {
+			const g = b.function(`bober.init.const.${symbolPath(this.p, m)}`, b.fn(this.void, []), false)
 			this.call(b.valueType(g), g, [])
 		}
-		const vars = p.modules[this.m].inits.filter(d => !this.lazy(d) && this.staticConst(d) < 0)
-		// Each let first its zero value, not the zero bits of its isolate's lets, as an initializer may read one before
-		// its own runs; in the const phase too, as a const's may (builtin/sys.bob's scratch).
-		for (const d of vars.filter(d => this.isLet(d))) {
-			const t = p.decls[d].type
-			this.put(this.varPlace(d), { v: this.zero(t), t: this.norm(t) }, t)
-		}
-		for (const d of vars) {
-			const x = p.decls[d]
-			if (this.isLet(d) == lets && x.code() != null) {
-				this.put(this.varPlace(d), this.initial(d, x.type, []), x.type)
-			}
-		}
-		b.retVoid()
-		this.start(end)
-		b.retVoid()
 	}
 
 	/// C's main, or an entry named name like it: starts the runtime, initializes and freezes top-level consts,
@@ -809,11 +802,9 @@ class Emitter {
 		this.rt("start", [b.param(f, 0), b.param(f, 1), b.constInt(this.i32, if (tests) 1 else 0)])
 		this.rt("guard", [guard, if (name == "main") b.constInt(this.i32, -1) else b.param(f, 2)])
 		this.unwind = this.label()
-		const initConst = b.function(`bober.init.const.${this.named}`, b.fn(this.void, []), false)
-		this.call(b.valueType(initConst), initConst, [])
+		this.initCalls(started(p, this.m))
 		this.rt("freeze", [], false)
-		const initLet = b.function(`bober.init.let.${this.named}`, b.fn(this.void, []), false)
-		this.rt("set_lets_init", [initLet], false)
+		this.rt("set_lets_init", [b.constZero(this.ptr)], false)
 		let r = b.constInt(this.i32, 0)
 		for (const d of p.modules[this.m].decls) {
 			const x = p.decls[d]
@@ -1161,6 +1152,9 @@ class Emitter {
 					this.touchByIdOf(d)
 					this.push(this.value(d, false), t)
 				} else if (o == op.Global) {
+					if (!this.lazy(d)) {
+						this.check(this.ir().load(this.i1, this.varPlace(d, true), false), this.premature(d))
+					}
 					const sc = this.staticConst(d)
 					if (sc >= 0 && this.defines(d) && this.usage(c, i, 1, t) == asConst) {
 						this.push(this.constRef(sc), t) // else as if unknown, or LLVM drops a write that has to trap
@@ -2009,6 +2003,8 @@ class Emitter {
 		return s
 	}
 
+	private premature(d: i32): string { return `read of \`${this.name(d)}\` before initialization` }
+
 	/// The place of var decl d: its global or per-isolate let slot, or if lazy, as its accessor gives it.
 	private global(d: i32): Value {
 		if (!this.lazy(d)) {
@@ -2043,14 +2039,14 @@ class Emitter {
 
 	/// Declares var decl d: a global for a const (or static .rodata initializer for a const T[n]), or for a let the
 	/// global of its offset in the lets, in bober_lets.
-	private varGlobal(d: i32): Value {
-		const sym = this.symbolOf(d)
+	private varGlobal(d: i32, ready = false): Value {
+		const sym = (if (ready) "bober.ready." else "") + this.symbolOf(d)
 		const have = this.b.named(sym)
 		if (have != 0) {
 			return have
 		}
 		const x = this.p.decls[d]
-		const t = this.ll(x.type)
+		const t = if (ready) this.i1 else this.ll(x.type)
 		const here = this.defines(d)
 		const own = this.onlyHere(this.copies.has(d) || x.owner >= 0 && this.p.classOf(d) < 0)
 		if (this.isLet(d)) {
@@ -2064,6 +2060,9 @@ class Emitter {
 		if (!here) {
 			return this.b.extern(sym, t)
 		}
+		if (ready) {
+			return this.b.global(sym, this.bool(false), own, 0)
+		}
 		const sc = this.staticConst(d)
 		if (sc >= 0) {
 			const g = this.b.global(sym, this.constRef(sc), own, 0)
@@ -2076,8 +2075,8 @@ class Emitter {
 	}
 
 	/// The address of var decl d in the running isolate.
-	private varPlace(d: i32): Value {
-		const g = this.varGlobal(d)
+	private varPlace(d: i32, ready = false): Value {
+		const g = this.varGlobal(d, ready)
 		return if (this.isLet(d)) this.atLet(g) else g
 	}
 
@@ -4110,7 +4109,7 @@ class Emitter {
 		const x = p.modules[m]
 		const of = (ds: i32[]) => ds.map(d => `${p.decls[d].hash}`).join(" ")
 		return `|${m == p.main}|${of(listed(p, x.decls))}|${of(x.roots)}|${of(x.inits)}|`
-			+ startedBy(p, m).map(d => symbolPath(p, d)).join(" ")
+			+ (if (m == p.main) started(p, m).map(d => symbolPath(p, d)).join(" ") else "")
 	}
 
 	/// The classes, tuples and objects held by value: each of which no instance is touched, a class of no C header or

@@ -187,6 +187,7 @@ typedef struct {
 static Pool pool = EMPTY_POOL;
 
 typedef struct Io {
+  void *scratch;  // shared by reads in this isolate, including those before freeze
   Fd *fds;
   Child *children;
   Job *jobs, *completed, *delivered;
@@ -226,6 +227,12 @@ static int inside;  // how many signal handlers run
 /// Has io say it has no queue or wake pipe yet, before the first use of either, as zeroed it would not.
 static inline void ready_io(void) {
   if (!io.inited) io.q = io.wake[0] = io.wake[1] = -1, io.inited = true;
+}
+
+void *bober_io_scratch(void) {
+  ready_io();
+  if (!io.scratch) io.scratch = bober_malloc(BOBER_IO_CHUNK);
+  return io.scratch;
 }
 
 static void edge(int fd, int write);
@@ -374,7 +381,7 @@ void bober_io_finish(void) {
   if (io.q >= 0) close(io.q);
   if (io.wake[0] >= 0) close(io.wake[0]);
   if (io.wake[1] >= 0) close(io.wake[1]);
-  free(io.fds), free(io.heap);
+  free(io.fds), free(io.heap), free(io.scratch);
   io = (Io){0};
 }
 
