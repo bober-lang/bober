@@ -107,3 +107,6 @@ ls ll | grep -v '%2Fbober\|both.c'
 if grep -l 'define.*neverCalled\|define.*bobTwo' ll/*; then echo "ll has what main does not reach"; fi
 grep -c 'define.*@main(' ll/main.ll
 if ll One; then echo "took another program's directory"; fi
+# What a program sees of what it embeds is the same by value.
+cp "$(dirname "$0")/../tests/embed.bob" embed.test.bob
+"$bober" test -release embed.test.bob

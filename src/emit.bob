@@ -145,6 +145,9 @@ export class Facts {
 	/// and op.
 	touched = new HashMap[i32, bool]()
 	sites = new HashMap[i64, i32]()
+	/// While learning, by the class, object or tuple and the name of each embedded field, what is done to it: a ref
+	/// to what it holds kept, or it replaced (keptRef …), which together touch the class it embeds (embedded).
+	embeds = new HashMap[i64, i32]()
 	/// Once learned, the functions, by decl, that return a tuple, object or class instance by value.
 	byValue = new HashMap[i32, bool]()
 	/// Once learned, the classes, tuples and objects held by value.
@@ -171,6 +174,14 @@ export class Facts {
 	selfTypes = new HashMap[i32, i32]()
 	large = new HashMap[i32, bool]()
 }
+
+/// What is done to an embedded field (Facts.embeds): a ref to what it holds kept, or it replaced, each by its holder's
+/// constructor or others; or its holder escapes its constructor, which others then may do to it before that ends.
+const keptRef = 1
+const replaced = 2
+const keptMade = 4
+const replacedMade = 8
+const escaped = 16
 
 /// An operand: a value and its type, as norm makes it.
 type V = { v: Value, t: i32 }
@@ -326,13 +337,17 @@ class Emitter {
 	private fnDecl = 0
 	private ctor = false
 	private selves: HashMap[Value, bool] | null = null
+	/// Each ref read from an embedded field, to the instance held there: of which holder, and which field.
+	private inside: HashMap[Value, [V, Slot]] | null = null
 	/// The module whose source the code being emitted is of, another than m for a copy; its places are in that.
 	private src: Module
-	/// Per local, the New whose instances it alone holds, as their owner, else -1, as newsOf has them; and the values
-	/// loaded from an owner, by it.
+	/// Per local, the New or Object whose instances it alone holds, as their owner, else -1, as newsOf has them.
 	private newAt: i32[] = []
+	/// Of each such local, the op that loads it last, or -1 (movedOf).
+	private movedAt: i32[] = []
 	/// Per local, how a T[n] it alone holds is kept (unshared).
 	private kept: i32[] = []
+	/// Each value loaded from an owner l, and l, or if loaded last, -1 - l.
 	private owned: HashMap[Value, i32] | null = null
 	/// Whether it returns by value, where to, and which locals hold a tuple or object by value.
 	private val = false
@@ -696,11 +711,16 @@ class Emitter {
 		this.start(start)
 		const self = this.b.param(f, 0)
 		const slots = this.layout(n)
+		let read = false // whether an initializer run before may have read a field yet to be initialized
 		for (const k of 0 ... slots.length - 1) {
 			const s = slots[k]
 			const q = this.gep(self, n, k)
-			const set = this.p.decls[s.decl].code() != null
+			const code = this.p.decls[s.decl].code()
+			const set = code != null
 			if (s.embed) {
+				if (read) {
+					this.embedded(n, s, replacedMade)
+				}
 				if (this.kindOf(s.t) == kind.FixedArray) {
 					this.clear(q, s.t)
 				} else {
@@ -714,6 +734,9 @@ class Emitter {
 			} else if (!this.packed(s.t)) {
 				// a packed union's zero is its zero bytes, as allocated (tagByte)
 				this.write(q, { v: this.zero(s.t), t: this.norm(s.t) }, s.t)
+			}
+			if (code != null && usesThis(code)) {
+				read = true
 			}
 		}
 		this.ir().retVoid()
@@ -855,6 +878,7 @@ class Emitter {
 		this.out = if (val) b.param(f, params.length as u32) else 0
 		this.self = 0
 		this.selves = null
+		this.inside = null
 		this.owned = null
 		this.dead = true
 		this.stack = []
@@ -926,6 +950,7 @@ class Emitter {
 		this.held = if (this.facts.phase == "learned" && !env) this.heldLocals(c, np, val, this.facts.byValue)
 			else c.locals.map(_ => false)
 		this.newAt = this.newsOf(c, np)
+		this.movedAt = this.movedOf(c)
 		const sets = this.settled(c, np)
 		this.kept = this.unshared(c, np)
 		this.values = c.locals.map(_ => false)
@@ -1138,7 +1163,9 @@ class Emitter {
 					if (this.owned == null) {
 						this.owned = new HashMap[Value, i32]()
 					}
-					this.owned.set(v, n)
+					// Not while one loaded before is still to be written through, as a in a.x = f(a).
+					const moved = this.movedAt[n] == i && !this.stack.some(x => this.ownerOf(x.v) == n)
+					this.owned!.set(v, if (moved) -1 - n else n)
 				}
 				this.loaded[n] = v
 				this.push(v, t)
@@ -1166,20 +1193,27 @@ class Emitter {
 				}
 			case op.Int, op.False, op.True, op.Null, op.Float, op.Str, op.Const: this.known(c, i)
 			case op.Missing: this.push(b.constZero(this.ll(n)), n)
-			case op.Member, op.Field: this.field(this.stack.pop(), this.fieldName(o, n))
+			case op.Member, op.Field:
+				this.field(this.stack.pop(), this.fieldName(o, n))
+				const x = p.decls[this.fnDecl]
+				if (this.inside != null && x.kind == decl.Var && (x.mods & Embed) != 0 && c.ops[i + 1] == op.Return) {
+					this.inside.delete(this.stack[this.stack.length - 1].v) // what new drops, of the initializer of an embedded field
+				}
 			case op.SetMember, op.SetField:
 				const name = this.fieldName(o, n)
-				const v = this.taken(this.stack.pop())
+				const top = this.stack.pop()
 				let obj = this.heap(this.stack.pop())
-				const owner = if (this.owned == null) null else this.owned.get(obj.v)
+				this.replaces(obj, name)
+				const owner = this.ownerOf(obj.v)
 				if (owner != null && this.inlined(obj.t)) {
 					obj = { v: this.locals[owner], t: obj.t } // in place, as it escapes not
 				} else if (owner != null) {
 					this.use(owner, obj.t, 2)
-				} else if (this.selves == null || !this.selves.has(obj.v)) {
+				} else if (!this.ofThis(obj.v)) {
 					this.touch(obj.t) // written after its constructor
 				}
 				const [q, s] = this.place(obj, name)
+				const v = if (s.embed) top else this.taken(top) // copied at once, or kept
 				if (s.embed && this.isHeld(v) && this.same(v.t, s.t)) {
 					this.ir().store(v.v, q, false)
 					this.written(q, this.b.typeOf(v.v))
@@ -1231,7 +1265,11 @@ class Emitter {
 					}
 					return i + 1
 				} else {
-					this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
+					// What is spread last is copied before anything could change it.
+					const spreads = c.items(c.c(i))
+					const last = if (o == op.Object && spreads.includes(c.b(i) - 1)) this.stack.pop() else null
+					const vs = this.popN(if (last == null) c.b(i) else c.b(i) - 1)
+					this.array(n, if (last == null) vs else [...vs, this.heap(last)], spreads)
 				}
 			case op.New:
 				const q = this.make(n)
@@ -1245,7 +1283,7 @@ class Emitter {
 				const list = c.items(c.c(i))
 				const d = n
 				if (this.ctor && list.includes(0)) {
-					this.touch(c.locals[0].type) // its this, which the closure may keep
+					this.escapes(c.locals[0].type) // its this, which the closure may keep
 				}
 				const copied = this.copied.get(d)!
 				const captures: Value[] = []
@@ -2893,6 +2931,14 @@ class Emitter {
 					return
 				}
 			}
+			if (instanceMember(p, this.norm(held.t), name) < 0) {
+				const via = this.via(held.t, name)
+				if (via != null) {
+					this.field(held, via.name)
+					this.field(this.pop(), name)
+					return
+				}
+			}
 		}
 		const obj = this.heap(held)
 		const t = this.norm(obj.t)
@@ -2912,18 +2958,31 @@ class Emitter {
 			this.push(f, p.subst(p.decls[method].type, p.b(t)))
 		} else {
 			// First mixin with the member wins, whether it is a field or a method.
-			const via = this.layout(t).find(s => method < 0
-				&& (s.mods & Mixin) != 0
-				&& fieldOf(p, this.norm(s.t), name) != 0)
+			const via = if (method < 0) this.via(t, name) else null
 			if (via != null) {
 				this.field(obj, via.name)
 				this.field(this.pop(), name)
 				return
 			}
 			const [q, s] = this.place(obj, name)
+			if (!s.embed) {
+				this.push(this.read(q, s.t), s.t)
+				return
+			}
 			// An embedded field in place, as load holds one.
-			this.push(if (s.embed) q else this.read(q, s.t), s.t)
+			if (this.facts.phase != "none") {
+				if (this.inside == null) {
+					this.inside = new HashMap[Value, [V, Slot]]()
+				}
+				this.inside.set(q, [obj, s])
+			}
+			this.push(q, s.t)
 		}
+	}
+
+	/// The mixin of t that has the member of the name, if any: the first.
+	private via(t: i32, name: i32): Slot | null {
+		return this.layout(t).find(s => (s.mods & Mixin) != 0 && fieldOf(this.p, this.norm(s.t), name) != 0)
 	}
 
 	/// The place and slot of the field of a class instance, object or tuple of the name, a Str, also of one an embedded
@@ -2957,7 +3016,7 @@ class Emitter {
 	/// The place of field i of r, a ref to an instance, object or tuple of type t.
 	private gep(r: Value, t: i32, i: i32): Value { return this.ir().field(this.struct(t), r, i as u32) }
 
-	/// The ref to obj as an instance of class decl c: obj, or a field embedded in it; 0 if neither.
+	/// obj as an instance of class decl c, a ref or held by value as obj is: obj, or a field embedded in it; 0 if neither.
 	private upcast(obj: V, c: i32): Value {
 		const n = obj.t
 		if (this.p.kind(n) != kind.Named) {
@@ -2966,9 +3025,11 @@ class Emitter {
 			return this.cast(obj, n)
 		}
 		const slots = this.layout(n)
+		const held = this.isHeld(obj)
 		for (const i of 0 ... slots.length - 1) {
 			if ((slots[i].mods & Mixin) != 0) {
-				const q = this.upcast({ v: this.gep(obj.v, n, i), t: this.norm(slots[i].t) }, c)
+				const x = if (held) this.ir().extract(obj.v, i as u32) else this.gep(obj.v, n, i)
+				const q = this.upcast({ v: x, t: this.norm(slots[i].t) }, c)
 				if (q != 0) {
 					return q
 				}
@@ -4113,45 +4174,47 @@ class Emitter {
 	}
 
 	/// The classes, tuples and objects held by value: each of which no instance is touched, a class of no C header or
-	/// builtin/, with no field embedded and at most tune.refs holding a ref, embedded in none, and none
-	/// holding itself.
+	/// builtin/, at most tune.refs of whose fields, those of what it embeds included, hold a ref, that embeds only such,
+	/// and holds itself not.
 	private inlines(): HashMap[i32, bool] {
 		const p = this.p
 		const r = new HashMap[i32, bool]()
-		const embedded: i32[] = []
 		const all: i32[] = []
 		for (const t of this.facts.classes.values().toArray()) {
-			const slots = this.layout(t)
-			for (const s of slots.filter(s => s.embed)) {
-				embedded.push(this.norm(s.t))
-			}
 			const path = if (p.kind(t) == kind.Named) p.modules[p.decls[p.a(t)].module].path else null
-			const refs = slots.filter(s => {
-				const k = this.kindOf(s.t)
-				return k == kind.String || k > kind.Float
-			}).length
 			if ((path == null || !builtin(path) && endsWith(path, ".bob"))
 				&& !this.facts.touched.has(t)
-				&& !slots.some(s => s.embed)
-				&& refs <= this.o.tune.refs) {
+				&& this.refs(t) <= this.o.tune.refs) {
 				r.set(t, true)
 				all.push(t)
 			}
-		}
-		for (const t of embedded) {
-			r.delete(t)
 		}
 		let changed = true
 		while (changed) {
 			changed = false
 			for (const t of all) {
-				if (r.has(t) && this.nests(t, t, r, [])) {
+				if (r.has(t)
+					&& (this.layout(t).some(s => s.embed && !r.has(this.norm(s.t))) || this.nests(t, t, r, []))) {
 					r.delete(t)
 					changed = true
 				}
 			}
 		}
 		return r
+	}
+
+	/// How many fields of t, those of what it embeds included, hold a ref.
+	private refs(t: i32): i32 {
+		let n = 0
+		for (const s of this.layout(t)) {
+			const k = this.kindOf(s.t)
+			if (s.embed && k == kind.Named) {
+				n += this.refs(this.norm(s.t))
+			} else if (k == kind.String || k > kind.Float) {
+				n++
+			}
+		}
+		return n
 	}
 
 	/// Whether t holds an instance of of by value, as the types r are held, through none of the types seen.
@@ -4198,6 +4261,83 @@ class Emitter {
 		} else if (this.p.kind(n) == kind.Union) {
 			for (const m of this.p.members(n)) {
 				this.touch(m)
+			}
+		}
+	}
+
+	/// Whether v is this in its constructor, or the ref to what a field embedded in it holds.
+	private ofThis(v: Value): bool {
+		if (this.selves != null && this.selves.has(v)) {
+			return true
+		}
+		const at = if (this.inside == null) null else this.inside.get(v)
+		return at != null && this.ofThis(at[0].v)
+	}
+
+	// An embedded field is read as a ref to what it holds, which sees the field replaced, and what holds a copy by value
+	// does not. So a class is touched if a ref to one in a field may be kept, and that same field be replaced later.
+	/// Notes, learning, that the field of obj of the name is set.
+	private replaces(obj: V, name: i32) {
+		if (this.facts.phase != "learning") {
+			return
+		}
+		const made = this.ofThis(obj.v)
+		// What obj is in is written in place too: in a constructor, else obj's class is touched.
+		let at = if (made && this.inside != null) this.inside.get(obj.v) else null
+		while (at != null) {
+			const [holder, s] = at
+			this.embedded(holder.t, s, replacedMade)
+			at = this.inside!.get(holder.v)
+		}
+		let t = obj.t
+		while (true) {
+			const s = this.layout(t).find(s => s.name == name)
+			if (s != null) {
+				if (s.embed) {
+					this.embedded(t, s, if (made) replacedMade else replaced)
+				}
+				return
+			}
+			const via = this.via(t, name)
+			if (via == null) {
+				return
+			}
+			this.embedded(t, via, if (made) replacedMade else replaced)
+			t = this.norm(via.t)
+		}
+	}
+
+	/// Notes, learning, how for the embedded field s of t, touching what it holds once a ref kept may see it replaced;
+	/// if it is replaced or t escapes its constructor, for each field embedded in it too.
+	private embedded(t: i32, s: Slot, how: i32) {
+		const e = this.norm(s.t)
+		if (this.facts.phase != "learning" || this.p.kind(e) != kind.Named) {
+			return
+		}
+		const key = pair(this.norm(t), s.name)
+		// A mixin's methods are called on a ref to it that no field is read for.
+		const was = this.facts.embeds.get(key) ?? (if ((s.mods & Mixin) != 0) keptRef else 0)
+		const is = was | how
+		this.facts.embeds.set(key, is)
+		if ((is & replaced) != 0 && (is & (keptRef | keptMade)) != 0
+			|| (is & replacedMade) != 0 && ((is & keptMade) != 0 || (is & escaped) != 0 && (is & keptRef) != 0)) {
+			this.touchIn(e)
+		}
+		if ((how & (replaced | replacedMade | escaped)) != 0) {
+			for (const x of this.layout(e)) {
+				if (x.embed) {
+					this.embedded(e, x, how)
+				}
+			}
+		}
+	}
+
+	/// Touches class t and those embedded in it.
+	private touchIn(t: i32) {
+		this.touch(t)
+		for (const s of this.layout(t)) {
+			if (s.embed && this.kindOf(s.t) == kind.Named) {
+				this.touchIn(this.norm(s.t))
 			}
 		}
 	}
@@ -4317,13 +4457,13 @@ class Emitter {
 	private same(a: i32, b: i32): bool { return this.struct(this.norm(a)) == this.struct(this.norm(b)) }
 
 	/// Whether a value of t can be held by value: a class held so, or a tuple or object, as the struct of its fields,
-	/// none embedded.
+	/// each embedded one held so.
 	private holdable(t: i32): bool {
 		const n = this.norm(t)
 		const k = this.p.kind(n)
 		return this.inlined(n)
 			|| (k == kind.Tuple || k == kind.Object)
-				&& !this.layout(n).some(s => s.embed)
+				&& !this.layout(n).some(s => s.embed && !this.inlined(s.t))
 	}
 
 	/// Whether v is held by value, not by a ref.
@@ -4366,16 +4506,40 @@ class Emitter {
 		return v.v
 	}
 
+	/// The local that alone holds the instance v, if one does.
+	private ownerOf(v: Value): i32 | null {
+		const l = if (this.owned == null) null else this.owned.get(v)
+		return if (l != null && l < 0) -1 - l else l
+	}
+
 	/// v as anything may take it: the class of a constructor's this it lets escape touched, an instance its owner.
 	private taken(v: V): V {
 		if (this.selves != null && this.selves.has(v.v)) {
-			this.touch(v.t)
+			this.escapes(v.t)
+		}
+		const at = if (this.inside == null) null else this.inside.get(v.v)
+		if (at != null) {
+			this.embedded(at[0].t, at[1], if (this.ofThis(v.v)) keptMade else keptRef)
 		}
 		const owner = if (this.owned == null) null else this.owned.get(v.v)
-		if (owner != null) {
+		if (owner != null && owner >= 0) {
 			this.use(owner, v.t, 1)
+		} else if (owner != null) {
+			this.owned!.delete(v.v) // what takes it holds it from here on, as another local, whose writes are not the owner's
 		}
 		return v
+	}
+
+	/// Notes, learning, that a constructor lets its this, a t, escape.
+	private escapes(t: i32) {
+		this.touch(t)
+		if (this.facts.phase == "learning") {
+			for (const s of this.layout(this.norm(t))) {
+				if (s.embed) {
+					this.embedded(t, s, escaped)
+				}
+			}
+		}
 	}
 
 	/// Notes, learning, that an instance of class t owned by local l escapes it (1) or is written through it (2),
@@ -4392,8 +4556,8 @@ class Emitter {
 		}
 	}
 
-	/// Per local of c, of np params, the New whose instances it alone holds, else -1: one of its own, not a param or
-	/// capture, set by nothing but a SetLocal right after it, and captured by no closure.
+	/// Per local of c, of np params, the New or Object whose instances it alone holds, else -1: one of its own, not a
+	/// param or capture, set by nothing but a SetLocal right after it, and captured by no closure.
 	private newsOf(c: Code, np: i32): i32[] {
 		const r = c.locals.map(_ => -1)
 		if (this.facts.phase == "none") {
@@ -4402,7 +4566,11 @@ class Emitter {
 		const other = c.locals.map(_ => false)
 		for (const k of 1 ... c.ops.length - 1) {
 			const l = this.assigned(c, k)
-			if (c.ops[k] == op.SetLocal && l >= np && !c.captures.includes(l) && c.ops[k - 1] == op.New && r[l] < 0) {
+			if (c.ops[k] == op.SetLocal
+				&& l >= np
+				&& !c.captures.includes(l)
+				&& (c.ops[k - 1] == op.New || c.ops[k - 1] == op.Object)
+				&& r[l] < 0) {
 				r[l] = k - 1
 			} else if (l >= 0) {
 				other[l] = true
@@ -4415,6 +4583,30 @@ class Emitter {
 		for (const l of 0 ... r.length - 1) {
 			if (other[l]) {
 				r[l] = -1
+			}
+		}
+		return r
+	}
+
+	/// Per local of newAt, the op that loads it last, after which nothing writes through that local, so that what takes
+	/// it then holds it alone, though it was written before; -1 if a loop around it, begun since it was set, may load it
+	/// again.
+	private movedOf(c: Code): i32[] {
+		const r = c.locals.map(_ => -1)
+		if (this.facts.phase == "none" || !this.newAt.some(k => k >= 0)) {
+			return r
+		}
+		// The loops around op k, each where it begins and ends.
+		const loops: [i32, i32][] = []
+		for (const k of 0 ... c.ops.length - 1) {
+			while (loops.length > 0 && loops[loops.length - 1][1] <= k) {
+				loops.pop()
+			}
+			if (c.ops[k] == op.Loop || c.ops[k] == op.Each) {
+				loops.push([k, c.next(k)])
+			} else if (c.ops[k] == op.Local && this.newAt[c.a(k)] >= 0) {
+				const at = this.newAt[c.a(k)]
+				r[c.a(k)] = if (loops.some(l => l[0] > at)) -1 else k
 			}
 		}
 		return r
@@ -5444,6 +5636,16 @@ const rows = ["Array", "Optional", "Rest", "Embed", "FixedArray", "Tuple", "Unio
 
 /// What LLVM calls an op, an instruction or a comparison predicate, give or take a prefix: its name in lower case.
 function mnemonic(o: Opcode): string { return chr(op.names[o][0] + 0x20) + op.names[o].slice(1, op.names[o].length) }
+/// Whether code c of a field's initializer reads its instance, the local 0, itself or in a closure.
+function usesThis(c: Code): bool {
+	for (const k of 0 ... c.ops.length - 1) {
+		if (c.ops[k] == op.Local && c.a(k) == 0 || c.ops[k] == op.Closure && c.items(c.c(k)).includes(0)) {
+			return true
+		}
+	}
+	return false
+}
+
 /// Whether a value of kind k is a struct of fields: a class instance, tuple or object.
 function composite(k: i32): bool { return k == kind.Named || k == kind.Tuple || k == kind.Object }
 function isNumber(k: i32): bool { return kind.isInt(k) || kind.isFloat(k) || k == kind.Bool }
