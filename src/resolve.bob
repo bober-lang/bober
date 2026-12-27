@@ -116,6 +116,11 @@ export class Instances {
 	private made: [i32, i32[], bool][] = []
 	/// The instances whose code is still to copy.
 	private todo: i32[] = []
+	/// In a whole program, instance methods and field initializers wait for a receiver.
+	/// A class can be named by an interface alone, with all its instance code dead.
+	readonly whole: bool
+	private receivers = new HashMap[i32, bool]()
+	private waiting = new HashMap[i32, i32[]]()
 	/// Those left to another compilation unit.
 	private deferred: i32[] = []
 	/// Per type id, whether the class instances it names are made; and the interface and object types so reached.
@@ -125,7 +130,10 @@ export class Instances {
 	/// or Types, its array: reflection gives each one object, as `==` compares them by identity ([Reflection]).
 	private reflected = new HashMap[string, Known]()
 
-	constructor(p: Program) { this.p = p }
+	constructor(p: Program, whole = false) {
+		this.p = p
+		this.whole = whole
+	}
 
 	/// A CompileError at the current op if known, naming the instance being worked on and, while it is an instance,
 	/// where it was instanced, back to the first decl that is none; a recursion's instances of one decl as its first.
@@ -208,11 +216,73 @@ export class Instances {
 		i.at = if (this.cur < 0) -1 else this.pos
 		this.insts.set(k, i)
 		this.order.push(k)
-		this.reach(this.p.rawType(k))
-		if (this.p.decls[source(this.p, k)].coded()) {
+		const p = this.p
+		const x = p.decls[k]
+		const t = p.rawType(k)
+		this.reach(t)
+		if (this.whole) {
+			// C can supply a struct as a result or to a callback.
+			if (x.kind == decl.Function && (x.mods & decl.Extern) != 0) {
+				this.construct(p.b(t))
+			} else if (x.kind == decl.Function && x.owner < 0 && p.cName(k) != "") {
+				for (const param of p.items(t)) { this.construct(param) }
+			}
+		}
+		if (!p.decls[source(p, k)].coded()) { return k }
+		// Builtins can have receivers made by the runtime, including strings and arrays.
+		if (this.whole && p.method(k) && !this.receivers.has(x.owner)
+			&& p.decls[x.owner].kind == decl.Class && !builtin(p.modules[x.module].path)) {
+			const ms = this.waiting.get(x.owner) ?? []
+			ms.push(k)
+			this.waiting.set(x.owner, ms)
+		} else {
 			this.todo.push(k)
 		}
 		return k
+	}
+
+	/// A New, class literal or embedded field provides a receiver. Its methods may in turn construct other classes.
+	construct(t: i32) throws CompileError {
+		if (!this.whole || this.nominal(t) != decl.Class) { return }
+		const p = this.p
+		const c = this.instance(p.a(t), p.b(t))
+		if (this.receivers.has(c)) { return }
+		this.receivers.set(c, true)
+		// Embedded classes are initialized in place only when their containing instance exists.
+		for (const m of p.rawMembersOf(p.a(t))) {
+			if (embedded(p, m)) {
+				this.construct(p.subst(p.rawType(m), p.b(t)))
+			}
+		}
+		const ms = this.waiting.get(c)
+		if (ms != null) {
+			this.waiting.delete(c)
+			this.todo.append(ms)
+		}
+	}
+
+	/// A class with no receiver needs its layout but no field initializers. Dispatch still needs
+	/// method bodies, with their already lowered signatures.
+	finishMembers() {
+		const p = this.p
+		for (const [owner, ms] of this.waiting) {
+			for (const k of ms) {
+				const x = p.decls[k]
+				x.later = null
+				if (x.kind == decl.Var) {
+					x.held = null
+					continue
+				}
+				const c = new Code()
+				c.local(p.intern("this"), p.type(kind.Named, owner))
+				for (const t of p.items(x.type)) {
+					c.local(0, if (p.kind(t) == kind.Optional) p.a(t) else t)
+				}
+				c.add(op.Unreachable)
+				c.add(op.End)
+				x.held = c
+			}
+		}
 	}
 
 	/// The env of decl d used with the type args, which lower gives in full, defaults filled in.
@@ -1212,6 +1282,7 @@ class Copy {
 					const from = spreads.map(j => this.stack[this.stack.length - b + j].t)
 					const ts = if (o == op.Object) from
 						else from.map(s => held(p, s)).filter(s => p.kind(s) == kind.Array).map(s => p.a(s))
+					if (o == op.Object) { ins.construct(t) }
 					this.plain(o, b, t, t, b, this.dst.list(spreads))
 					this.info[this.info.length - 1] = if (ts.length > 0) p.union(ts) else -1
 				}
@@ -1824,6 +1895,7 @@ class Copy {
 				}
 				this.plain(op.Array, ts.length, t, t, ts.length)
 			default:
+				this.ins.construct(t)
 				this.ins.allFields(t)
 				const ctor = this.ins.memberOf(t, p.intern("constructor"))
 				const ps = if (ctor >= 0) p.items(p.rawType(ctor)) else []
