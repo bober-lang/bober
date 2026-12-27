@@ -4143,7 +4143,8 @@ class Checker {
 			}
 		} else {
 			const v = this.expr(p, subject)
-			if (v.join(subject) == null) {
+			const j = v.join(subject)
+			if (j == null) {
 				throw this.error(start(p), `expected ${show(subject)}, got ${show(v)}`)
 			}
 			this.representable(p, bases(subject))
@@ -4151,6 +4152,7 @@ class Checker {
 			if (t != null) {
 				types.push(t)
 			}
+			this.convert(p, if (j.isLoose()) j.widen(false) else j) // as in compare
 		}
 	}
 
@@ -6458,11 +6460,22 @@ class Checker {
 	}
 
 	/// The one object or interface of union want that has a field for each field literal n sets to a string, integer or
-	/// bool literal, of a type it fits: the member its tags ([Unions]) select; null if none or several.
+	/// bool literal, of a type it fits: the member its tags ([Unions]) select; null if none or several. A character
+	/// that is a string in one and a code in another is what it is where all their fields' types are wanted (atom).
 	private byTags(n: Node, want: Type | null): Type | null {
-		const alts = want?.alternatives() ?? []
-		const ms = alts.filter(m => (m.kind == "object" || m.kind == "interface") && n.parts!.every(q => {
-			const v = if (q.kind == "unary") null else after(q, ":")
+		const alts = (want?.alternatives() ?? []).filter(m => m.kind == "object" || m.kind == "interface")
+		const ms = this.taking(n, alts, (q, f) => f)
+		const one = if (ms.length < 2) ms
+			else this.taking(n, ms, (q, _) => Type.union(ms.map(m => m.member(this.key(q.t))!)))
+		return if (one.length == 1) one[0] else null
+	}
+
+	/// Those of ms that have a field for each field literal n sets to a string, integer or bool literal, of a type it
+	/// fits, a string literal as where wanted(q, f) is wanted, q the prop and f the field's type.
+	private taking(n: Node, ms: Type[], wanted: (q: Node, f: Type) => Type): Type[] {
+		return ms.filter(m => n.parts!.every(q => {
+			const x = if (q.kind == "unary") null else after(q, ":")
+			const v = if (x == null) null else unparen(x)
 			const c = if (v == null) null else this.constant(v)
 			const base = if (v == null) null
 				else if (isTok(v, "string")) String
@@ -6472,12 +6485,11 @@ class Checker {
 				return true
 			}
 			const f = m.member(this.key(q.t))
-			const ch = if (base == String) this.character(v.t, f) else null
+			const ch = if (base == String && f != null) this.character(v.t, wanted(q, f)) else null
 			return f != null && (if (base != null) (ch ?? Type.literal(this.text(v.t), base)).fits(f)
 				else f.alternatives().some(a => if (a.kind == "literal") a.text == c && UntypedInt.fits(a.base!)
 					else UntypedInt.fits(a)))
 		}))
-		return if (ms.length == 1) ms[0] else null
 	}
 
 	/// The type of the field name of class cls, as set by the literal at that copies one.
@@ -7331,8 +7343,8 @@ class Checker {
 		}
 	}
 
-	/// The value of p, in decimal, where it is an integer constant, possibly negated, or cast to an integer type that
-	/// holds it: a literal, a string checked as its character's code, or a const one initialized, but of C's value
+	/// The value of p, in decimal, where it is an integer constant, possibly negated or cast, in a type that holds the
+	/// result: a literal, a string checked as its character's code, or a const one initialized, but of C's value
 	/// outside a C file's names ([C headers]).
 	private constant(p: Node): string | null {
 		if (isTok(p, "int")) {
@@ -7354,8 +7366,24 @@ class Checker {
 			const v = this.constant(p.parts![0])
 			return if (v != null && p.type?.kind == "int" && holds(p.type!, v)) v else null
 		}
-		const v = if (p.kind == "unary" && p.t.kind == "-") this.constant(p.parts![0]) else null
-		return if (v == null) null else negated(v)
+		if (p.kind != "unary" || p.t.kind != "-") {
+			return null
+		}
+		const v = this.constant(p.parts![0])
+		const n = if (v == null) null else negated(v)
+		const t = this.constantType(p.parts![0])
+		return if (n != null && (t == null || holds(based(t), n))) n else null // else it wraps
+	}
+
+	/// The type integer constant p has by itself, whatever it is converted to: null if it is untyped.
+	private constantType(p: Node): Type | null {
+		switch (p.kind) {
+			case "paren", "unary": return this.constantType(p.parts![0])
+			case "binary": return p.type
+			default: {}
+		}
+		const t = if (isTok(p, "string")) p.type else this.bound(p)?.type
+		return if (t?.isUntyped() == true) null else t
 	}
 
 	/// want if a and b both fit it, else their join.
@@ -7748,9 +7776,9 @@ function valued(a: Type, p: Type | null): Type {
 }
 
 /// Type arg a of param p widened ([Numbers and constants]), but a literal of p's value, which an integer or string one
-/// has.
+/// has, and a function where p is constrained, as what constrains it may take only its literal result.
 function widened(a: Type, p: Type): Type {
-	return if (a.kind == "literal" && valueType(p) != null) a else a.widen(true)
+	return if (a.kind == "literal" && valueType(p) != null || a.kind == "function" && p.base != null) a else a.widen(true)
 }
 
 /// Whether type param t's value is a length: of integers, none negative ([Generics]).
@@ -7878,7 +7906,7 @@ function substitute(t: Type, params: Type[], args: Type[]): Type {
 }
 
 /// Whether t, or one of its int members, holds integer constant v; true of other types.
-function holds(t: Type, v: string): bool {
+export function holds(t: Type, v: string): bool {
 	if (t.kind == "param") {
 		return t.each(m => holds(m, v))
 	}
@@ -8229,8 +8257,11 @@ function isConstant(p: Node): bool {
 		|| (p.kind == "paren" || p.kind == "unary" && p.t.kind == "-") && isConstant(p.parts![0])
 }
 
-/// t, or if a literal of a value, its base: the type a literal's element or member is of where no type is wanted.
-function based(t: Type): Type { return if (t.kind == "literal" && t.params == null) t.base! else t }
+/// t, or if a literal of a value, its base, and so a function's result: the type a literal's element or member is of
+/// where no type is wanted.
+function based(t: Type): Type {
+	return if (t.kind == "literal" && t.params == null) t.base! else if (t.kind == "function") t.widen(true) else t
+}
 
 /// t as a value of it is stored: a literal type, or an array's, as its base.
 function stored(t: Type): Type {
