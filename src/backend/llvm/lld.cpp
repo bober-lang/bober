@@ -72,6 +72,17 @@ LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, c
 		llvm::Reloc::PIC_, std::nullopt, static_cast<llvm::CodeGenOptLevel>(level)));
 }
 
+void bober_unbind(LLVMTargetMachineRef tm, LLVMModuleRef m) {
+	// A machine remembers the attributes of the last function it was asked about by address, which the next context may
+	// give others (LastSubtargetCache.h). Only reset clears that, and with it what the machine is kept for; so it is
+	// asked about a function without attributes instead, which leaves no address to mistake.
+	auto &mod = *llvm::unwrap(m);
+	auto *f = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(mod.getContext()), false),
+		llvm::GlobalValue::ExternalLinkage, "", mod);
+	reinterpret_cast<llvm::TargetMachine *>(tm)->getSubtargetImpl(*f);
+	f->eraseFromParent();
+}
+
 namespace {
 using namespace llvm;
 

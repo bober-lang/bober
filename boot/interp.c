@@ -2180,6 +2180,8 @@ void *LLVMCreateTargetMachine(void *, const char *, const char *, const char *, 
 void *bober_target_machine(void *t, const char *triple, const char *cpu, int level) {
   return LLVMCreateTargetMachine(t, triple, cpu, "", level, 2, 0);
 }
+/// Nor need a target machine be freed of a module: only -Os has functions compiled for another subtarget.
+void bober_unbind(void *tm, void *m) {}
 
 void *LLVMDIBuilderCreateCompileUnit(void *, int, void *, const char *, size_t, int, const char *, size_t, unsigned,
                                      const char *, size_t, int, unsigned, int, int, const char *, size_t, const char *,

@@ -30,6 +30,9 @@ int bober_lldb_dap(int n, const char **args);
 LLVMTargetMachineRef bober_target_machine(LLVMTargetRef t, const char *triple, const char *cpu,
 	LLVMCodeGenOptLevel level);
 
+/// Has tm, which compiled m, name nothing of m's context any more, so that both may go and tm compile another module.
+void bober_unbind(LLVMTargetMachineRef tm, LLVMModuleRef m);
+
 /// Gives each invoke of m a normal and an unwind block of its own, without phis, as rewrite-statepoints-for-gc does, but
 /// before anything is put at the end of the blocks a phi's values come from: that is then after the call, not before.
 void bober_edges(LLVMModuleRef m);
