@@ -20,10 +20,10 @@ import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Access, Binding, Checked, Initialization, Iteration, Selection, after, arrowBody, bodyOf, check, child, compared, constraint,
-	deflation, element, functional, has, holds, isDistinct, isLink, isTok, isTypeValue, methodsOf, numeral, open, operandType,
-	operands, optional, segment, selfOf, show as showType, sourceOf, standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding,
-	writes } from "./check"
+import { Access, Binding, Checked, Initialization, Iteration, Selection, after, arrowBody, bodyOf, check, child,
+	compared, copiedFields, deflation, element, functional, has, holds, inlineType, isDistinct, isLink, isTok,
+	isTypeValue, methodsOf, numeral, open, operandType, operands, optional, segment, selfOf, show as showType, sourceOf,
+	standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding, writes } from "./check"
 import { CompileError, bug } from "./error"
 import { Tok } from "./lex"
 import { Lift, bundleName, hashed } from "./lift"
@@ -833,7 +833,7 @@ class Unit {
 			if (init == null) {
 				g.zero(t)
 			} else {
-				g.expr(g.spreadOf(init, this.ty(t)) ?? init)
+				g.embeddedValue(init, t)
 			}
 			g.op(op.SetField, key)
 			g.op(op.Local, 0)
@@ -911,6 +911,7 @@ class Place {
 	a: i32
 	b: i32
 	type = 0
+	embedded: Type | null = null
 	/// The temps that keep its object and index for a compound assignment, or -1.
 	obj = -1
 	index = -1
@@ -1913,6 +1914,13 @@ class Gen {
 		}
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
+			if (q.kind == "unary" && p.kind != "array") {
+				// Object rest is a structural spread of just the unnamed members.
+				const rest = q.parts![0].type!
+				this.project(tmp, pt, rest)
+				this.bind(q.parts![0], ro)
+				continue
+			}
 			this.op(op.Local, if (tmp >= 0) tmp else temps[i])
 			if (q.kind == "unary" && pt.kind == "array") {
 				this.int(kind.I32, i)
@@ -1920,7 +1928,7 @@ class Gen {
 				this.op(op.Field, this.prog.intern("length"))
 				this.method(pt, "slice")
 				this.bind(q.parts![0], ro)
-			} else if (q.kind == "unary" && p.kind == "array") {
+			} else if (q.kind == "unary") {
 				// Of a tuple or T[n], made of the elements left.
 				if (pt.rest) {
 					throw this.fail(q, "`...` here is not supported for a tuple type that has a `...` itself")
@@ -1932,9 +1940,6 @@ class Gen {
 				}
 				this.op(op.Drop)
 				this.op(op.Array, this.ty(q.parts![0].type!), n - i, 0)
-				this.bind(q.parts![0], ro)
-			} else if (q.kind == "unary") {
-				this.op(op.Object, this.ty(q.parts![0].type!), 1, this.code.list([0])) // {...tmp} of the unnamed fields
 				this.bind(q.parts![0], ro)
 			} else if (p.kind == "array") {
 				const e = element(pt, i)!
@@ -2014,7 +2019,11 @@ class Gen {
 		}
 		const at = this.place(target, how != "=")
 		if (how == "=") {
-			this.to(this.copied(target, p.parts![1]), at.type)
+			if (at.embedded != null) {
+				this.embeddedValue(p.parts![1], at.embedded)
+			} else {
+				this.to(p.parts![1], at.type)
+			}
 			return this.op(at.store, at.a, at.b)
 		}
 		if (how == "??=") {
@@ -2047,12 +2056,20 @@ class Gen {
 		this.mark(if (step) op.Step else op.Compound)
 	}
 
-	/// What `target = p` stores: of `{...v}` into a field embedding v's class, or `[...v]` into one embedding v's
-	/// `T[n]`, v, which storing copies into place without making the literal first ([Classes and interfaces]); else p.
-	private copied(target: Node, p: Node): Node {
-		const o = if (target.kind == "member") target.parts![0].type! else null
-		const f = if (o?.kind == "class") members(o!).find(f => f.name == this.text(target.parts![1])) else null
-		return if (f?.embedded == true) this.spreadOf(p, this.ty(f!.type)) ?? p else p
+	/// Keep the source type until resolution knows the instantiated embedded layout.
+	embeddedValue(p: Node, t: Type) {
+		this.expr(this.spreadOf(p, this.ty(t)) ?? p)
+	}
+
+	/// Materialize the checked fields of a structural copy in destination order.
+	private project(tmp: i32, source: Type, target: Type) {
+		const fs = fields(target)
+		for (const f of fs) {
+			this.op(op.Local, tmp)
+			const from = this.read(source, f.name, source.member(f.name) ?? f.type)
+			this.cast(from, this.ty(f.type))
+		}
+		this.op(op.Object, this.ty(target), fs.length, 0)
 	}
 
 	/// The v of type t that literal p, `{...v}` or `[...v]`, only spreads, else null.
@@ -2100,7 +2117,9 @@ class Gen {
 				this.unpack(q, places.slice(k, k + n))
 				k += n
 			} else {
-				this.cast(e, at.type)
+				if (at.embedded == null) {
+					this.cast(e, at.type)
+				}
 				this.op(at.store, at.a, at.b)
 				k++
 			}
@@ -2158,6 +2177,9 @@ class Gen {
 			else null
 		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), i ?? p.parts![1])
 		const at = if (key != null) this.slot(o, key) else new Place(op.Subscript, op.SetSubscript)
+		if (key != null) {
+			at.embedded = inlineType(o, key)
+		}
 		at.type = this.ty(p.type!)
 		if (key == null) {
 			this.subscript(p)
@@ -2216,6 +2238,10 @@ class Gen {
 		} else {
 			const at = this.slot(o, name)
 			this.op(at.load, at.a)
+			// A constraint promises t, even if specialization discovers a narrower member.
+			if (o.alternatives().some(a => a.kind == "param")) {
+				this.op(op.Cast, this.ty(t))
+			}
 		}
 		return this.ty(t)
 	}
@@ -2253,45 +2279,16 @@ class Gen {
 				}
 				this.spread(op.Array, t, p.parts!, (q: Node, i: i32) => this.value(q, element(t, i)!))
 			case "object":
-				if (this.retypes(p, t)) {
+				const ps = p.parts!
+				if ((t.kind == "class" || t.kind == "param") && ps.length == 1) {
+					this.expr(ps[0].parts![0])
+					this.op(op.Object, this.ty(t), 1, this.code.list([0]))
+				} else if (ps.some(q => q.kind == "unary")
+					|| fields(t).length != ps.length && !this.prog.holdsType(this.ty(t))) {
 					this.parted(p, t)
-					return this.ty(t)
+				} else {
+					this.spread(op.Object, t, ps, (q: Node, i: i32) => this.prop(q))
 				}
-				// An Object op places each field once and props only before its spreads, so it makes the object of the
-				// parts up to the first prop after a spread or naming a field again; each later part, in source order, is
-				// set on it or, a spread, makes it anew, as does one that may change what is spread before it. Its temp's
-				// SetLocal and last load are marked a Spread.
-				let n = 0
-				while (n < p.parts!.length
-					&& p.parts![n].kind != "unary"
-					&& !p.parts!.slice(0, n).some(q => this.key(q.t) == this.key(p.parts![n].t))) {
-					n++
-				}
-				const m = n
-				while (n < p.parts!.length && p.parts![n].kind == "unary" && (n == m || quiet(p.parts![n]))) {
-					n++
-				}
-				this.spread(op.Object, t, p.parts!.slice(0, n), (q: Node, i: i32) => this.prop(q))
-				if (n == p.parts!.length) {
-					return this.ty(t)
-				}
-				const ot = this.ty(t)
-				const o = this.temp(ot)
-				this.op(op.SetLocal, o)
-				this.mark(op.Spread)
-				for (const q of p.parts!.slice(n, p.parts!.length)) {
-					this.op(op.Local, o)
-					if (q.kind == "unary") {
-						this.expr(q.parts![0])
-						this.op(op.Object, ot, 2, this.code.list([0, 1]))
-						this.op(op.SetLocal, o)
-					} else {
-						this.prop(q)
-						this.op(op.SetField, this.prog.intern(this.key(q.t)))
-					}
-				}
-				this.op(op.Local, o)
-				this.mark(op.Spread)
 			case "arrow": this.closure("", t, p.parts![0], arrowBody(p), p)
 			case "ifExpr":
 				this.cond(p.parts![0], this.ty(t))
@@ -2697,7 +2694,7 @@ class Gen {
 				const o = this.promote(this.receiver(p, chain), i)
 				const key = this.fieldKey(i, o)
 				if (key != null) {
-					return this.read(o, key, p.type!)
+					return this.read(o, key, o.member(key) ?? p.type!)
 				}
 				this.subscript(p)
 				this.op(op.Subscript)
@@ -2856,16 +2853,13 @@ class Gen {
 	private invoke(o: Type, name: string, k: Node, f: Type, args: Node[], r: i32, callee: Node, caller: Gen) {
 		const e = access(k)?.member.entry ?? -1
 		const m = if (e < 0) null else e
+		// A structural method can be a mutable callback. Select it before evaluating the
+		// arguments, and invoke it with the checked signature, including on a union or T.
 		const field = if (m != null) this.prog.decls[m].kind != decl.Function
-			else o.each(shape => fields(shape).some(member => member.name == name && !member.method))
+			else !isTypeValue(o) && o.member(name) != null
 		if (field) {
-			if (m != null) {
-				caller.op(op.Member, m)
-			} else {
-				caller.op(op.Field, this.prog.intern(name))
-			}
-			// The field's declared type, cast to the narrowed one called, as f of `if (o.f != null) o.f()`.
-			caller.cast(caller.ty(o.member(name) ?? f), caller.ty(f))
+			const from = caller.read(o, name, o.member(name) ?? f)
+			caller.cast(from, caller.ty(f))
 		}
 		this.operand(caller, if (field) f else o)
 		this.args(f, args, caller)
@@ -2938,69 +2932,98 @@ class Gen {
 		}
 	}
 
-	/// Whether a spread of object literal p of type t replaces a field given before it by one of another type.
-	/// Not of one holding Types, whose parts resolve finds by name.
-	private retypes(p: Node, t: Type): bool {
-		if (t.kind != "object" || this.prog.holdsType(this.ty(t))) {
-			return false
+	/// A structural spread reads just the fields its type exposes, before substitution or narrowing to a
+	/// concrete receiver. These reads resolve and bind methods exactly like explicit member accesses.
+	/// A class spread copies the whole instance, including embedded storage. It replaces all earlier
+	/// fields, so only the parts following the last class copy need to update the new instance.
+	private parted(p: Node, t: Type) {
+		const ps = p.parts!
+		const ot = this.ty(t)
+		const obj = if (t.kind == "class") this.temp(ot) else -1
+		let base = -1
+		if (obj >= 0) {
+			for (const i of 0 ... ps.length - 1) {
+				if (ps[i].kind == "unary" && ps[i].parts![0].type!.kind == "class") {
+					base = i
+				}
+			}
 		}
-		const had = new HashMap[string, Type]()
-		for (const q of p.parts!) {
-			if (q.kind != "unary") {
-				had.set(this.key(q.t), q.type!)
+		const from = new HashMap[string, { local: i32, embedded: bool }]()
+		const put = (name: string, l: i32, i: i32, embedded: bool) => {
+			if (obj < 0) {
+				// Inline fields take the contents now. A later expression can mutate the
+				// referent before the final literal is assembled. Class copies store immediately.
+				if (embedded && i + 1 < ps.length) {
+					const t = this.code.locals[l].type
+					this.op(op.Local, l)
+					this.op(if (this.prog.kind(t) == kind.FixedArray || this.prog.kind(t) == kind.Sized) op.Array else op.Object,
+						t, 1, this.code.list([0]))
+					this.op(op.SetLocal, l)
+				}
+				from.set(name, { local: l, embedded })
+			} else {
+				this.op(op.Local, obj)
+				this.op(op.Local, l)
+				this.cast(this.code.locals[l].type, this.ty(t.member(name)!))
+				this.op(op.SetField, this.prog.intern(name))
+			}
+		}
+		for (const i of 0 ... ps.length - 1) {
+			const q = ps[i]
+			const spread = q.kind == "unary"
+			const x = if (spread) q.parts![0] else q
+			const s = x.type!
+			if (spread) {
+				this.expr(x)
+			} else {
+				this.prop(q)
+			}
+			if (i == base) {
+				this.op(op.Object, ot, 1, this.code.list([0])) // of the value itself, of which so no ref is kept
+				this.mark(op.Spread)
+				this.op(op.SetLocal, obj)
+				this.mark(op.Spread)
+				if (i + 1 < ps.length) {
+					this.mark(op.PartEnd)
+				}
 				continue
 			}
-			for (const f of fields(constraint(q.parts![0].type!))) {
-				const before = had.get(f.name)
-				if (before != null && !before.same(f.type)) {
-					return true
-				}
-				had.set(f.name, f.type)
-			}
-		}
-		return false
-	}
-
-	/// Pushes the object of type t literal p makes: each part's value kept in a temp, in order, or of a spread before one
-	/// that may change what it spreads, each field's; then each field's, of the last part that gives it.
-	private parted(p: Node, t: Type) {
-		const from = new HashMap[string, [i32, Type | null]]()
-		for (const k of 0 ... p.parts!.length - 1) {
-			const q = p.parts![k]
-			if (q.kind == "unary") {
-				const s = q.parts![0].type!
-				const l = this.temp(this.ty(s))
-				this.expr(q.parts![0])
-				this.op(op.SetLocal, l)
-				const last = p.parts!.slice(k + 1, p.parts!.length).every(quiet)
-				for (const f of fields(constraint(s))) {
-					if (last) {
-						from.set(f.name, [l, s])
-						continue
-					}
+			const l = this.temp(this.ty(s))
+			this.op(op.SetLocal, l)
+			this.mark(op.Spread)
+			if (i > base && spread) {
+				for (const f of copiedFields(s)) {
 					this.op(op.Local, l)
 					this.read(s, f.name, f.type)
 					const v = this.temp(this.ty(f.type))
 					this.op(op.SetLocal, v)
-					from.set(f.name, [v, null])
+					put(f.name, v, i, f.embedded)
 				}
-			} else {
-				const l = this.temp(this.ty(q.type!))
-				this.prop(q)
-				this.op(op.SetLocal, l)
-				from.set(this.key(q.t), [l, null])
+			} else if (i > base) {
+				const name = this.key(q.t)
+				put(name, l, i, from.get(name)?.embedded ?? false)
+			}
+			if (i + 1 < ps.length) {
+				this.mark(op.PartEnd)
 			}
 		}
-		const fs = fields(t)
-		for (const i of 0 ... fs.length - 1) {
-			const [l, s] = from.get(fs[i].name)!
-			this.op(op.Local, l)
-			if (s != null) {
-				this.read(s, fs[i].name, fs[i].type)
+		if (obj >= 0) {
+			this.op(op.Local, obj)
+		} else {
+			const fs = fields(t)
+			for (const i of 0 ... fs.length - 1) {
+				const l = from.get(fs[i].name)!.local
+				this.op(op.Local, l)
+				this.cast(this.code.locals[l].type, this.ty(fs[i].type))
+				this.op(op.Init, ot, i, fs.length)
 			}
-			this.op(op.Init, this.ty(t), i, fs.length)
+			this.op(op.Object, ot, fs.length, 0)
 		}
-		this.op(op.Object, this.ty(t), fs.length, this.code.list([]))
+		this.mark(op.PartEnd)
+		for (const q of ps) {
+			const key = if (q.kind == "unary") 0 else this.prog.type(kind.Literal, kind.String, this.prog.intern(this.key(q.t)))
+			this.mark(op.Part, key)
+		}
 	}
 
 	/// Pushes the value of a prop of an object literal.

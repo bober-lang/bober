@@ -16,7 +16,7 @@ import { Code, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, Const
 import { showType } from "./bc/show"
 import { listed, miscast } from "./emit"
 import { CompileError, bug } from "./error"
-import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
+import { boundKey, calledAs, fits } from "./resolve"
 import { builtinPath } from "./root"
 // expect-lint: nondeterministic
 import { BinaryenAddDataSegment, BinaryenAddFloat32, BinaryenAddFloat64, BinaryenAddFunctionExport,
@@ -638,7 +638,14 @@ class Wasm {
 			case op.Str: this.push(this.str(p.strings[n]), kind.String)
 			case op.Const: this.emitConst(n)
 			case op.Missing: this.stack.push({ l: -1, t: this.norm(n) })
-			case op.Member, op.Field: this.field(this.pop(), if (o == op.Field) n else p.decls[n].name)
+			case op.Member:
+				const obj = this.pop()
+				if (p.decls[n].kind == decl.Function) {
+					this.push(this.bound(n, obj), p.decls[n].type)
+				} else {
+					this.field(obj, p.decls[n].name)
+				}
+			case op.Field: this.field(this.pop(), n)
 			case op.SetMember, op.SetField:
 				const v = this.pop()
 				this.setField(this.pop(), if (o == op.SetField) n else p.decls[n].name, v)
@@ -680,13 +687,14 @@ class Wasm {
 				const eq = this.capturesEq(this.fn(n), c.items(c.c(i)).map(l => c.locals[l].type), true)
 				this.push(this.closure(this.fn(n), p.decls[n].type, env, id, eq), p.decls[n].type)
 			case op.Cast:
-				const x = this.cast(this.pop(), n)
+				const v = this.pop()
 				if (p.kind(this.norm(n)) != kind.Optional) {
-					this.push(x, n)
+					this.push(this.cast(v, n), n)
 				} else {
-					// Into an optional param, a dispatch's, given.
-					const l = this.spill(x, this.val(n))
-					this.spill(this.i32c(1), this.i32)
+					// Preserve the adjacent value and presence locals even across a cast.
+					const [value, given] = this.args([v], [this.norm(n)])
+					const l = this.spill(value, this.val(n))
+					this.spill(given, this.i32)
 					this.stack.push({ l: l, t: this.norm(n) })
 				}
 			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
@@ -1056,7 +1064,8 @@ class Wasm {
 		return true
 	}
 
-	/// The values of args xs of params ps: an optional one's and whether it was given; one left out its zero.
+	/// The values of args xs of params ps: an optional one's and whether it was given; one left out its zero, but a rest
+	/// param's an empty array.
 	private args(xs: V[], ps: i32[]): u64[] {
 		const r: u64[] = []
 		for (const k of 0 ... ps.length - 1) {
@@ -1065,10 +1074,19 @@ class Wasm {
 			const given = k < xs.length && xs[k].l >= 0
 			// An optional param's value is its local's, and whether it was given the next local's.
 			const held = given && this.p.kind(xs[k].t) == kind.Optional
-			if (!given) {
+			if (!given && this.p.kind(t) == kind.Rest) {
+				this.array(t, [], [])
+				r.push(this.get(this.pop()))
+			} else if (!given) {
 				r.push(this.zero(t))
 			} else if (held) {
-				r.push(this.cast({ l: xs[k].l, t: this.p.a(xs[k].t) }, t))
+				// The omitted value is a placeholder, never an input to an adapter.
+				const inner: V = { l: xs[k].l, t: this.p.a(xs[k].t) }
+				const arg = this.temp(this.val(t))
+				const set = this.nested(() => this.emit(BinaryenLocalSet(this.m, arg as u32, this.cast(inner, t))))
+				this.emit(BinaryenIf(this.m, BinaryenLocalGet(this.m, (inner.l + 1) as u32, this.i32), set,
+					BinaryenLocalSet(this.m, arg as u32, this.zero(t))))
+				r.push(BinaryenLocalGet(this.m, arg as u32, this.val(t)))
 			} else {
 				r.push(this.cast(xs[k], t))
 			}
@@ -1222,8 +1240,9 @@ class Wasm {
 			}
 			this.pushCall(this.callee(d, 0), args, this.p.b(t))
 		})
-		const eq = this.capturesEq(`${this.fn(d)} bound`, [obj.t], false)
-		return this.closure(name, t, this.get(this.upcast(obj, this.p.decls[d].owner) ?? obj), `${this.fn(d)} bound`, eq)
+		const receiver = this.upcast(obj, this.p.decls[d].owner) ?? obj
+		const eq = this.capturesEq(`${this.fn(d)} bound`, [receiver.t], false)
+		return this.closure(name, t, this.get(receiver), `${this.fn(d)} bound`, eq)
 	}
 
 	/// Function value f as one of type to ([Function types]): its code a thunk calling f, its env, with the args cast
@@ -1419,28 +1438,16 @@ class Wasm {
 			BinaryenBinary(this.m, BinaryenAddInt32(), this.get(v), this.i32c(1)))
 	}
 
-	/// Pushes field name of held: a length, a method bound to it, or the value of a field.
+	/// Pushes a length or the value of a field.
 	private field(held: V, name: i32) {
 		const p = this.p
 		const t = this.norm(held.t)
 		const k = p.kind(t)
-		const d = instanceMember(p, t, name)
 		if (p.strings[name] == "length" && (k == kind.String || k == kind.Array || k == kind.FixedArray)) {
 			this.push(this.length(held), kind.I32)
 		} else if (p.strings[name] == "length" && k == kind.Tuple) {
 			this.push(this.i32c(p.items(t).length), kind.I32)
-		} else if (d >= 0 && p.decls[d].kind == decl.Function) {
-			this.push(this.bound(d, held), p.decls[d].type)
 		} else {
-			// First mixin with the member wins, whether it is a field or a method.
-			const via = this.layout(t).find(s => d < 0
-				&& s.mixin
-				&& fieldOf(p, this.norm(s.t), name) != 0)
-			if (via != null) {
-				this.field(held, via.name)
-				this.field(this.pop(), name)
-				return
-			}
 			const at = this.place(held, name)
 			this.push(this.read(at), at.s.t)
 		}
@@ -1502,9 +1509,9 @@ class Wasm {
 
 	/// obj as an instance of class decl c: obj, or a field embedded in it; null if neither.
 	private upcast(obj: V, c: i32): V | null {
-		if (this.p.kind(obj.t) != kind.Named) {
+		if (this.p.kind(obj.t) != kind.Named && this.p.kind(obj.t) != kind.Object) {
 			return null
-		} else if (this.p.a(obj.t) == c) {
+		} else if (this.p.kind(obj.t) == kind.Named && this.p.a(obj.t) == c) {
 			return obj
 		}
 		const slots = this.layout(obj.t)
@@ -1534,9 +1541,6 @@ class Wasm {
 			if (from != null) {
 				const t = this.norm(from.s.t)
 				this.setField(dst, s.name, { l: this.spill(this.read(from), this.val(t)), t: t })
-			} else if (this.kindOf(fieldOf(p, src.t, s.name)) == kind.Func) {
-				this.field(src, s.name) // a method of the value spread, bound to it
-				this.setField(dst, s.name, this.pop())
 			}
 		}
 	}
@@ -1805,7 +1809,7 @@ class Wasm {
 		const t = this.bare(to)
 		const fk = this.kindOf(f)
 		const tk = p.kind(t)
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) this.calledAs(f, t) else null
+		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) calledAs(p, f, t) else null
 		if (f == t) {
 			return this.get(v)
 		} else if (called != null) {
@@ -1861,7 +1865,7 @@ class Wasm {
 		const p = this.p
 		const from = if (v.t == this.any) p.members(t) else p.members(v.t)
 		const lacking = from.filter(m => !this.holds(t, m))
-		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || this.calledAs(m, t) != null)
+		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || calledAs(p, m, t) != null)
 		if (lacking.length > converted.length) {
 			const ok = BinaryenBinary(this.m, BinaryenOrInt32(), this.isa(v, t), this.isIn(v, converted))
 			this.check(ok, miscast(lacking.filter(m => !converted.includes(m))))
@@ -1945,11 +1949,6 @@ class Wasm {
 	private tagOf(v: V): u64 { return BinaryenStructGet(this.m, 0, this.get(v), this.i32, false) }
 	/// Whether union u holds a value of type t: has it as a member, or is the union of any type.
 	private holds(u: i32, t: i32): bool { return u == this.any || this.p.members(u).includes(this.own(t)) }
-
-	/// The member of union t a function of type f it lacks is called as, one of fewer params, if any.
-	private calledAs(f: i32, t: i32): i32 | null {
-		return this.p.members(t).find(m => this.p.kind(m) == kind.Func && fits(this.p, f, m))
-	}
 
 	/// Whether v's type, the type of its value if a union, fits t.
 	private isa(v: V, t: i32): u64 {
@@ -2313,7 +2312,7 @@ class Wasm {
 				const object = k == kind.Object
 				const mods = if (object) p.names[p.b(t)][2 * i + 1] else 0
 				const name = if (object) p.names[p.b(t)][2 * i] else p.elementName(i)
-				slots.push({ name: name, t: ts[i], embed: (mods & decl.Embed) != 0, mixin: false, decl: -1 })
+				slots.push({ name: name, t: ts[i], embed: (mods & decl.Embed) != 0, mixin: (mods & decl.Mixin) != 0, decl: -1 })
 			}
 		} else {
 			throw bug(`no fields known for the type ${showType(p, t)}`)

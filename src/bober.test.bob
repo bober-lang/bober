@@ -340,6 +340,149 @@ function main() {
 	assert readFile(output) == `{"x": 1}\n`
 }
 
+test "a consumer rebuilt alone binds a method promoted through a generic mixin" {
+	anew()
+	const lib = `
+class Cell[T] {
+	items: T[] = []
+
+	first(): T { return this.items[0] }
+}
+export class Mid[T] { ...Cell[T] }
+`
+	const main = (n: i32) => `import { Mid } from "./lib"
+class B { ...Mid[i32] }
+function main() {
+	const b = new B()
+	b.items = [${n}]
+	const x: { first(): i32 } = b
+	const y = { ...x }
+	print(x.first() + y.first())
+}
+`
+	assert printed([["lib.bob", lib], ["main.bob", main(1)]]) == "2\n"
+	assert remade([["main.bob", main(2)]]) == "main.bob"
+	assert printed() == "4\n"
+}
+
+test "code reached only through callbacks and conversions implicit in generic spreads is copied" {
+	// Each program must settle Row before specializing the later access. Sharing the
+	// programs would let one conversion supply Arg to Row for all the others.
+	const types = `type Row = { count: i32 }
+interface Counted { count: i32 }
+class Arg { prefix = 88; count = 7 }
+`
+	anew()
+	const src = types + `interface Sink { acceptUnique(x: Arg): i32 }
+function main() {
+	const seed: Row = { count: 1 }
+	const o = { acceptUnique: (x: Row): i32 => x.count }
+	print(seed.count + use(o))
+}
+function use(s: Sink): i32 { return s.acceptUnique(new Arg()) }
+`
+	assert printed([["main.bob", src]]) == "8\n"
+	for (const callback of [false, true]) {
+		const element = (t: string) => if (callback) `(() => ${t})` else t
+		const value = if (callback) "() => new Arg()" else "new Arg()"
+		const call = if (callback) "()" else ""
+		for (const [source, target] of [["[]", "[]"], ["[1]", "[1]"], ["[1]", "[]"]]) {
+			anew()
+			const copy = types + `function copy[T extends Counted](xs: ${element("T")}${source}): i32 {
+	const ys: ${element("Row")}${target} = [...xs]
+	return ys[0]${call}.count
+}
+function main() {
+	const seed: Row = { count: 1 }
+	print(seed.count + copy[Arg]([${value}]))
+}
+`
+			assert printed([["main.bob", copy]]) == "8\n"
+		}
+		// Follow two tuple selections, a distinct array and two generic environments.
+		anew()
+		const nested = types + `type Batch[T] @Distinct = ${element("T")}[]
+function copy[T extends Counted](xs: [i32, [Batch[T], bool]]): i32 {
+	const ys: ${element("Row")}[] = [...xs[1][0]]
+	return ys[0]${call}.count
+}
+function forward[T extends Counted](xs: Batch[T]): i32 { return copy[T]([0, [xs, true]]) }
+function main() {
+	const seed: Row = { count: 1 }
+	const xs: Batch[Arg] = [${value}]
+	print(seed.count + forward[Arg](xs))
+}
+`
+		assert printed([["main.bob", nested]]) == "8\n"
+	}
+}
+
+test "a structural write checks that the receiver stores the member" {
+	anew()
+	const cls = `class A { v(): i32 { return 1 } }
+class Mid[T] { ...T }
+class B { ...Mid[A] }
+`
+	const main = cls + `function main() {
+	const x: { v: () => i32 } = new B()
+	x.v = () => 2
+}
+`
+	const output = `${home()}/out`
+	assert process.run(built([["main.bob", main]], "-O1"), output) == 1
+	assert indexOf(readFile(output), "trap: cannot assign to `v`, which is a method") >= 0
+
+	const generic = cls
+		+ `interface HasV { v: () => i32 }
+function write[T extends HasV](x: T) { x.v = () => 2 }
+function main() { write(new B()) }
+`
+	try {
+		built([["main.bob", generic]], "-O1")
+		assert false
+	} catch (e: CompileError) {
+		assert indexOf(e.msg, "cannot assign to `v`, which is a method") > 0
+	}
+}
+
+test "a later unit spreads a type parameter into a class after the method owner was emitted" {
+	anew()
+	const lib = `
+export interface HasV { v(): i32 }
+class A { v(): i32 { return 1 } }
+class Mid[T] { ...A }
+export class B {
+	...Mid[i32]
+	hidden = 2
+}
+export class D {
+	v: () => i32 = () => 99
+	hidden = 40
+}
+`
+	const copy = `import { D, HasV } from "./lib"
+export function copy[T extends HasV](x: T): D { return { ...new D(), ...x } }
+`
+	const later = `import { B } from "./lib"
+import { copy } from "./copy"
+export function read(x: B): i32 {
+	const d = copy(x)
+	return d.v() + d.hidden
+}
+export function other(): i32 { return 12 }
+`
+	// Initially only the later unit's exported root reaches copy[B].
+	const main = (call: string) => `import { B } from "./lib"
+import { ${call} } from "./later"
+function main() {
+	const a = new B()
+	print(a.v() + ${call}(${if (call == "read") "a" else ""}))
+}
+`
+	assert printed([["lib.bob", lib], ["copy.bob", copy], ["later.bob", later], ["main.bob", main("other")]]) == "13\n"
+	assert printed([["main.bob", main("read")]]) == "42\n"
+}
+
 test "an uncaught class thrown by a const initializer is shown before lets run" {
 	anew()
 	const source = `
@@ -2387,12 +2530,29 @@ test "a module's unit compiles alone into the object -O2 makes of it" {
 	const at = `${home()}/unit`
 	mkdirAll(at)
 	const trap: [string, string] = ["trap.bob", "export function at(xs: i32[]): i32 { return xs[1] }\n"]
-	for (const [name, src] of [...files(1), trap]) {
+	const owner: [string, string] = ["owner.bob",
+		`
+class A[T] { v(): i32 { return 1 } }
+export class Mid[T] { ...A[T] }
+`]
+	const spread: [string, string] = ["spread.bob",
+		`
+import { Mid } from "./owner"
+class B { ...Mid[i32] }
+export function spread(): i32 {
+	const x: { v(): i32 } = new B()
+	const y = { ...x }
+	y.v = () => 2
+	return x.v() + y.v()
+}
+`]
+	const inputs = [...files(1), trap, owner, spread]
+	for (const [name, src] of inputs) {
 		writeFile(`${at}/${name}`, src)
 	}
-	const p = lower(["main.bob", "trap.bob"].map(x => `${at}/${x}`))
+	const p = lower(["main.bob", "trap.bob", "spread.bob"].map(x => `${at}/${x}`))
 	mono(p, p.module(`${at}/main.bob`), true)
-	const paths = ["main.bob", "lib.bob", "own.bob", "types.bob", "trap.bob"].map(x => `${at}/${x}`)
+	const paths = inputs.map(x => `${at}/${x[0]}`)
 	const ms = [...paths, builtinPath("equal")].map(path => p.module(path))
 	const units = ms.map(m => writeUnit(p, m, compilerId()))
 	for (const i of 0 ... ms.length - 1) {

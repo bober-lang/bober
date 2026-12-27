@@ -6,7 +6,6 @@
 import { sort, sortBy, stableSort, unique } from "../std/algo"
 import { HashMap } from "../std/collections/hashmap"
 import { combine, hash } from "../std/hash"
-import { min } from "../std/math"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -15,7 +14,7 @@ import { Imm } from "./bc/op"
 import { Code, ConstComposite, Module, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { Instances, embedded, fieldOf, fits, mixin, redacts } from "./resolve"
+import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, redacts } from "./resolve"
 import { builtin, builtinPath } from "./root"
 
 /// The fact (Names, a, 0) that the code of a module names a, an instance of a generic class.
@@ -75,22 +74,14 @@ export class Mono {
 	/// dispatch functions and classes made that are not their module's own.
 	private own = new HashMap[i32, bool]()
 	private apart = new HashMap[i32, bool]()
-	/// Per module, type, member and access, the dispatch function made there.
-	private made = new HashMap[[i32, i32, i32, string], i32]()
+	/// Per module, type, member, access and operand (store type or supplied arity), the dispatch function.
+	private made = new HashMap[[i32, i32, i32, string, i32], i32]()
 	/// The dispatch functions and classes made.
 	private dispatches: i32[] = []
 	/// The types thrown and caught, and the types and names of the members accessed through a union, as collected.
 	private thrown: i32[] = []
 	private caught: i32[] = []
 	private reached = new HashMap[i64, [i32, i32]]()
-	/// The values each object spreads and its type, those of which bind did, and the methods of classes those bind,
-	/// which a class holds.
-	private binds: [i32, i32][] = []
-	private bound = new HashMap[i32, bool]()
-	/// Per method bound, the module of it and its mark, the hash of its class type and name (marks).
-	private spread: [i32, u64][] = []
-	/// Per class type, the names of the methods spreads bind of it.
-	private binding = new HashMap[i32, i32[]]()
 	/// Per instance, what its code contributes (scan), and as lowered, the interfaces and object types held as unions
 	/// that its lowering lowered (low), as Type facts.
 	private facts = new HashMap[i32, i32[]]()
@@ -224,9 +215,8 @@ export class Mono {
 	}
 
 	/// Copies the code of the modules not kept and all it reaches, then gathers what that and the facts of those kept
-	/// make: the unions, settled, and the methods spreads bind. The members the code accesses through a union, and those
-	/// methods, are instanced and copied too, which may tell more, until none does. Then the instances of generic classes
-	/// with statics are the demands of their modules.
+	/// make: the unions, settled. The members the code accesses through a union are instanced and copied too, which may
+	/// tell more, until none does. Then the instances of generic classes with statics are the demands of their modules.
 	private gather() throws CompileError | ParseError {
 		const p = this.p
 		const ins = this.ins
@@ -260,7 +250,6 @@ export class Mono {
 				}
 				i++
 			}
-			this.bind()
 		}
 		this.demands = p.modules.map(_ => [] as u64[])
 		for (const c of [...this.keptClasses, ...this.classes]) {
@@ -271,17 +260,13 @@ export class Mono {
 	}
 
 	/// Folds the facts there are, anew: of the modules kept, whose classes, and the instances of generic ones their code
-	/// holds or names, are noted too; of part of its world, also the instances and spreads the records of the others
-	/// name; and of the code copied.
+	/// holds or names, are noted too; of part of its world, also the instances the records of the others name; and
+	/// of the code copied.
 	private refold() {
 		const p = this.p
 		this.thrown = []
 		this.caught = []
 		this.reached.clear()
-		this.binds = []
-		this.bound.clear()
-		this.spread = []
-		this.binding.clear()
 		this.converted.clear()
 		this.abstracts = []
 		this.sources.clear()
@@ -297,8 +282,6 @@ export class Mono {
 				const o = m.facts[3 * j]
 				if (o == op.Init || o == Names) {
 					this.keptClasses.push(m.facts[3 * j + 1])
-				} else if (o == op.Object && !m.kept) {
-					this.binds.push([m.facts[3 * j + 1], m.facts[3 * j + 2]])
 				}
 			}
 		}
@@ -481,11 +464,9 @@ export class Mono {
 	}
 
 	/// The marks of module mi, some twice: first its demand, the hash of its path, the instances of its generic classes
-	/// with statics, whose statics it holds, and the methods spreads bind of the instances of generic classes it holds
-	/// (its Init facts), which those hold as members; of each interface and object type its unit lowers (its Type facts),
-	/// the hash of it, the union it is held as and, held as one class, that one's signature, which lays it out; and apart
-	/// from those, which its glue alone names, that of its classes (shapes), and the hash of its path and its methods
-	/// spreads bind (spread), which it holds, not copied.
+	/// with statics, whose statics it holds; of each interface and object type its unit lowers (its Type facts), the hash
+	/// of it, the union it is held as and, held as one class, that one's signature, which lays it out; and apart from
+	/// those, which its glue alone names, that of its classes (shapes).
 	private listed(mi: i32): u64[] {
 		const p = this.p
 		const m = p.modules[mi]
@@ -494,16 +475,11 @@ export class Mono {
 		const marks: u64[] = []
 		for (const j of 0 ... m.facts.length / 3 - 1) {
 			const [o, t] = [m.facts[3 * j], m.facts[3 * j + 1]]
-			if (o == op.Init) {
-				for (const name of this.binding.get(t) ?? []) {
-					ds.push(combine(p.hash(t), hash(p.strings[name])))
-				}
-			} else if (o == op.Type || o == op.Member) {
+			if (o == op.Type || o == op.Member) {
 				marks.push(this.mark(t, o))
 			}
 		}
-		const spread = [hash(`${m.path}^^`), ...this.spread.filter(x => x[0] == mi).map(x => x[1])]
-		return [hashOf(ds), ...marks, this.shapes[mi], hashOf(spread)]
+		return [hashOf(ds), ...marks, this.shapes[mi]]
 	}
 
 	/// The mark of interface or object type x: of its hash, the union it is held as and, held as one class, that one's
@@ -623,13 +599,7 @@ export class Mono {
 				.filter(c => !p.holdsType(c))
 			for (const c of this.values) {
 				const names: i32[] = []
-				if (p.kind(c) == kind.Object) {
-					for (const i of 0 ... p.items(c).length - 1) {
-						names.push(p.names[p.b(c)][2 * i])
-					}
-				} else {
-					this.names(p.a(c), names)
-				}
+				this.names(c, names)
 				for (const n of unique(names)) {
 					add(having, n, c)
 				}
@@ -641,17 +611,22 @@ export class Mono {
 		return p.union(cs.filter(c => fits(p, c, t)))
 	}
 
-	/// Adds to out the names of the members of class or interface d, of those it embeds or extends too.
-	private names(d: i32, out: i32[]) {
+	/// Index the same instantiated bases that fits searches for a required member.
+	private names(t: i32, out: i32[]) {
 		const p = this.p
-		for (const m of p.rawMembersOf(d)) {
-			out.push(p.decls[m].name)
-			if ((p.decls[m].mods & (decl.Embed | decl.Mixin)) != 0 && p.kind(p.rawType(m)) == kind.Named) {
-				this.names(p.a(p.rawType(m)), out)
+		if (p.kind(t) == kind.Object) {
+			for (const i of 0 ... p.items(t).length - 1) {
+				out.push(p.names[p.b(t)][2 * i])
 			}
+		} else if (p.kind(t) == kind.Named) {
+			for (const m of p.rawMembersOf(p.a(t))) {
+				out.push(p.decls[m].name)
+			}
+		} else {
+			return
 		}
-		for (const b of p.lists[p.decls[d].supers].filter(b => p.kind(b) == kind.Named)) {
-			this.names(p.a(b), out)
+		for (const b of bases(p, t)) {
+			this.names(b, out)
 		}
 	}
 
@@ -696,33 +671,8 @@ export class Mono {
 		return !iface(k) && !iface(x.owner) && !(x.kind == decl.Var && kind.untyped(x.type) && !this.ins.guarded.has(k))
 	}
 
-	/// Instances the methods of classes the values objects spread bind, and what compares those values (namesEquals).
-	private bind() throws CompileError {
-		const p = this.p
-		for (const [s, t] of this.binds) {
-			for (const m of this.ins.flat(s)) {
-				if (p.compares) {
-					this.equals(m)
-				}
-				for (const k of 0 ... p.items(t).length - 1) {
-					const name = p.names[p.b(t)][2 * k]
-					const o = this.ins.owner(m, name)
-					const d = this.ins.member(o, name)
-					if (d >= 0 && p.decls[d].kind == decl.Function) {
-						const k = this.ins.memberOf(o, name)
-						if (!this.bound.has(k)) {
-							this.bound.set(k, true)
-							this.spread.push([p.decls[k].module, combine(p.hash(o), hash(p.strings[name]))])
-							add(this.binding, o, name)
-						}
-					}
-				}
-			}
-		}
-	}
-
 	/// What the code of instance k, of its info (Copy.info), contributes to the unions, as (op, a, b) triples: a Field of
-	/// type a's member named b reached, a Cast of a into b, a New of literal a, an Object of a spread into b, a Throw of
+	/// type a's member named b reached, a Cast of a into b, a New of literal a, a Throw of
 	/// a, a Catch of a, the Init of a generic class instance's type; of casts and catches, those into an interface or
 	/// object type. Its Type facts follow as it is lowered (typeFacts).
 	private scan(k: i32, info: i32[]): i32[] {
@@ -733,17 +683,17 @@ export class Mono {
 		for (const j of 0 ... (if (c == null) 0 else c.ops.length) - 1) {
 			const o = c!.ops[j]
 			if ((o == op.CallMethod || o == op.Field || o == op.SetField) && info[j] >= 0) {
-				out.append([op.Field, info[j], c!.a(j)])
+				out.append([op.Field, if (o == op.SetField) p.lists[info[j]][0] else info[j], c!.a(j)])
 			}
 			if ((o == op.Cast || o == op.Is) && this.into(c!.a(j))) {
 				out.append([op.Cast, info[j], c!.a(j)])
-			} else if (o == op.Array && info[j] >= 0 && p.kind(c!.a(j)) == kind.Array && this.into(p.a(c!.a(j)))) {
-				out.append([op.Cast, info[j], p.a(c!.a(j))])
-			} else if (o == op.Object || o == op.New && p.kind(c!.a(j)) == kind.Object) {
-				out.append([op.New, c!.a(j), 0])
-				if (o == op.Object && info[j] >= 0 && p.kind(c!.a(j)) == kind.Object) {
-					out.append([op.Object, info[j], c!.a(j)])
+			} else if (o == op.Array && info[j] >= 0) {
+				const t = arrayElement(p, c!.a(j))
+				if (t >= 0 && this.into(t)) {
+					out.append([op.Cast, info[j], t])
 				}
+			} else if ((o == op.Object || o == op.New) && p.kind(c!.a(j)) == kind.Object) {
+				out.append([op.New, c!.a(j), 0])
 			} else if (o == op.Const) {
 				seenConsts = seenConsts ?? new HashMap[i32, bool]()
 				this.scanConst(c!.a(j), seenConsts!, out)
@@ -758,7 +708,10 @@ export class Mono {
 	}
 
 	/// Whether converting into t can put a value into one of its interfaces or object types (convert).
-	private into(t: i32): bool { return this.p.members(t).some(x => this.ins.abstract(x)) }
+	private into(t: i32): bool {
+		const p = this.p
+		return p.members(t).some(x => this.ins.abstract(x) || p.kind(x) == kind.Func)
+	}
 
 	/// Notes facts as scan makes them.
 	private fold(fs: i32[]) {
@@ -772,8 +725,6 @@ export class Mono {
 				this.convert(a, b)
 			} else if (o == op.New) {
 				this.source(a, a)
-			} else if (o == op.Object) {
-				this.binds.push([a, b])
 			} else if (o == op.Throw && !this.thrown.includes(a)) {
 				this.thrown.push(a)
 			} else if (o == op.Catch && !this.caught.includes(a)) {
@@ -813,18 +764,25 @@ export class Mono {
 	/// method it calls or the field it reads into t's, and the args or the field it writes from t's.
 	private dispatched(t: i32, name: i32) {
 		const p = this.p
+		// Each arm supplies its own member type. Its argument and result conversions
+		// must be settled even when the callable signatures differ across arms.
+		if (p.kind(t) == kind.Union) {
+			for (const arm of p.items(t)) {
+				this.dispatched(arm, name)
+			}
+			return
+		}
 		const f = this.member(t, name)
-		const method = f >= 0 && p.kind(f) == kind.Func
+		if (f < 0) {
+			return
+		}
 		for (const m of this.ins.flat(t)) {
 			const g = this.member(m, name)
-			if (method && g >= 0 && p.kind(g) == kind.Func) {
-				this.convert(p.b(g), p.b(f))
-				for (const i of 0 ... min(p.items(f).length, p.items(g).length) - 1) {
-					this.convert(p.items(f)[i], p.items(g)[i])
-				}
-			} else if (!method && f >= 0 && g >= 0) {
+			if (g >= 0) {
 				this.convert(g, f)
-				this.convert(f, g)
+				if (!this.ins.isMethod(this.ins.owner(m, name), name)) {
+					this.convert(f, g)
+				}
 			}
 		}
 	}
@@ -852,7 +810,25 @@ export class Mono {
 			return
 		}
 		this.converted.set(pair(src, to), true)
+		// The presence flag of a defaulted parameter travels separately from the value converted.
+		if (p.kind(to) == kind.Optional) {
+			this.convert(if (p.kind(src) == kind.Optional) p.a(src) else src, p.a(to))
+			return
+		}
 		const targets = p.members(to)
+		// A callable can be one arm of a union. Its adapter converts results forward and arguments back.
+		for (const g of p.members(src)) {
+			if (p.kind(g) != kind.Func || targets.includes(g)) {
+				continue
+			}
+			const f = calledAs(p, g, to)
+			if (f != null) {
+				this.convert(p.b(g), p.b(f))
+				for (const i of 0 ... p.items(f).length - 1) {
+					this.convert(p.items(f)[i], p.items(g)[i])
+				}
+			}
+		}
 		for (const x of targets.filter(x => ins.abstract(x))) {
 			for (const s of p.members(src)) {
 				if ((ins.abstract(s) || ins.nominal(s) == decl.Class && fits(p, s, x)) && !targets.includes(s)) {
@@ -972,10 +948,9 @@ export class Mono {
 				this.staticVars.push(k)
 			}
 		}
-		// Apart, a function or method of fewer than small ops, or tagged @Inline, but one never inlined, a closure or a
-		// method a spread binds, as held.
+		// Apart, a function or method of fewer than small ops, or tagged @Inline, but one never inlined or a closure.
 		for (const k of kept) {
-			if (p.decls[k].kind == decl.Function && !this.bound.has(k)) {
+			if (p.decls[k].kind == decl.Function) {
 				const n = this.sizes.get(k)
 				if ((p.decls[k].owner < 0 || p.classOf(k) >= 0)
 					&& n != null
@@ -1143,7 +1118,7 @@ export class Mono {
 	}
 
 	/// Whether the members of the owner of instance k hold it: but one apart, a class listed itself (nested), and if
-	/// units, of a class, not an instance but a field, or a method a spread binds by name.
+	/// units, of a class, not an instance but a field.
 	private held(k: i32): bool {
 		const x = this.p.decls[k]
 		// A local class may disappear with its function, or be copied with it. Its statics belong to the module.
@@ -1155,8 +1130,7 @@ export class Mono {
 			&& (!this.units
 				|| this.p.classOf(k) < 0
 				|| x.kind == decl.Var && (x.mods & decl.Static) == 0
-				|| x.generic < 0
-				|| this.bound.has(k))
+				|| x.generic < 0)
 	}
 
 	/// The decl that k is listed with: itself, or what holds it.
@@ -1576,8 +1550,21 @@ export class Mono {
 		return c
 	}
 
-	/// Code c of module m lowered, info per op as src/resolve.bob's Inst has it: mutates c in place unless an op
-	/// widens a concrete object literal and needs a Cast inserted after it.
+	/// An immediate call can keep the receiver on the stack through argument evaluation
+	/// if every implementation is an immutable method of exactly the checked signature.
+	/// A callback field must be read first. Interpolation has separate redaction rules.
+	private direct(t: i32, name: i32): bool {
+		const f = this.member(t, name)
+		if (f < 0 || this.p.kind(f) != kind.Func || this.p.strings[name] == "toString") {
+			return false
+		}
+		const ms = this.ins.flat(t)
+		return ms.length > 0 && ms.every(m => this.ins.isMethod(this.ins.owner(m, name), name)
+			&& this.member(m, name) == f)
+	}
+
+	/// Code c of module m lowered, info per op as src/resolve.bob's Copy has it. Mutates
+	/// c in place unless a read is fused with a call or a literal needs a Cast after it.
 	private lower(m: i32, c: Code, info: i32[]): Code throws CompileError {
 		const p = this.p
 		for (const i of 0 ... c.locals.length - 1) {
@@ -1585,6 +1572,19 @@ export class Mono {
 			const lt = this.low(l.type)
 			if (lt != l.type) {
 				c.locals[i] = { name: l.name, type: lt, mods: l.mods }
+			}
+		}
+		// Decide after settlement, when the complete set of receivers is known.
+		const fused = -2
+		for (const j of 0 ... c.ops.length - 1) {
+			if (c.ops[j] == op.CallRef && info[j] >= 0) {
+				const read = info[j]
+				const name = c.a(read)
+				if (this.direct(info[read], name)) {
+					c.set(j, op.CallMethod, name, c.a(j))
+					info[j] = info[read]
+					info[read] = fused
+				}
 			}
 		}
 		let to: Code | null = null
@@ -1602,13 +1602,16 @@ export class Mono {
 		}
 		for (const j of 0 ... c.ops.length - 1) {
 			const o = c.ops[j]
-			const r = info[j]
+			const store = if (o == op.SetField && info[j] >= 0) p.lists[info[j]] else noTypes
+			const r = if (store.length > 0) store[0] else info[j]
 			this.ins.pos = c.pos[j]
 			if (to != null) {
 				to.at = c.pos[j]
 			}
-			if (o == op.CallMethod && r >= 0) {
-				const fn = this.dispatch(m, r, c.a(j), "()")
+			if (o == op.Field && r == fused) {
+				to = to ?? copied(j)
+			} else if (o == op.CallMethod && r >= 0) {
+				const fn = this.dispatch(m, r, c.a(j), "()", c.b(j))
 				if (to == null) {
 					c.set(j, op.Call, fn)
 				} else {
@@ -1616,9 +1619,9 @@ export class Mono {
 				}
 			} else if ((o == op.Field || o == op.SetField)
 				&& r >= 0
-				&& (p.kind(this.low(r)) == kind.Union || o == op.Field && this.ins.methodType(r, c.a(j)) >= 0)) {
-				// A method read too where one class is held, as the dispatch binds it by its decl, which copies reaches.
-				const fn = this.dispatch(m, r, c.a(j), if (o == op.Field) "" else "=")
+				&& this.needsDispatch(r, c.a(j))) {
+				const fn = if (o == op.Field) this.dispatch(m, r, c.a(j), "")
+					else this.dispatch(m, r, c.a(j), "=", store[1])
 				if (to == null) {
 					c.set(j, op.Call, fn)
 				} else {
@@ -1651,15 +1654,9 @@ export class Mono {
 				if (o == op.Const) {
 					a = this.lowerConst(rawA)
 				}
-				const spreads = p.compares && o == op.Object && r >= 0 && p.kind(rawA) == kind.Object
-				if ((castTo >= 0 || spreads) && to == null) {
+				if (castTo >= 0 && to == null) {
 					to = copied(j)
 					to.at = c.pos[j]
-				}
-				if (spreads) {
-					for (const t of this.ins.flat(r)) {
-						this.namesEquals(to!, t)
-					}
 				}
 				if (to == null) {
 					if (a != rawA) {
@@ -1680,27 +1677,6 @@ export class Mono {
 			}
 		}
 		return to ?? c
-	}
-
-	/// Adds to c what names the instances of builtin/'s equal comparing the values the methods of t, spread, are of, if
-	/// it is a class: it, and what it embeds (Uses).
-	private namesEquals(c: Code, t: i32): void throws CompileError {
-		for (const k of this.equals(t)) {
-			c.add(op.Uses, k)
-		}
-	}
-
-	/// The instances of builtin/'s equal comparing t, if a class, and what it embeds.
-	private equals(t: i32): i32[] throws CompileError {
-		const p = this.p
-		const out: i32[] = []
-		if (this.ins.nominal(t) == decl.Class) {
-			out.push(this.ins.instance(p.lang("equal"), p.list([t])))
-			for (const m of p.rawMembersOf(p.a(t)).filter(m => mixin(p, m))) {
-				out.append(this.equals(p.subst(p.rawType(m), p.b(t))))
-			}
-		}
-		return out
 	}
 
 	/// Immediate x of kind k lowered in place.
@@ -1745,19 +1721,34 @@ export class Mono {
 		return this.ins.instance(p.lang("show"), p.list([m]))
 	}
 
+	/// Even a single receiver may expose a method through a structural field. Its reads need a binding
+	/// and its writes need a storage check. A function field may also need a signature conversion.
+	private needsDispatch(t: i32, name: i32): bool throws CompileError {
+		if (this.p.kind(this.low(t)) == kind.Union) {
+			return true
+		}
+		const f = this.member(t, name)
+		return this.ins.flat(t).some(m => this.ins.isMethod(this.ins.owner(m, name), name)
+			|| f >= 0 && this.member(m, name) != f)
+	}
+
 	/// The function of module m that reads (how ""), writes ("=") or calls ("()") member name, a Str, of a value of t by
 	/// a switch on its tag; it takes the value, then the value written or the args.
-	private dispatch(m: i32, t: i32, name: i32, how: string): i32 throws CompileError {
+	private dispatch(m: i32, t: i32, name: i32, how: string, operand: i32 = -1): i32 throws CompileError {
+		const stored = if (how == "=") operand else -1
 		const p = this.p
 		const ins = this.ins
-		const found = this.made.get([m, t, name, how])
+		const found = this.made.get([m, t, name, how, operand])
 		if (found != null) {
 			return found
 		}
 		const outer = this.lowered
 		this.lowered = []
-		const tf = if (how == "()") ins.methodType(t, name) else ins.fieldType(t, name)
-		const [ps, result] = shape(p, how, tf)
+		// An inline store copies an already checked snapshot. Its source is a record
+		// of fields, which need not be an instance of the destination class.
+		const tf = if (stored >= 0) stored else if (how == "()") ins.methodType(t, name) else ins.fieldType(t, name)
+		const [params, result] = shape(p, how, tf)
+		const ps = if (how == "()" && operand < params.length) params.slice(0, operand) else params
 		const c = new Code()
 		const types = [this.low(t), ...ps.map(x => this.low(x))]
 		for (const i of 0 ... types.length - 1) {
@@ -1780,10 +1771,19 @@ export class Mono {
 			}
 			// Of the class it is promoted from, which emit reaches in mt's place.
 			const o = ins.owner(mt, name)
+			// A structural view and its mutable copy may share a type. Only the copy has a slot
+			// when the source supplies a method. Never emit a physical store for that receiver.
+			if (how == "=" && ins.isMethod(o, name)) {
+				c.add(op.Str, p.intern(`cannot assign to \`${p.strings[name]}\`, which is a method`))
+				c.add(op.Call, ins.instance(p.lang("trap"), 0))
+				c.add(op.Unreachable)
+				continue
+			}
 			const d = ins.memberOf(o, name)
 			const method = how == "()" && d >= 0 && p.decls[d].kind == decl.Function
 			const shows = if (how == "()") this.shows(mt, name) else -1
-			const ft = if (shows >= 0) tf else if (method) p.decls[d].type else ins.fieldType(o, name)
+			const inline = stored >= 0 && embeddedType(p, o, name) >= 0
+			const ft = if (shows >= 0 || inline) tf else if (method) p.rawType(d) else ins.fieldType(o, name)
 			const [takes, gives] = shape(p, how, ft)
 			const recv = () => {
 				c.add(op.Local, 0)
@@ -1836,10 +1836,12 @@ export class Mono {
 			c.add(op.Unreachable)
 		}
 		c.add(op.End)
-		const k = p.decl(m, -1, `.${p.strings[name]}${how}[${showType(p, t)}]`, decl.Function, t)
+		const suffix = if (ps.length < params.length) `[${ps.length}]`
+			else if (stored >= 0 && stored != ins.fieldType(t, name)) `[${showType(p, stored)}]` else ""
+		const k = p.decl(m, -1, `.${p.strings[name]}${how}[${showType(p, t)}]${suffix}`, decl.Function, t)
 		p.decls[k].type = p.type(kind.Func, p.list(types), this.low(result))
 		p.decls[k].held = c
-		this.made.set([m, t, name, how], k)
+		this.made.set([m, t, name, how, operand], k)
 		this.dispatches.push(k)
 		this.typeFacts(k)
 		this.lowered = outer
@@ -1916,9 +1918,7 @@ function member(p: Program, t: i32, name: i32): i32 {
 		if (fs.includes(-1)) {
 			return -1
 		}
-		return if (fs.length > 0 && fs.every(f => p.kind(f) == kind.Func))
-			p.type(kind.Func, p.a(fs[0]), p.union(fs.map(f => p.b(f))))
-			else p.union(fs)
+		return p.union(fs)
 	}
 	const f = fieldOf(p, t, name)
 	return if (f != 0) f else if (p.strings[name] == "toString") p.type(kind.Func, p.list([]), kind.String) else -1

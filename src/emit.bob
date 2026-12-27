@@ -26,7 +26,7 @@ import { system } from "./c/bind"
 import * as c from "./c/type"
 import { CompileError, bug } from "./error"
 import { sha256 } from "./link/bytes"
-import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
+import { boundKey, calledAs, fieldOf, fits } from "./resolve"
 import { builtin, builtinPath, root, runtime } from "./root"
 import { arch, os } from "./target"
 import { chr } from "../std/string"
@@ -1183,9 +1183,13 @@ class Emitter {
 					this.put(this.global(d), this.pop(), t)
 				}
 			case op.Int, op.False, op.True, op.Null, op.Float, op.Str, op.Const: this.known(c, i)
-			case op.Missing: this.push(b.constZero(this.ll(n)), n)
+			case op.Missing: this.push(this.omitted(n), n)
 			case op.Member, op.Field:
-				this.field(this.stack.pop(), this.fieldName(o, n))
+				if (o == op.Member && p.decls[n].kind == decl.Function) {
+					this.bind(n, this.pop())
+				} else {
+					this.field(this.stack.pop(), this.fieldName(o, n))
+				}
 				const x = p.decls[this.fnDecl]
 				if (this.inside != null && x.kind == decl.Var && (x.mods & Embed) != 0 && c.ops[i + 1] == op.Return) {
 					this.inside.delete(this.stack[this.stack.length - 1].v) // what new drops, of the initializer of an embedded field
@@ -1204,15 +1208,7 @@ class Emitter {
 					this.touch(obj.t) // written after its constructor
 				}
 				const [q, s] = this.place(obj, name)
-				const v = if (s.embed) top else this.taken(top) // copied at once, or kept
-				if (s.embed && this.isHeld(v) && this.same(v.t, s.t)) {
-					this.ir().store(v.v, q, false)
-					this.written(q, this.b.typeOf(v.v))
-				} else if (s.embed) {
-					this.embed(v, q, s.t)
-				} else {
-					this.write(q, this.heap(v), s.t)
-				}
+				this.writeSlot(q, s, if (s.embed) top else this.taken(top)) // copied at once, or kept
 			case op.Subscript:
 				const k = this.pop()
 				const [q, t] = this.element(this.pop(), k)
@@ -2807,7 +2803,7 @@ class Emitter {
 			// Missing for each param from has past to's.
 			for (const i of 0 ... fps.length - 1) {
 				args.push(if (i < tps.length) this.through(b.param(code, (i + 1) as u32), tps[i], fps[i])
-					else b.constZero(this.ll(fps[i])))
+					else this.omitted(fps[i]))
 			}
 			const r = this.call(this.codeType(fr, fps), this.captured(g, 0, this.ptr), args)
 			if (this.result(tr) == this.void) {
@@ -2823,23 +2819,6 @@ class Emitter {
 
 	/// Value x of type from cast to to.
 	private through(x: Value, from: i32, to: i32): Value { return this.cast({ v: x, t: this.own(from) }, to) }
-
-	/// Whether a value of type f converts to t it fits other than as is: a number to a wider one
-	/// ([Numbers and constants]), also as a function's result or param, or a function to one of fewer params.
-	private converts(f: i32, t: i32): bool {
-		const p = this.p
-		const [a, b] = [this.norm(f), this.norm(t)]
-		if (p.kind(a) == kind.Func && p.kind(b) == kind.Func) {
-			const [fps, tps] = [p.items(a), p.items(b)]
-			let r = fps.length > tps.length || this.converts(p.b(a), p.b(b))
-			for (const k of 0 ... min(tps.length, fps.length) - 1) {
-				r = r || this.converts(tps[k], fps[k])
-			}
-			return r
-		}
-		return (isNumber(p.kind(b)) || p.kind(b) == kind.Union)
-			&& p.members(a).some(m => isNumber(p.kind(m)) && !this.holds(b, m))
-	}
 
 	/// Emits by emit the code of fn, a thunk, then goes on with what was being emitted.
 	private aside[E](fn: Value, emit: () => void throws E, scoped = true) throws E {
@@ -2866,6 +2845,18 @@ class Emitter {
 	}
 
 	// Values.
+	/// Binds method d to the same receiver a direct call would pass, including a mixin embedded in obj.
+	private bind(d: i32, obj: V) {
+		const x = this.p.decls[d]
+		const t = this.p.type(kind.Named, x.owner)
+		const self = this.upcast(obj, x.owner)
+		this.touch(t)
+		const key = this.symbolOf(d) + ".bound"
+		const eq = if (this.p.compares) this.capturesEq(key, [t], null) else 0
+		const f = this.closure(this.value(d, true), [if (self == 0) obj.v else self], this.desc(this.idOf(key), eq))
+		this.push(f, x.type)
+	}
+
 	/// Pushes the field of held of the name, a Str, as its layout says.
 	private field(held: V, name: i32) {
 		const p = this.p
@@ -2881,39 +2872,23 @@ class Emitter {
 					return
 				}
 			}
-			if (instanceMember(p, this.norm(held.t), name) < 0) {
-				const via = this.via(held.t, name)
-				if (via != null) {
-					this.field(held, via.name)
-					this.field(this.pop(), name)
-					return
-				}
+			const via = this.via(held.t, name)
+			if (via != null) {
+				this.field(held, via.name)
+				this.field(this.pop(), name)
+				return
 			}
 		}
 		const obj = this.heap(held)
 		const t = this.norm(obj.t)
 		const k = p.kind(t)
-		const method = instanceMember(p, t, name)
 		if (text == "length" && (k == kind.String || k == kind.Array)) {
 			const len = if (k == kind.String) this.strLen(obj.v) else this.arrLen(obj.v)
 			this.push(this.ir().cast("trunc", len, this.i32), kind.I32)
 		} else if (text == "length" && (k == kind.FixedArray || k == kind.Tuple)) {
 			this.push(if (k == kind.Tuple) this.b.constInt(this.i32, p.items(t).length)
 				else this.ir().cast("trunc", this.length(t), this.i32), kind.I32)
-		} else if (method >= 0 && p.decls[method].kind == decl.Function) {
-			this.touch(t) // bound, by ref
-			const eq = if (p.compares) this.capturesEq(this.symbolOf(method) + ".bound", [t], null) else 0
-			const f = this.closure(this.value(method, true), [this.taken(obj).v],
-				this.desc(this.idOf(this.symbolOf(method) + ".bound"), eq))
-			this.push(f, p.subst(p.decls[method].type, p.b(t)))
 		} else {
-			// First mixin with the member wins, whether it is a field or a method.
-			const via = if (method < 0) this.via(t, name) else null
-			if (via != null) {
-				this.field(obj, via.name)
-				this.field(this.pop(), name)
-				return
-			}
 			const [q, s] = this.place(obj, name)
 			if (!s.embed) {
 				this.push(this.read(q, s.t), s.t)
@@ -2969,9 +2944,9 @@ class Emitter {
 	/// obj as an instance of class decl c, a ref or held by value as obj is: obj, or a field embedded in it; 0 if neither.
 	private upcast(obj: V, c: i32): Value {
 		const n = obj.t
-		if (this.p.kind(n) != kind.Named) {
+		if (this.p.kind(n) != kind.Named && this.p.kind(n) != kind.Object) {
 			return 0
-		} else if (this.p.a(n) == c) {
+		} else if (this.p.kind(n) == kind.Named && this.p.a(n) == c) {
 			return this.cast(obj, n)
 		}
 		const slots = this.layout(n)
@@ -3003,11 +2978,6 @@ class Emitter {
 		const held = this.busy.length
 		for (const s of this.layout(dst.t)) {
 			this.release(held) // each field's, as an object can have hundreds
-			if (this.kindOf(fieldOf(this.p, u, s.name)) == kind.Func) {
-				this.field(src, s.name) // a function field, or a method of the value spread bound to it
-				this.write(this.place(dst, s.name)[0], this.pop(), s.t)
-				continue
-			}
 			const r = this.find(src, s.name)
 			if (r == null) {
 				continue // a field a spread does not give
@@ -3015,11 +2985,20 @@ class Emitter {
 			const [sp, f] = r
 			const [dp, d] = this.place(dst, s.name)
 			const x = { v: if (f.embed) sp else this.read(sp, f.t), t: this.norm(f.t) }
-			if (d.embed) {
-				this.embed(x, dp, d.t)
-			} else {
-				this.write(dp, x, d.t)
-			}
+			this.writeSlot(dp, d, x)
+		}
+	}
+
+	/// All stores, including positional literals, follow the destination slot's layout.
+	/// A reference to an embedded value denotes its contents, which occupy the slot inline.
+	private writeSlot(q: Value, s: Slot, v: V) {
+		if (s.embed && this.isHeld(v) && this.same(v.t, s.t)) {
+			this.ir().store(v.v, q, false)
+			this.written(q, this.b.typeOf(v.v))
+		} else if (s.embed) {
+			this.embed(v, q, s.t)
+		} else {
+			this.write(q, this.heap(v), s.t)
 		}
 	}
 
@@ -3164,7 +3143,7 @@ class Emitter {
 				const at = this.ir().gep(this.arrayTy, l.r, [this.i64Const(1)])
 				this.write(this.at(at, e, this.i64Const(j)), v, e)
 			case kind.FixedArray: this.write(this.at(l.r, e, this.i64Const(j)), v, e)
-			default: this.write(this.gep(l.r, u, j), v, this.layout(u)[j].t)
+			default: this.writeSlot(this.gep(l.r, u, j), this.layout(u)[j], v)
 		}
 	}
 
@@ -3363,13 +3342,18 @@ class Emitter {
 		if (ctor >= 0) {
 			const f = this.callee(ctor)
 			const xs = this.args(args, f.params)
-			// The params left out, all of an embedded field's, are defaulted ([Classes and interfaces]): their zero is
-			// Missing.
+			// all the params of an embedded field's are left out ([Classes and interfaces])
 			for (const t of f.params.slice(args.length, f.params.length)) {
-				xs.push(this.b.constZero(this.ll(t)))
+				xs.push(this.omitted(t))
 			}
 			this.call(f.type, f.fn, [q, ...xs])
 		}
+	}
+
+	/// What a param of type t left out takes, Missing: a rest param an empty array, one with a default its zero.
+	private omitted(t: i32): Value {
+		return if (this.p.kind(t) == kind.Rest) this.cellOf(this.p.a(this.norm(t)), this.i64Const(0), true)
+			else this.b.constZero(this.ll(t))
 	}
 
 	/// v converted to t: Cast's conversions, and the implicit ones into a union or an optional.
@@ -3391,7 +3375,7 @@ class Emitter {
 			}
 			return this.cast({ v: this.cast(v, u), t: u }, t)
 		}
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, v.t)) this.calledAs(f, t) else null
+		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, v.t)) calledAs(p, f, t) else null
 		if (called != null) {
 			return this.cast({ v: this.cast(v, called), t: called }, t)
 		}
@@ -3399,9 +3383,11 @@ class Emitter {
 			// Given, or as given as v, an optional of another type, as a generic's param bound.
 			const opt = fk == kind.Optional
 			const inner: V = { v: if (opt) this.ir().extract(v.v, 0) else v.v, t: if (opt) p.a(f) else f }
-			const x = this.cast(inner, p.a(t))
-			const given = if (opt) this.ir().extract(v.v, 1) else this.bool(true)
-			return this.ir().insert(this.ir().insert(this.b.undef(this.ll(t)), x, 0), given, 1)
+			// A missing argument has no payload to inspect, even for a checked union conversion.
+			const some = () => this.ir().insert(this.ir().insert(this.b.undef(this.ll(t)),
+				this.cast(inner, p.a(t)), 0), this.bool(true), 1)
+			return if (opt) this.unless(this.not(this.ir().extract(v.v, 1)), this.b.constZero(this.ll(t)), some)
+				else some()
 		}
 		if (tk == kind.Union && fk == kind.Union) {
 			// Tags mean the same in every union: the value passes as is, checked only if f has a member t lacks; a
@@ -3410,7 +3396,7 @@ class Emitter {
 			const u = this.fat(v)
 			const lacking = this.p.members(f).filter(m => !this.holds(t, m))
 			const widened = lacking.filter(m => this.p.members(t).some(x => kind.widens(m, x)))
-			const fns = lacking.filter(m => this.calledAs(m, t) != null)
+			const fns = lacking.filter(m => calledAs(p, m, t) != null)
 			return this.byMember(u, fns, t, () => {
 				if (lacking.length > widened.length + fns.length) {
 					const ok = this.ir().binary("or", this.isaOf(v, lacking, t), this.tagIn(this.tagOf(u), widened))
@@ -3435,7 +3421,7 @@ class Emitter {
 			// Of a member that converts to t, as a number widens or a function is called as one of fewer params, that
 			// converted; else t, which may be no member, where a test of a class the union does not hold narrows to it.
 			const u = this.fat(v)
-			const ms = p.members(f).filter(m => this.converts(m, t) && (kind.widens(m, t) || p.kind(m) == kind.Func))
+			const ms = p.members(f).filter(m => m != t && (kind.widens(m, t) || tk == kind.Func && fits(p, m, t)))
 			return this.byMember(u, ms, t, () => {
 				const lacking = p.members(f).filter(m => m != this.own(to) && !ms.includes(m))
 				this.check(this.isa(v, to), miscast(lacking))
@@ -3496,11 +3482,6 @@ class Emitter {
 		this.jump(done)
 		this.start(done)
 		return this.ir().load(this.ll(t), r, false)
-	}
-
-	/// The member of union t a function of type f it lacks is called as, one of fewer params, if any.
-	private calledAs(f: i32, t: i32): i32 | null {
-		return this.p.members(t).find(m => this.p.kind(m) == kind.Func && fits(this.p, f, m))
 	}
 
 	/// The union of tag holding x of type t: a number's bits in the second word, else in the third its ref.

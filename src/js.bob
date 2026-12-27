@@ -19,7 +19,7 @@ import { showType } from "./bc/show"
 import { listed, miscast } from "./emit"
 import { specifier } from "./dts"
 import { CompileError, bug } from "./error"
-import { boundKey, fieldOf, fits, instanceMember } from "./resolve"
+import { boundKey, calledAs, fits } from "./resolve"
 import { builtinPath } from "./root"
 
 /// Translates p, monomorphized for its module main, into the ES module at path, whose export start($h) runs main, or
@@ -558,7 +558,14 @@ class Js {
 			case op.Str: this.pushConst(jsStr(p.strings[n]), kind.String)
 			case op.Const: this.emitConst(n)
 			case op.Missing: this.stack.push({ e: "", t: this.norm(n) })
-			case op.Member, op.Field: this.field(this.pop(), if (o == op.Field) n else p.decls[n].name)
+			case op.Member:
+				const obj = this.pop()
+				if (p.decls[n].kind == decl.Function) {
+					this.push(this.bound(n, obj), p.decls[n].type)
+				} else {
+					this.field(obj, p.decls[n].name)
+				}
+			case op.Field: this.field(this.pop(), n)
 			case op.SetMember, op.SetField:
 				const v = this.pop()
 				this.setField(this.pop(), if (o == op.SetField) n else p.decls[n].name, v)
@@ -591,7 +598,10 @@ class Js {
 				} else {
 					this.push(`$cl(${this.fn(n)}, [${ls.join(", ")}])`, ft)
 				}
-			case op.Cast: this.push(this.cast(this.pop(), n), n)
+			case op.Cast:
+				const v = this.pop()
+				// Optional casts obey the same presence rule as forwarded arguments.
+				this.push(if (p.kind(n) == kind.Optional) this.args([v], [n])[0] else this.cast(v, n), n)
 			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
 			case op.Assert: this.check(this.cond(), if (n == 0) "assert failed" else miscast([]))
 			case op.Fail: this.trapExpr(`"assert failed: " + (${this.cast(this.pop(), kind.String)})`, true)
@@ -919,7 +929,7 @@ class Js {
 	}
 
 	/// The args xs of params ps, cast to them; one left out undefined, as is an optional param passed on that was not
-	/// given.
+	/// given, but a rest param's an empty array.
 	private args(xs: V[], ps: i32[]): string[] {
 		const r: string[] = []
 		for (const k of 0 ... ps.length - 1) {
@@ -928,10 +938,14 @@ class Js {
 			const given = k < xs.length && xs[k].e != ""
 			const held = given && this.p.kind(xs[k].t) == kind.Optional
 			if (!given) {
-				r.push("undefined")
+				r.push(if (this.p.kind(ps[k]) == kind.Rest) "[]" else "undefined")
 			} else if (held) {
 				const inner: V = { e: xs[k].e, t: this.p.a(xs[k].t) }
-				r.push(`${xs[k].e} === undefined ? undefined : ${this.cast(inner, t)}`)
+				// A conversion can emit statements, including a union tag read.
+				const arg = this.spill("undefined")
+				const set = this.nested(() => this.emit(`${arg} = ${this.cast(inner, t)};`))
+				this.emit(`if (${inner.e} !== undefined) {\n${set}\n}`)
+				r.push(arg)
 			} else {
 				r.push(this.cast(xs[k], t))
 			}
@@ -991,8 +1005,9 @@ class Js {
 	/// Method d bound to obj.
 	private bound(d: i32, obj: V): string {
 		this.edge(`t:${this.norm(this.p.decls[d].type)}`, `d:${d}`)
-		const e = (this.upcast(obj, this.p.decls[d].owner) ?? obj).e
-		const eq = if (this.p.compares) this.capturesEq(`${this.fn(d)}_bound`, [obj.t]) else ""
+		const self = this.upcast(obj, this.p.decls[d].owner) ?? obj
+		const e = self.e
+		const eq = if (this.p.compares) this.capturesEq(`${this.fn(d)}_bound`, [self.t]) else ""
 		return this.told(`${this.fn(d)}.bind(null, ${e})`, `${this.fn(d)} bound`, `[{ v: ${e} }]`, eq)
 	}
 
@@ -1164,27 +1179,16 @@ class Js {
 		}
 	}
 
-	/// Pushes field name of held: a length, a method bound to it or to the mixin that has it, or the value of a field.
+	/// Pushes a length or the value of a field.
 	private field(held: V, name: i32) {
 		const p = this.p
 		const t = this.norm(held.t)
 		const k = p.kind(t)
-		const d = instanceMember(p, t, name)
 		if (p.strings[name] == "length" && (k == kind.String || k == kind.Array || k == kind.FixedArray)) {
 			this.push(this.length(held), kind.I32)
 		} else if (p.strings[name] == "length" && k == kind.Tuple) {
 			this.pushConst(`${p.items(t).length}`, kind.I32)
-		} else if (d >= 0 && p.decls[d].kind == decl.Function) {
-			this.push(this.bound(d, held), p.decls[d].type)
 		} else {
-			const via = this.layout(t).find(s => d < 0
-				&& s.mixin
-				&& fieldOf(p, this.norm(s.t), name) != 0)
-			if (via != null) {
-				this.field(held, via.name)
-				this.field(this.pop(), name)
-				return
-			}
 			const at = this.place(held, name)
 			this.push(this.read(at), at.s.t)
 		}
@@ -1241,9 +1245,9 @@ class Js {
 
 	/// obj as an instance of class decl c: obj, or a mixin embedded in it; null if neither.
 	private upcast(obj: V, c: i32): V | null {
-		if (this.p.kind(obj.t) != kind.Named) {
+		if (this.p.kind(obj.t) != kind.Named && this.p.kind(obj.t) != kind.Object) {
 			return null
-		} else if (this.p.a(obj.t) == c) {
+		} else if (this.p.kind(obj.t) == kind.Named && this.p.a(obj.t) == c) {
 			return obj
 		}
 		const slots = this.layout(obj.t)
@@ -1258,8 +1262,7 @@ class Js {
 		return null
 	}
 
-	/// Copies the fields of src, an object, instance or a union of them, to those of the name of dst, a method of src's
-	/// bound.
+	/// Copies the fields of src, an object, instance or a union of them, to those of the name of dst.
 	private copy(src: V, dst: V) {
 		const p = this.p
 		if (p.kind(src.t) == kind.Union) {
@@ -1273,9 +1276,6 @@ class Js {
 			const from = this.find(src, s.name)
 			if (from != null) {
 				this.setField(dst, s.name, { e: this.spill(this.read(from)), t: this.norm(from.s.t) })
-			} else if (this.kindOf(fieldOf(p, src.t, s.name)) == kind.Func) {
-				this.field(src, s.name)
-				this.setField(dst, s.name, this.pop())
 			}
 		}
 	}
@@ -1468,7 +1468,7 @@ class Js {
 		const t = this.bare(to)
 		const fk = this.kindOf(f)
 		const tk = p.kind(t)
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) this.calledAs(f, t) else null
+		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) calledAs(p, f, t) else null
 		if (f == t) {
 			return v.e
 		} else if (called != null) {
@@ -1526,7 +1526,7 @@ class Js {
 		const p = this.p
 		const from = if (v.t == this.any) p.members(t) else p.members(v.t)
 		const lacking = from.filter(m => !this.holds(t, m))
-		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || this.calledAs(m, t) != null)
+		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || calledAs(p, m, t) != null)
 		if (lacking.length > converted.length) {
 			this.check(`(${this.isa(v, t)}) || (${this.isIn(v, converted)})`,
 				miscast(lacking.filter(m => !converted.includes(m))))
@@ -1572,11 +1572,6 @@ class Js {
 
 	/// Whether union u holds a value of type t: has it as a member, or is the union of any type.
 	private holds(u: i32, t: i32): bool { return u == this.any || this.p.members(u).includes(this.own(t)) }
-
-	/// The member of union t a function of type f it lacks is called as, one of fewer params, if any.
-	private calledAs(f: i32, t: i32): i32 | null {
-		return this.p.members(t).find(m => this.p.kind(m) == kind.Func && fits(this.p, f, m))
-	}
 
 	/// Whether v's type, the type of its value if a union, is t or a member of it; a constant if v is no union.
 	private isa(v: V, t: i32): string {
@@ -1758,7 +1753,7 @@ class Js {
 				const object = k == kind.Object
 				const mods = if (object) p.names[p.b(t)][2 * i + 1] else 0
 				const name = if (object) p.names[p.b(t)][2 * i] else p.elementName(i)
-				slots.push({ name: name, t: ts[i], embed: (mods & decl.Embed) != 0, mixin: false, decl: -1 })
+				slots.push({ name: name, t: ts[i], embed: (mods & decl.Embed) != 0, mixin: (mods & decl.Mixin) != 0, decl: -1 })
 			}
 		} else {
 			throw bug(`no fields known for the type ${showType(p, t)}`)

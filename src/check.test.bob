@@ -654,6 +654,33 @@ test "classes and interfaces" {
 		== "64: `L` has no member `a`"
 }
 
+test "rest exposes no private fields or methods and requires named inline storage" {
+	const src = "class A { private n = 7; private secret(): i32 { return this.n } }\nconst { ...r } = new A()\n"
+	for (const name of ["n", "secret"]) {
+		assert errors(src + "const x = r." + name) == `${src.length + 12}: \`{}\` has no member \`${name}\``
+	}
+	const box = "class Cell { n = 7 }\nclass Box { cell: ...Cell }\nconst { ...r } = new Box()\nconst s: typeof r = "
+	assert errors(box + "new Box()") == ""
+	assert errors(box + "new Cell()") == `${box.length}: expected { cell: ...Cell }, got Cell`
+	assert errors(box + "{ cell: new Cell() }") == `${box.length}: expected { cell: ...Cell }, got { cell: Cell }`
+}
+
+test "a class copy can only set stored fields, including through a spread" {
+	const cls = "class D { v(): i32 { return 1 } }\n"
+	assert errors(cls + "const y = { ...new D(), v: () => 2 }") == "58: `D` has no field `v`"
+	assert errors(cls + "const x: { v(): i32 } = new D()\nconst y = { ...new D(), ...x }") == "90: `D` has no field `v`"
+}
+
+test "a class copy respects visibility on promoted fields and may set readonly ones, being new" {
+	const cls = "class A { private n = 7; readonly r = 1 }\nclass B { ...A }\n"
+	assert errors(cls + "const b = { ...new B(), n: 9 }") == "83: `n` is private to `A`"
+	assert errors(cls + "const b = { ...new B(), ...{ r: 2 } }") == ""
+	assert errors(cls + "const b = { ...new B(), r: 2 }\nfunction f() { b.r = 3 }") == "107: cannot assign to `r`, which is `readonly`"
+	const own = "class P { readonly x = 1; private readonly s = 2; with(x: i32): P { return { ...this, x: x, s: x } } }\n"
+	assert errors(own + "class Q[T] { ...P; at: ...P }\nfunction f(q: Q[i32]) { q.at = { ...q.at, x: 3 } }") == ""
+	assert errors(own + "function f(p: P): P { return { ...p, s: 3 } }") == "140: `s` is private to `P`"
+}
+
 test "a constructor can use the class's type parameters but cannot have its own" {
 	assert errors("class C { constructor[T]() {} }\nconst c = new C()")
 		== "10: a constructor cannot have type parameters of its own"
@@ -2922,4 +2949,133 @@ test "an arm holds an integer constant by its value" {
 	assert errors("function f(x: 5 | 6 | null): 5 | 6 { return x ?? 6 }") == ""
 	assert errors("function f(x: 5 | 6, c: bool): 5 | 6 { return if (c) 7 else x }") != ""
 	assert errors("function f(x: u8 | string, c: bool): u8 | string { return if (c) 300 else x }") != ""
+}
+}
+
+
+test "a rest view promises both inline storage and its first promoting slot" {
+	const src = `class Leaf { n = 7; v(): i32 { return this.n } }
+class Mid[T] { ...T }
+class Left { ...Mid[Leaf] }
+class Right { ...Mid[Leaf] }
+class Shape { ...Left }
+const { ...r } = new Shape()
+`
+	const check = (body: string) => errors(src + "class C { " + body + " }\nconst x: typeof r = new C()")
+	assert check("...Left; ...Right") == ""
+	for (const body of ["Left: ...Left", "Left: ...Left; v(): i32 { return 2 }", "...Left; v(): i32 { return 2 }",
+		"...Left; v(): string { return \"other\" }", "...Left; n = 8", "...Right; ...Left"]) {
+		assert indexOf(check(body), "expected { ...Left }, got C") >= 0
+	}
+}
+
+test "private declarations cannot satisfy structural requirements through any mixin path" {
+	const src = `interface Reader { read(): i32 }
+class A { private n = 7; private read(): i32 { return this.n } }
+class Public { n = 1; read(): i32 { return this.n } }
+class Mid[T] { ...T }
+class B { ...Mid[A]; ...Public }
+class D { read: () => i32 = () => 1 }
+`
+	for (const cls of ["A", "B"]) {
+		for (const target of ["Reader", "{ read(): i32 }", "{ n: i32 }"]) {
+			assert indexOf(errors(src + `const x: ${target} = new ${cls}()`), "got " + cls) >= 0
+		}
+		assert indexOf(errors(src + `class H { d: ...D = { ...new ${cls}() } }`), "got " + cls) >= 0
+	}
+	assert errors(src + "class C { ...Public; ...Mid[A] }\nconst x: Reader = new C()") == ""
+	assert errors(src + "class H { a: ...A = { ...new A() } }\nfunction f(h: H) { h.a = { ...new A() } }") == ""
+}
+
+test "dot and constant string writes require literals for the same inline slots" {
+	const src = `class Cell { n = 1 }
+class Slots { cell: ...Cell; pair: ...i32[2] }
+class Layer[T] { ...T }
+class Box { ...Layer[Slots] }
+function f() {
+	const { ...r } = new Box()
+	const key = "cell"
+	const pair: i32[2] = [3, 4]
+`
+	for (const target of ["r.cell", "r[\"cell\"]", "r[key]"]) {
+		assert errors(src + target + " = { n: 9 } }") == ""
+		assert indexOf(errors(src + target + " = new Cell() }"), "an embedded object is set by copying") >= 0
+	}
+	assert indexOf(errors(src + "r[\"pair\"] = pair }"), "an embedded array is set by copying") >= 0
+}
+
+test "an embedded union write requires compatible writable storage on every arm" {
+	const src = `class Cell { n = 1 }
+class A { cell: ...Cell }
+class B { cell = new Cell() }
+class C { private cell: ...Cell }
+class D { readonly cell: ...Cell }
+`
+	for (const [arm, message] of [["B", "no common embedded storage"], ["C", "private to"], ["D", "readonly"]]) {
+		const write = `function put(x: A | ${arm}) { x["cell"] = { n: 9 } }`
+		assert indexOf(errors(src + write), message) >= 0
+	}
+}
+
+test "a private field of embedded storage is set only by copying a whole one" {
+	const src = `class A { private n = 1; m = 2 }
+class B { n = 3; m = 4 }
+class Layer[T] { ...T }
+class H { a: ...A; k = 0 }
+class Deep { ...Layer[Layer[H]] }
+interface Either extends H | Deep {}
+const key = "a"
+`
+	const only = "so only a whole `A` can be copied here"
+	for (const h of ["H", "Deep"]) {
+		for (const target of ["h.a", "h[\"a\"]", "h[key]"]) {
+			for (const v of ["{ n: 9, m: 1 }", "{ ...new B() }", "{ ...new B(), m: 1 }"]) {
+				assert indexOf(errors(src + `function f(h: ${h}) { ${target} = ${v} }`), only) >= 0
+				assert indexOf(errors(src + `function f(h: ${h}) { [${target}] = [${v}] }`), only) >= 0
+				assert indexOf(errors(src + `function f(h: ${h}) { [h.k, [${target}]] = [1, [${v}]] }`), only) >= 0
+			}
+			const whole = `${target} = { ...h.a }; [h.k, [${target}]] = [1, [{ ...h.a }]]; ${target} = { ...h.a, m: 3 }`
+			assert errors(src + `function f(h: ${h}) { ${whole} }`) == ""
+			assert errors(src + `function f[T extends ${h}](h: T) { ${whole} }`) == ""
+		}
+	}
+	assert indexOf(errors(src + "class G { a: ...A = { ...new B() } }"), only) >= 0
+	assert indexOf(errors(src + "function f[T extends Either](h: T) { h.a = { n: 1, m: 2 } }"), only) >= 0
+	assert indexOf(errors(src + "function v(): [{ n: i32, m: i32 }] { return [{ n: 1, m: 2 }] }\nfunction f(h: H) { [h.a] = v() }"),
+		only) >= 0
+	assert errors("class A { private n = 1; static of(h: H) { h.a = { n: 9 }; [h.a] = [{ n: 8 }] } }\nclass H { a: ...A }") == ""
+}
+
+test "an element of a pattern for an embedded field is a literal" {
+	const src = "class A { n = 1 }\nclass H { a: ...A; f: ...i32[2]; k = 0 }\nfunction f(h: H, ys: i32[2]) { "
+	for (const s of ["[h.a] = [new A()]", "[h.k, [h.a]] = [1, [h.a]]"]) {
+		assert indexOf(errors(src + s + " }"), "an embedded object is set by copying") >= 0
+	}
+	assert indexOf(errors(src + "[h.f] = [ys] }"), "an embedded array is set by copying") >= 0
+	assert errors(src + "[h.k, [h.a, h.f]] = [1, [{ n: 2 }, [...ys]]] }") == ""
+	assert indexOf(errors(src + "[h.a] = [{ n: \"a\" }] }"), "expected") >= 0
+}
+
+test "a selection has to be allowed on each type its operand may be" {
+	const src = `class Open { n = 1; r = 1; m(): i32 { return 1 } }
+class Shut { private n = 1; readonly r = 1; private m(): i32 { return 1 } }
+class Layer[T] { ...T }
+class Deep { ...Layer[Layer[Shut]] }
+interface OneOf extends Open | Shut {}
+interface OneOfDeep extends Open | Deep {}
+`
+	for (const [params, t] of [["", "Open | Shut"], ["", "Open | Deep"], ["", "Shut | Deep"], ["[T extends Shut]", "T"],
+		["[T extends Deep]", "T"], ["[T extends Deep]", "T | Open"], ["[T extends OneOf]", "T"],
+		["[T extends OneOfDeep]", "T"], ["[T extends OneOfDeep]", "T | Open"]]) {
+		const of = (body: string) => errors(src + `function f${params}(x: ${t}) { ${body} }`)
+		for (const body of ["const y = x.n", "x.n = 2", "x[\"n\"] = 2", "x.n++", "[x.n] = [2]", "x.m()", "const g = x.m",
+			"x[\"m\"]()"]) {
+			assert indexOf(of(body), "is private to `Shut`") >= 0
+		}
+		for (const body of ["x.r = 2", "x[\"r\"] = 2", "x.r += 1", "[x.r] = [2]"]) {
+			assert indexOf(of(body), "`readonly`") >= 0
+		}
+		assert of("const y = x.r + x[\"r\"]") == ""
+	}
+	assert errors(src + "function f[T extends Open](x: T | Open) { x.n = x.r + x.m(); [x.r] = [2] }") == ""
 }

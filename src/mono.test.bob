@@ -1,5 +1,5 @@
 import { bits } from "../builtin/math"
-import { endsWith, sort, startsWith } from "../std/algo"
+import { endsWith, indexOf, sort, startsWith } from "../std/algo"
 import * as decl from "./bc/decl"
 import { F64, I32, Int, None, Null, String, Type, U8 } from "./bc/kind"
 import * as kind from "./bc/kind"
@@ -9,6 +9,7 @@ import { qualified, showCode, showType } from "./bc/show"
 import { CompileError } from "./error"
 import { lower, readSource } from "./lower"
 import { mono } from "./mono"
+import { fits } from "./resolve"
 import { builtinPath } from "./root"
 
 function fn(p: Program, params: i32[], result: i32): i32 { return p.type(kind.Func, p.list(params), result) }
@@ -869,4 +870,94 @@ test "an if both of whose branches give the same constant, and nothing else, is 
 	Return
 End
 `
+}
+
+test "specialization validates embedded fields against the substituted layout" {
+	const cases = [
+		["read = 9", "cannot store `() => i32` in field `read` of type `i32`"],
+		["read: (x: i32) => string = x => \"ok\"", "cannot store `() => i32` in field `read` of type `(i32) => string`"],
+		["item = 9", "`Reader` has no member `item`"]
+	]
+	for (const [field, expected] of cases) {
+		const src = `class Reader { read(): i32 { return 7 } }
+class Storage { ${field} }
+class Holder[T] { d: ...T = { ...new Reader() } }
+function main() { print(new Holder[Storage]().d) }
+`
+		const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+		try {
+			mono(p, p.module("main.bob"), true, 0, true)
+			assert false
+		} catch (e: CompileError) {
+			assert indexOf(e.msg, expected) >= 0
+		}
+	}
+}
+
+test "an immediate structural call of matching methods needs no bound function" {
+	const src = `interface I { run(n: i32): i32 }
+class A { run(n: i32): i32 { return n } }
+class Mid[T] { ...A }
+class B { ...Mid[i32] }
+function call(x: I): i32 { return x.run(7) }
+function main() { print(call(new B())) }
+`
+	const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+	const m = p.module("main.bob")
+	mono(p, m, true, 0, true)
+	const call = p.modules[m].decls.find(d => p.strings[p.decls[d].name] == "call")!
+	const c = p.decls[call].code()!
+	assert c.ops.includes(op.Call) && !c.ops.includes(op.CallRef)
+}
+
+test "projection after substitution respects private fields and methods on the selected owner" {
+	for (const field of ["private read(): i32 { return 7 }", "private read: () => i32 = () => 7"]) {
+		const src = `class Reader { ${field} }
+class Public { read(): i32 { return 1 } }
+class Mid[T] { ...T }
+class B { ...Mid[Reader]; ...Public }
+class Storage { read: () => i32 = () => 0 }
+class Holder[T] { d: ...T = { ...new B() } }
+function main() { print(new Holder[Storage]().d.read()) }
+`
+		const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+		try {
+			mono(p, p.module("main.bob"), true, 0, true)
+			assert false
+		} catch (e: CompileError) {
+			assert indexOf(e.msg, "cannot copy private member `read`") >= 0
+		}
+	}
+}
+
+test "specialized structural fitting preserves the effective mixin path and public visibility" {
+	const src = `class Leaf { n = 7; v(): i32 { return this.n } }
+class Mid[T] { ...T }
+class Left { ...Mid[Leaf] }
+class Right { ...Mid[Leaf] }
+class Shape { ...Left }
+class Good { ...Left; ...Right }
+class Outer { ...Good }
+class Plain { Left: ...Left }
+class Wrong { ...Right; ...Left }
+class Shadow { ...Left; v(): i32 { return 99 } }
+class Indirect { ...Outer; v(): i32 { return 99 } }
+class Private { ...Left; private v(): i32 { return 11 } }
+interface View { v(): i32 }
+function rest() { const { ...r } = new Shape(); return r }
+function main() {}
+`
+	const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+	const m = p.module("main.bob")
+	const named = (name: string) => p.type(kind.Named, p.find(m, -1, name), 0)
+	const rest = p.b(p.rawType(p.find(m, -1, "rest")))
+	assert p.kind(rest) == kind.Object
+	for (const name of ["Shape", "Good", "Outer"]) {
+		assert fits(p, named(name), rest)
+	}
+	for (const name of ["Plain", "Wrong", "Shadow", "Indirect", "Private"]) {
+		assert !fits(p, named(name), rest)
+	}
+	assert fits(p, named("Shadow"), named("View"))
+	assert !fits(p, named("Private"), named("View"))
 }

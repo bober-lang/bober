@@ -401,6 +401,12 @@ export class Instances {
 		return if (m < 0 || this.p.decls[m].params.length > 0) -1 else m
 	}
 
+	/// Whether the member declared on owner is a method and has no writable storage.
+	isMethod(owner: i32, name: i32): bool {
+		const d = this.member(owner, name)
+		return d >= 0 && this.p.decls[d].kind == decl.Function
+	}
+
 	/// The instance of member(t, name), or -1; of an interface, also of its bases.
 	memberOf(t: i32, name: i32): i32 throws CompileError {
 		const p = this.p
@@ -409,8 +415,8 @@ export class Instances {
 			return this.instance(m, p.b(t))
 		}
 		if (this.nominal(t) == decl.Interface) {
-			for (const b of bases(p, p.a(t))) {
-				const r = this.memberOf(p.subst(b, p.b(t)), name)
+			for (const b of bases(p, t)) {
+				const r = this.memberOf(b, name)
 				if (r >= 0) {
 					return r
 				}
@@ -422,17 +428,7 @@ export class Instances {
 	/// The class embedded in class t, its type args bound, that t's member name is promoted from
 	/// ([Classes and interfaces]), else t.
 	owner(t: i32, name: i32): i32 {
-		const p = this.p
-		if (this.nominal(t) != decl.Class || this.member(t, name) >= 0) {
-			return t
-		}
-		for (const e of p.rawMembersOf(p.a(t)).filter(e => mixin(p, e))) {
-			const o = this.owner(p.subst(p.rawType(e), p.b(t)), name)
-			if (this.member(o, name) >= 0) {
-				return o
-			}
-		}
-		return t
+		return memberOwner(this.p, t, name)
 	}
 
 	/// Instances each field of t if a class of builtin/, whose fields are otherwise instanced only where named; what new
@@ -814,17 +810,25 @@ export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
 	}
 	const up = [...seen, pair(s, t)]
 	// None, a member s lacks, fits nothing, as a static member does, which its values lack
-	const has = (name: i32, x: i32) => fits(p, fieldOf(p, s, name), x, up)
+	const has = (name: i32, x: i32) => !hidden(p, s, name) && fits(p, fieldOf(p, s, name), x, up)
 	if (j == kind.Object) {
+		const names = p.names[p.b(t)]
 		for (const i of 0 ... p.items(t).length - 1) {
-			if (!has(p.names[p.b(t)][2 * i], p.items(t)[i])) {
+			const name = names[2 * i]
+			const mods = names[2 * i + 1]
+			const required = p.items(t)[i]
+			if (!has(name, required) || (mods & decl.Embed) != 0 && embeddedType(p, s, name) < 0) {
+				return false
+			}
+			if ((mods & decl.Mixin) != 0 && (embeddedType(p, s, name, decl.Mixin) != required
+				|| !preservesPromotion(p, s, t, [name, ...promotion(p, s, name)], required))) {
 				return false
 			}
 		}
 		return true
 	}
 	return p.rawMembersOf(p.a(t)).every(m => embedded(p, m) || has(p.decls[m].name, p.subst(p.rawType(m), p.b(t))))
-		&& bases(p, p.a(t)).every(b => fits(p, s, p.subst(b, p.b(t)), up))
+		&& bases(p, t).every(b => fits(p, s, b, up))
 }
 
 /// Whether member d embeds its type.
@@ -832,14 +836,147 @@ export function embedded(p: Program, d: i32): bool { return (p.decls[d].mods & d
 /// Whether member d is a `...T`, whose members it has as its own.
 export function mixin(p: Program, d: i32): bool { return (p.decls[d].mods & decl.Mixin) != 0 }
 
-/// The types whose members class or interface decl d has as its own: those it embeds, and those it extends or implements.
-function bases(p: Program, d: i32): i32[] {
-	const ts = p.rawMembersOf(d).filter(m => mixin(p, m)).map(m => p.rawType(m))
-	return [...ts, ...p.lists[p.decls[d].supers].filter(t => p.kind(t) == kind.Named)]
+/// Lookup through substituted mixins uses the same declaration order for a method
+/// binding, a storage check and an implicit conversion.
+function memberOwner(p: Program, t: i32, name: i32, path: i32[] | null = null): i32 {
+	if (if (p.kind(t) == kind.Object) p.field(t, name) >= 0
+		else p.kind(t) != kind.Named || p.decls[p.a(t)].kind != decl.Class || instanceMember(p, t, name) >= 0) {
+		return t
+	}
+	const slots: i32[] | null = if (path == null) null else []
+	const bs = mixins(p, t, slots)
+	for (const i of 0 ... bs.length - 1) {
+		const owner = memberOwner(p, bs[i], name, path)
+		if (instanceMember(p, owner, name) >= 0) {
+			if (path != null) {
+				path.push(slots![i])
+			}
+			return owner
+		}
+	}
+	return t
+}
+
+/// Visibility follows the winning declaration, including a private shadow.
+function hidden(p: Program, t: i32, name: i32): bool {
+	if (p.kind(t) == kind.Union) {
+		return p.items(t).some(m => hidden(p, m, name))
+	}
+	const d = instanceMember(p, memberOwner(p, t, name), name)
+	return d >= 0 && (p.decls[d].mods & decl.Private) != 0
+}
+
+/// Outermost slot last, as memberOwner records each step on its way back.
+function promotion(p: Program, t: i32, name: i32): i32[] {
+	const path: i32[] = []
+	memberOwner(p, t, name, path)
+	return path
+}
+
+/// Compare paths through the promised slot. Two paths can end at distinct
+/// instances of the very same declaring class.
+function preservesPromotion(p: Program, s: i32, t: i32, path: i32[], inner: i32): bool {
+	for (const d of p.rawMembersOf(p.a(inner))) {
+		const f = p.decls[d]
+		if ((f.mods & (decl.Static | decl.Private)) == 0 && p.strings[f.name] != "constructor"
+			&& endsWith(promotion(p, t, f.name), [path[0]]) && !endsWith(promotion(p, s, f.name), path)) {
+			return false
+		}
+		if (mixin(p, d) && !preservesPromotion(p, s, t, path, p.subst(p.rawType(d), p.b(inner)))) {
+			return false
+		}
+	}
+	return true
+}
+
+/// The inline storage type of a field, including one preserved by object rest.
+export function embeddedType(p: Program, t: i32, name: i32, flag: i32 = decl.Embed): i32 {
+	if (t < 0) {
+		return -1
+	}
+	if (p.kind(t) == kind.Union) {
+		const arms = p.items(t)
+		const dst = if (arms.length == 0) -1 else embeddedType(p, arms[0], name, flag)
+		return if (dst >= 0 && arms.every(a => embeddedType(p, a, name, flag) == dst)) dst else -1
+	}
+	const owner = memberOwner(p, t, name)
+	if (p.kind(owner) == kind.Object) {
+		const i = p.field(owner, name)
+		return if (i >= 0 && (p.names[p.b(owner)][2 * i + 1] & flag) != 0) p.items(owner)[i] else -1
+	}
+	const d = instanceMember(p, owner, name)
+	return if (d >= 0 && (p.decls[d].mods & flag) != 0) p.subst(p.rawType(d), p.b(owner)) else -1
+}
+
+/// The complete layout a structural source must supply to an embedded destination.
+/// A missing field is diagnosed when specialization resolves its read, like any explicit member read.
+/// Only a same-class copy guarantees matching physical slots. Even a matching object
+/// type can be a view of a class supplying a function field through a method.
+export function projection(p: Program, src: i32, dst: i32): i32 {
+	if (src < 0 || dst < 0 || src == dst || p.kind(dst) != kind.Named || p.decls[p.a(dst)].kind != decl.Class) {
+		return -1
+	}
+	const names: i32[] = []
+	const types: i32[] = []
+	for (const d of p.rawMembersOf(p.a(dst))) {
+		const f = p.decls[d]
+		if (f.kind != decl.Var || (f.mods & decl.Static) != 0) {
+			continue
+		}
+		const t = p.subst(p.rawType(d), p.b(dst))
+		// Snapshot inline contents before any destination slot is written. The source
+		// can reference another slot of the same destination.
+		names.append([f.name, f.mods & decl.Embed])
+		types.push(t)
+	}
+	return if (types.length == 0) -1 else p.type(kind.Object, p.list(types), p.nameList(names))
+}
+
+/// Rest objects retain the inline storage and promotion order of the mixins they copy.
+function mixins(p: Program, t: i32, slots: i32[] | null = null): i32[] {
+	if (p.kind(t) == kind.Object) {
+		const ts: i32[] = []
+		for (const i of 0 ... p.items(t).length - 1) {
+			if ((p.names[p.b(t)][2 * i + 1] & decl.Mixin) != 0) {
+				ts.push(p.items(t)[i])
+				if (slots != null) {
+					slots.push(p.names[p.b(t)][2 * i])
+				}
+			}
+		}
+		return ts
+	}
+	const ts: i32[] = []
+	for (const d of p.rawMembersOf(p.a(t))) {
+		if (mixin(p, d)) {
+			ts.push(p.subst(p.rawType(d), p.b(t)))
+			if (slots != null) {
+				slots.push(p.decls[d].name)
+			}
+		}
+	}
+	return ts
+}
+
+/// The bases whose members class or interface t has as its own, with t's type arguments bound.
+/// A mixin can itself be a parameter, so only its substituted type tells us which members it provides.
+export function bases(p: Program, t: i32): i32[] {
+	const ts = mixins(p, t)
+	if (p.kind(t) == kind.Object) {
+		return ts
+	}
+	const d = p.a(t)
+	for (const b of p.lists[p.decls[d].supers]) {
+		const s = p.subst(b, p.b(t))
+		if (p.kind(s) == kind.Named) {
+			ts.push(s)
+		}
+	}
+	return ts
 }
 
 /// The instance member declared on t, or -1. A static of the same name does not hide a promoted instance member.
-export function instanceMember(p: Program, t: i32, name: i32): i32 {
+function instanceMember(p: Program, t: i32, name: i32): i32 {
 	const m = if (p.kind(t) == kind.Named) p.member(p.a(t), name) else -1
 	return if (m >= 0 && (p.decls[m].mods & decl.Static) == 0) m else -1
 }
@@ -847,25 +984,32 @@ export function instanceMember(p: Program, t: i32, name: i32): i32 {
 /// The type of member name, a Str, of object type, class or interface t, or of one it embeds or extends, of a member of
 /// union t, or of type param t's constraint; else 0.
 export function fieldOf(p: Program, t: i32, name: i32): i32 {
+	if (p.kind(t) == kind.Alias) {
+		return fieldOf(p, p.baseOf(t), name)
+	}
 	if (p.kind(t) == kind.Param) {
 		return fieldOf(p, p.decls[p.a(t)].params[p.b(t)].constraint, name)
 	}
 	if (p.kind(t) == kind.Union) {
 		return p.items(t).map(m => fieldOf(p, m, name)).find(f => f != 0) ?? 0
 	}
-	if (p.kind(t) == kind.Object) {
+	if (p.kind(t) == kind.Object || p.kind(t) == kind.Tuple) {
 		const i = p.field(t, name)
-		return if (i >= 0) p.items(t)[i] else 0
-	}
-	if (p.kind(t) != kind.Named || ![decl.Interface, decl.Class].includes(p.decls[p.a(t)].kind)) {
+		if (i >= 0) {
+			return p.items(t)[i]
+		}
+		if (p.kind(t) == kind.Tuple) {
+			return 0
+		}
+	} else if (p.kind(t) != kind.Named || ![decl.Interface, decl.Class].includes(p.decls[p.a(t)].kind)) {
 		return 0
 	}
 	const m = instanceMember(p, t, name)
 	if (m >= 0) {
 		return p.subst(p.rawType(m), p.b(t))
 	}
-	for (const b of bases(p, p.a(t))) {
-		const f = fieldOf(p, p.subst(b, p.b(t)), name)
+	for (const b of bases(p, t)) {
+		const f = fieldOf(p, b, name)
 		if (f != 0) {
 			return f
 		}
@@ -876,8 +1020,13 @@ export function fieldOf(p: Program, t: i32, name: i32): i32 {
 /// Whether a value of t holds a Type, and so is never at run time.
 export function holdsType(p: Program, t: i32): bool { return p.holdsType(t) }
 
-/// Whether comparing values of type t compares functions: it is one, or a union of some.
-function functional(p: Program, t: i32): bool {
+/// The callable member of t that a function of type f can convert to when t lacks f.
+export function calledAs(p: Program, f: i32, t: i32): i32 | null {
+	return p.members(t).find(m => p.kind(m) == kind.Func && fits(p, f, m))
+}
+
+/// Whether t is a function or a union containing one.
+export function functional(p: Program, t: i32): bool {
 	return switch (p.kind(t)) {
 		case kind.Func: true
 		case kind.Union: p.members(t).some(m => functional(p, m))
@@ -951,7 +1100,9 @@ class Copy {
 	src: Code
 	dst = new Code()
 	/// Per op, the type of the operand that decides how it is written out: what a Cast converts or a Throw throws, and
-	/// the union, interface or object a Field, SetField or CallMethod works on; else -1.
+	/// the union, interface or object a Field or CallMethod works on. For a dynamic SetField
+	/// the list of receiver and stored value types, since an inline store can take a projection.
+	/// For a CallRef consuming a dynamic Field directly, the index of that read. Otherwise -1.
 	info: i32[] = []
 	/// Whether it has an op src/mono.bob's scan may make a fact of.
 	facts = false
@@ -1023,7 +1174,11 @@ class Copy {
 					c.setImm(i, 0, depth - 1 - levels[levels.length - 1 - c.a(i)])
 				}
 				to.push(if (this.dead[i]) -1 else info.length)
-				if (!this.dead[i]) { info.push(this.info[i]) }
+				if (!this.dead[i]) {
+					// Keep CallRef linked to the read that supplied its callee.
+					const x = this.info[i]
+					info.push(if (o == op.CallRef && x >= 0) to[x] else x)
+				}
 				return !this.dead[i]
 			})
 			this.info = info
@@ -1255,7 +1410,13 @@ class Copy {
 			case op.CallRef:
 				const n = this.argc(a)
 				const f = this.stack[this.stack.length - 1 - n]
+				if (p.kind(f.t) != kind.Func || p.items(f.t).length != n) {
+					throw ins.error(`cannot call \`${showType(p, f.t)}\` with ${n} arguments`)
+				}
 				this.plain(o, n + 1, p.b(f.t), n)
+				if (f.at >= 0 && this.dst.ops[f.at] == op.Field && this.info[f.at] >= 0) {
+					this.info[this.info.length - 1] = f.at
+				}
 			case op.Drop: this.unused()
 			case op.Local:
 				const v = this.values[a] ?? this.flag(a)
@@ -1298,6 +1459,9 @@ class Copy {
 				if (o == op.Member) {
 					this.plain(o, 1, p.rawType(d), d)
 				} else {
+					if (embedded(p, d)) {
+						this.forStorage(p.rawType(d))
+					}
 					this.plain(o, 2, kind.None, d)
 				}
 			case op.Field: this.field(a)
@@ -1340,11 +1504,9 @@ class Copy {
 					this.cut(base)
 					this.known(array(items, names))
 				} else {
-					// The elements of the arrays spread, which mono notes as converted to t's, or the values an object
-					// spreads, whose methods it binds.
-					const from = spreads.map(j => this.stack[this.stack.length - b + j].t)
-					const ts = if (o == op.Object) from
-						else from.map(s => held(p, s)).filter(s => p.kind(s) == kind.Array).map(s => p.a(s))
+					// Array spreads convert each element. Object spreads here are physical class copies.
+					const ts = if (o == op.Array) spreads.map(j => arrayElement(p, this.stack[this.stack.length - b + j].t))
+						.filter(s => s >= 0) else []
 					if (o == op.Object) { ins.construct(t) }
 					this.plain(o, b, t, t, b, this.dst.list(spreads))
 					this.info[this.info.length - 1] = if (ts.length > 0) p.union(ts) else -1
@@ -1591,12 +1753,15 @@ class Copy {
 		const d = if (this.ins.nominal(slot.t) == decl.Class) this.ins.member(slot.t, name) else -1
 		if (p.strings[name] == "toString" && (f < 0 || redacts(p, slot.t))) {
 			this.call(this.p.lang("show"), p.list([slot.t]))
+			return
 		} else if (f < 0) {
 			const method = `\`${p.strings[name]}\` of \`${showType(p, slot.t)}\``
 			throw this.ins.error(`calling the generic method ${method} is not supported`)
-		} else if (d >= 0 && p.decls[d].kind == decl.Function) {
-			// Each param the call leaves out, defaulted, as Missing, as lower passes it to a callee it knows.
-			const ps = p.items(p.subst(p.rawType(d), p.b(slot.t)))
+		}
+		// Only the selected implementation knows the type of an omitted argument.
+		// Dispatch carries just the supplied arguments and pads each arm separately.
+		if (d >= 0 && p.decls[d].kind == decl.Function) {
+			const ps = p.items(f)
 			for (const t of ps.slice(n, ps.length)) {
 				this.missing(t)
 			}
@@ -1622,7 +1787,8 @@ class Copy {
 				this.note(this.emit(op.Field, name), r.t)
 			}
 			this.pop()
-			this.push(this.ins.fieldType(r.t, name))
+			const t = this.ins.fieldType(r.t, name)
+			this.push(t, null, if (this.p.kind(t) == kind.Func) this.dst.ops.length - 1 else -1)
 			return
 		}
 		const v = this.take()
@@ -1687,19 +1853,79 @@ class Copy {
 		return if (d >= 0 && p.decls[d].params.length == 0 && (p.decls[d].mods & decl.Static) != 0) d else -1
 	}
 
+	/// Bind methods and convert fields before the backend copies physical slots. At this
+	/// point even an embedded type parameter has a layout. Evaluate the source only once.
+	private forStorage(dst: i32) throws CompileError {
+		const p = this.p
+		const src = this.top().t
+		const t = projection(p, src, dst)
+		if (t < 0) {
+			return
+		}
+		this.ins.reach(t)
+		const l = this.dst.local(0, src)
+		this.plain(op.SetLocal, 1, kind.None, l)
+		const ts = p.items(t)
+		const inside = this.inside(p.a(dst))
+		for (const i of 0 ... ts.length - 1) {
+			this.plain(op.Local, 0, src, l)
+			const name = p.names[p.b(t)][2 * i]
+			if (hidden(p, src, name)) {
+				throw this.ins.error(`cannot copy private member \`${p.strings[name]}\``)
+			}
+			if (!inside && hidden(p, dst, name)) {
+				throw this.ins.error(`cannot set private field \`${p.strings[name]}\` of \`${showType(p, dst)}\`; only a whole one can be copied`)
+			}
+			this.field(name)
+			// A generic destination may have had no known fields at checking time.
+			const from = this.top().t
+			if (!fits(p, from, ts[i])) {
+				throw this.ins.error(`cannot store \`${showType(p, from)}\` in field \`${p.strings[name]}\` of type \`${showType(p, ts[i])}\``)
+			}
+			this.cast(ts[i])
+		}
+		this.plain(op.Object, ts.length, t, t, ts.length)
+	}
+
+	/// Whether the code copied may use the private members of class c: its own, or a test's.
+	private inside(c: i32): bool {
+		const p = this.p
+		let d = this.ins.cur
+		while (d >= 0) {
+			const x = p.decls[d]
+			const g = if (x.generic < 0) d else x.generic
+			if (g == c || x.kind == decl.Test) {
+				return true
+			}
+			d = p.decls[g].owner
+		}
+		return false
+	}
+
 	/// Sets field name, converting the value to its type, which lower leaves to mono where it is resolved here; not if
 	/// embedded, as what is copied into it is an object ([Classes and interfaces]).
 	private setField(name: i32) throws CompileError {
 		const r = this.stack[this.stack.length - 2].t
-		const d = this.ins.memberOf(r, name)
-		if (d < 0 || !embedded(this.p, d)) {
+		const owner = this.ins.owner(r, name)
+		// Substitution can resolve a constraint's function field to a class method.
+		if (this.ins.nominal(owner) == decl.Class && this.ins.isMethod(owner, name)) {
+			throw this.ins.error(`cannot assign to \`${this.p.strings[name]}\`, which is a method`)
+		}
+		const dst = embeddedType(this.p, owner, name)
+		if (dst >= 0) {
+			this.ins.memberOf(owner, name)
+			this.forStorage(dst)
+		} else {
 			this.cast(this.ins.fieldType(r, name))
 		}
-		this.note(this.emit(op.SetField, name), r)
+		const at = this.emit(op.SetField, name)
+		if (this.ins.abstract(r) || this.p.kind(r) == kind.Union) {
+			this.info[at] = this.p.list([r, this.top().t])
+		}
 		this.drop(2)
 	}
 
-	/// Notes the receiver of a Field or SetField where it is held as a union.
+	/// Notes the receiver of a Field where it is held as a union.
 	private note(at: i32, t: i32) {
 		if (this.ins.abstract(t) || this.p.kind(t) == kind.Union) {
 			this.info[at] = t
@@ -2091,7 +2317,7 @@ class Copy {
 		return this.dst.a(s.at)
 	}
 
-	private fused(s: Slot): bool { return s.at >= 0 && this.dst.ops[s.at] == op.Concat }
+	private fused(s: Slot): bool { return s.v == null && s.at >= 0 && this.dst.ops[s.at] == op.Concat }
 
 	private emit(o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0): i32 throws CompileError {
 		if (o == op.CallMethod || o == op.Field || o == op.SetField || o == op.Cast || o == op.Is || o == op.Array
@@ -2218,6 +2444,15 @@ function elem(p: Program, t: i32, i: i32): i32 {
 		case kind.String32: kind.U32
 		default: if (p.kind(s) == kind.Tuple) p.items(s)[i] else p.a(s)
 	}
+}
+
+/// The element converted by an array spread.
+export function arrayElement(p: Program, t: i32): i32 {
+	if (t < 0) {
+		return -1
+	}
+	const s = held(p, t)
+	return if (p.kind(s) == kind.Array || p.kind(s) == kind.FixedArray) p.a(s) else -1
 }
 
 /// t as a value of it is held: a distinct type as its base (src/check.bob, [Type aliases]).

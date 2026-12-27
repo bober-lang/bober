@@ -606,7 +606,7 @@ export class Type {
 				// as a member may be this
 				unifying.push([this, v])
 				for (const f of members(this)) {
-					const m = if (f.embedded) v else if (f.static) null else v.member(f.name)
+					const m = if (f.constrains(this)) v else if (f.static) null else v.member(f.name)
 					if (m != null) {
 						f.type.unify(m, params, found)
 					}
@@ -673,7 +673,7 @@ export class Type {
 				return false
 			}
 			// Embedded interfaces require their own members on the same value.
-			return members(this).every(field => if (!field.embedded) value.member(field.name, field.static) != null
+			return members(this).every(field => if (!field.constrains(this)) value.member(field.name, field.static) != null
 				else field.type.kind != "interface" || parents.includes(field.type) || field.type == this
 					|| field.type.matchesShape(value, [...parents, this]))
 		}
@@ -724,8 +724,8 @@ export class Type {
 				const es = if (this.errors == null) "" else ` throws ${this.errors.map(show).join(" | ")}`
 				return `(${ts.join(", ")}) => ${show(this.base)}${es}`
 			case "object":
-				const fs = (this.fields ?? noFields).map(f => if (f.embedded) `...${show(f.type)}`
-					else `${if (f.readonly) "readonly " else ""}${f.name}: ${show(f.type)}`)
+				const fs = (this.fields ?? noFields).map(f => if (f.mixin || f.constrains(this)) `...${show(f.type)}`
+					else `${if (f.readonly) "readonly " else ""}${f.name}: ${if (f.embedded) "..." else ""}${show(f.type)}`)
 				return if (fs.length == 0) "{}" else `{ ${fs.join(", ")} }`
 			default: {}
 		}
@@ -884,6 +884,9 @@ export class Type {
 	/// fits if it has each field with a fitting type, and each method with a fitting function type. A class fits an
 	/// interface or object type under the same rule; nothing fits a class but the class itself. A `readonly` field is
 	/// not assignable through the type; fitting ignores it, and a spread's copy holds the field assignable.
+	/// A class method can supply a function field. Reading that field binds the method to its receiver. Writing it
+	/// traps if the receiver supplies a method. Spreading the structural value stores the bound function in a new
+	/// field, which can be reassigned independently.
 	///
 	/// An object type or interface is checked as itself; how its values are held and how member access finds the member
 	/// of the type a value came from are implementation-defined: as the union ([Unions]) of the types converted to it in
@@ -1076,6 +1079,12 @@ export class Field {
 		this.static = static
 		this.mixin = mixin
 	}
+
+	/// An embedded constraint applies to the whole value. Object rest also preserves
+	/// inline class and fixed-array storage, which still requires a field of this name.
+	constrains(owner: Type): bool {
+		return this.embedded && (owner.kind == "interface" || this.type.kind == "interface" || this.type.kind == "function")
+	}
 }
 
 /// Last id allocated by fresh, starting with the built-in types.
@@ -1234,24 +1243,55 @@ export function defaults(t: Type, name: string, f: Type): Type[] | null {
 }
 
 /// The type that declares member name of t: a param's underlying, an embedded mixin, or t itself.
-function ownerOf(t: Type, name: string): Type {
+function ownerOf(t: Type, name: string, static = false): Type {
 	switch (t.kind) {
-		case "literal": return ownerOf(t.base!, name)
+		case "literal": return ownerOf(t.base!, name, static)
 		case "string", "array": return t.methods() ?? t
-		case "param": return if (t.underlying() == null) t else ownerOf(t.underlying()!, name)
+		case "param": return if (t.underlying() == null) t else ownerOf(t.underlying()!, name, static)
 		case "object", "class", "interface":
-			const fs = members(t)
-			if (fs.some(e => e.name == name && !e.static)) {
-				return t
-			}
-			for (const e of fs) {
-				if (e.mixin && e.type.member(name) != null) {
-					return ownerOf(e.type, name)
-				}
+			const via = promoter(t, name, static)
+			if (via != null) {
+				return ownerOf(via.type, name, static)
 			}
 		default: {}
 	}
 	return t
+}
+
+/// The first slot on the path to a promoted member. A direct declaration wins.
+export function promoter(t: Type, name: string, static = false): Field | null {
+	const fs = members(t)
+	return if (fs.some(f => f.name == name && f.static == static)) null
+		else fs.find(f => f.mixin && f.type.member(name, static) != null)
+}
+
+/// A rest view can expose the same member by its slot path and by structural
+/// dispatch. Both must select the same instance, even for two copies of a leaf.
+function preservesPromotion(s: Type, t: Type, slot: Field, inner: Type): bool {
+	for (const f of fields(inner)) {
+		if (!f.hidden && f.name != "constructor" && promoter(t, f.name) == slot) {
+			// The slot may itself be promoted through additional outer layers.
+			let receiver = s
+			while (true) {
+				const via = promoter(receiver, slot.name)
+				const selected = promoter(receiver, f.name)
+				if (via == null) {
+					if (selected?.name != slot.name) {
+						return false
+					}
+					break
+				}
+				if (via != selected) {
+					return false
+				}
+				receiver = via.type
+			}
+		}
+		if (f.mixin && !preservesPromotion(s, t, slot, f.type)) {
+			return false
+		}
+	}
+	return true
 }
 
 /// Integer constant v as an index or a count: an i32 if it is one, not negative.
@@ -1400,7 +1440,7 @@ function forget(n: i32) {
 /// t, static or not, with a fitting type.
 function hasMembers(s: Type, t: Type): bool {
 	for (const f of members(t)) {
-		if (f.embedded) {
+		if (f.constrains(t)) {
 			const fits = if (t.kind == "object" && f.type.kind == "function") methodsFit(s, f.type)
 				else if (setOf(f.type) == null) s.fits(f.type)
 				else members(s).every(g => g.static || g.method || g.type.fits(f.type))
@@ -1408,6 +1448,16 @@ function hasMembers(s: Type, t: Type): bool {
 				return false
 			}
 			continue
+		}
+		// Check the selected declaration. A private shadow cannot supply a public view.
+		const owner = ownerOf(s, f.name, f.static)
+		const g = members(owner).find(g => g.name == f.name && g.static == f.static)
+		if (g?.hidden == true || f.embedded && g?.embedded != true) {
+			return false
+		}
+		if (f.mixin && (g?.mixin != true || !g!.type.same(f.type)
+			|| !preservesPromotion(s, t, f, f.type))) {
+			return false
 		}
 		const m = s.member(f.name, f.static)
 		if (m == null || !m.fits(f.type)) {

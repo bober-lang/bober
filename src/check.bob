@@ -29,7 +29,7 @@ import { Dir, Identity, Package, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
 	UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf,
 	iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
-	ranks, readonlyOf, setOf, small, spells } from "./type"
+	promoter, ranks, readonlyOf, setOf, small, spells } from "./type"
 import { idOf } from "../std/hash"
 
 /// The exports of preludeModules that every module sees without importing them.
@@ -1518,6 +1518,11 @@ class Fn {
 	constructor(result: Type | null) { this.result = result }
 }
 
+/// An element of an array literal that a pattern stores in an embedded field of type, or in turn takes apart if null.
+interface Slot { value: Node; type: Type | null }
+
+const noSlots: Slot[] = []
+
 class Checker {
 	/// In the order reported, until Modules.checked sorts them by position.
 	errors: TypeError[] = []
@@ -1554,6 +1559,8 @@ class Checker {
 	/// Whether the type checked is what a type set extends, where alone an object type embeds a type set.
 	private inSet = false
 	private testing = false
+	/// The elements of the literal being assigned to a pattern that it stores in embedded fields (slotsOf).
+	private slots: Slot[] = noSlots
 	private fn: Fn | null = null
 	private depth = 0
 	/// Fresh types introduced by local descriptors and unrolled loops.
@@ -2520,6 +2527,9 @@ class Checker {
 	/// A pattern destructures: an array pattern takes elements by position, an object pattern takes fields by name,
 	/// `name: pattern` renames or nests, `= Expr` replaces a `null` value (unlike a parameter default, which replaces a
 	/// left-out argument), and `...rest` collects the remaining elements or fields, which may be none.
+	/// Object rest copies public fields and binds public methods that have a function value. Constructors and
+	/// generic methods are omitted. Embedded fields keep their inline storage and mixin promotion. A value
+	/// assigned to the resulting rest type must supply the same inline fields.
 	///
 	/// ```
 	/// const [a, b] = [1, 2]
@@ -2690,10 +2700,11 @@ class Checker {
 		}
 	}
 
-	/// The fields of object t that object pattern p leaves to its rest.
+	/// Rest and spread see the same members. A constructor and a method still needing type
+	/// arguments are declarations, with no function value to copy.
 	private rest(t: Type, p: Node): Type {
 		const fs: Field[] = []
-		for (const f of fields(t)) {
+		for (const f of copiedFields(t)) {
 			let named = false
 			for (const q of p.parts!) {
 				named = named || q.kind != "unary" && this.key(q.t) == f.name
@@ -3021,11 +3032,12 @@ class Checker {
 	/// belong to the class and are reached as `C.m`; a static field is a top-level variable ([Modules]), one per
 	/// instantiation, a `const` if `readonly` and a `let` otherwise. `private` members are visible only inside the
 	/// class body. Instance `readonly` fields are assigned only by their initializer or on `this` in the class's
-	/// `constructor`, not in its closures. Methods see the instance as `this`; static methods have no `this`. Methods
-	/// cannot capture locals of an enclosing function. A generic's static members are reached outside its body as
-	/// `C[T].m`. A static cannot share a name with an instance member, including promoted members. An instance
-	/// field without an initializer, neither embedded nor set so, holds its type's zero value, new as a variable's
-	/// is, from before the constructor runs.
+	/// `constructor`, not in its closures. A member of a value that may be of several types, or is of a type
+	/// parameter's, is used only as each of those types allows. Methods see the instance as `this`; static methods have
+	/// no `this`. Methods cannot capture locals of an enclosing function. A generic's static members are reached
+	/// outside its body as `C[T].m`. A static cannot share a name with an instance member, including promoted members.
+	/// An instance field without an initializer, neither embedded nor set so, holds its type's zero value, new as a
+	/// variable's is, from before the constructor runs.
 	///
 	/// An interface may declare static methods. A type fits such an interface when it has each static method with a
 	/// fitting function type; a value never does. A type parameter constrained by it reaches those statics through its
@@ -3068,15 +3080,19 @@ class Checker {
 	/// A field `a: ...T` in a class body *embeds* the class `T`: the instance holds the fields of a `T` in place, laid
 	/// out as a struct of `T`'s size and alignment, not a reference to them. At the field's position, `new` runs `T`'s
 	/// initializers and constructor on it in place, so `T` shall need no arguments: its constructor's params, if any,
-	/// all have defaults. `x.a` is a reference to the `T` inside `x`, which keeps `x` alive. The field's initializer,
-	/// and a value assigned to `x.a`, shall be an object literal: a new `T` takes its fields and is copied into place,
-	/// so `x.a = {...v}` copies `v` and `x.a = v` is an error. A class shall not hold itself in place, directly or
-	/// through embeds, and a static field shall not embed, as no instance holds it. A field `buf: ...T[n]` likewise
-	/// holds the n elements in place, and takes an array literal: `x.buf = [...v]` copies the elements of `v`,
-	/// references as such, and `x.buf` is a reference to the `T[n]` inside `x`. `...T` alone is
-	/// the field `T: ...T`, whose members are also reachable directly on the class and run on the embedded value; the
-	/// class's own members win over embedded ones. A class embedding a type parameter requires its argument
-	/// to be a class constructible without arguments too.
+	/// all have defaults, or are a rest param, then empty. `x.a` is a reference to the `T` inside `x`, which keeps `x`
+	/// alive. The field's initializer, and a value assigned to `x.a`, shall be an object literal: a new `T` takes its
+	/// fields and is copied into place, so `x.a = {...v}` copies `v` and `x.a = v` is an error; likewise an element of
+	/// a pattern's array literal, as in `[x.a, y.a] = [{...y.a}, {...x.a}]`. A literal that copies a `T` takes its
+	/// private fields too; any other sets every field of `T`, and so is an error where one is private to other code. A
+	/// class shall not hold itself in place, directly or through embeds, and a static field shall not embed, as no
+	/// instance holds it. A field `buf: ...T[n]` likewise holds the n elements in place, and takes an array literal:
+	/// `x.buf = [...v]` copies the elements of `v`, references as such, and `x.buf` is a reference to the `T[n]` inside
+	/// `x`. `...T` alone is the field `T: ...T`, whose members are also reachable directly on the class and run on the
+	/// embedded value; the class's own members win over embedded ones. A rest view retains the slots it copies. A value
+	/// used through that view must provide the same inline storage and promote each visible member through the
+	/// corresponding slot. A class embedding a type parameter requires its argument to be a class constructible without
+	/// arguments too.
 	///
 	/// A class shall have every member of the type it `implements`, an interface embedding several for several. An
 	/// interface has the members of the type it `extends`, then its own. An interface that extends a union declares no
@@ -3423,6 +3439,8 @@ class Checker {
 			if (want == null) {
 				f.type = v.widen(true)
 				this.convert(init, f.type)
+			} else if (f.embedded) {
+				this.copied(init, v, f.type)
 			} else {
 				this.fit(v, want, init)
 			}
@@ -3433,22 +3451,60 @@ class Checker {
 				this.checkMember(m, f, t)
 			}
 			m.type = f.type
-			if (f.embedded) {
-				this.embeds(init, f.type)
-			}
 		})
 		this.user = user
 		return ok
 	}
 
 	/// Reports value, given an embedded field of type t, unless a literal, which is copied into place: an array's of a
-	/// `T[n]`, else an object's ([Classes and interfaces]).
-	private embeds(value: Node, t: Type) {
-		if (t.kind == "fixed" && value.kind != "array") {
+	/// `T[n]`, else an object's ([Classes and interfaces]). Returns whether it is one.
+	private embeds(value: Node, t: Type): bool {
+		if (value.kind == (if (t.kind == "fixed") "array" else "object")) {
+			return true
+		}
+		if (t.kind == "fixed") {
 			this.report(start(value), `an embedded array is set by copying; write \`[...${this.source(value)}]\``)
-		} else if (t.kind != "fixed" && value.kind != "object") {
+		} else {
 			this.report(start(value), `an embedded object is set by copying; write \`{ ...${this.source(value)} }\``)
 		}
+		return false
+	}
+
+	/// Checks that value, of type v, is copied into the storage of an embedded field of type t: written in place, it is
+	/// a whole one of the same class, private fields and all, else sets each field, which code here is to be able to set
+	/// ([Classes and interfaces]). Returns the type it has until it is stored: t if a whole one, as also of a type
+	/// param, whose members the literal's own type does not all tell.
+	private copied(value: Node, v: Type, t: Type): Type {
+		const copies = this.embeds(value, t)
+		const q = if (copies && value.parts!.length == 1) value.parts![0] else null
+		const whole = q?.kind == "unary" && q!.parts![0].type!.same(t)
+		if (whole && t.kind == "param") {
+			value.type = t
+		}
+		if (whole || v.same(t)) {
+			return t
+		}
+		if (copies) {
+			this.settable(t, start(value))
+		}
+		this.fit(v, embedding(t), value)
+		return v
+	}
+
+	/// Fails unless code here can set every field of embedded type t.
+	private settable(t: Type, at: Loc) {
+		for (const f of if (t.kind == "fixed") noFields else fields(t)) {
+			const g = if (f.method) null else this.privateTo(t, f.name)
+			if (g != null) {
+				throw this.error(at, `\`${f.name}\` is private to \`${show(g)}\`, so only a whole \`${
+					show(t)}\` can be copied here, as in \`{ ...x }\``)
+			}
+		}
+	}
+
+	/// The class member k of t, or static member k, is private to, if code here cannot use it, else null.
+	private privateTo(t: Type, k: string, static = false): Type | null {
+		return if (this.testing) null else privateTo(t, k, static, this.host)
 	}
 
 	private methodBody(node: Node, member: Member, host: Type, builds: Type | null, user: Decl | null) {
@@ -4393,22 +4449,35 @@ class Checker {
 		}
 		// an operator's operand goes by what the target holds now, its result by what it may hold
 		const want = if (op == "=") t else if (op == "??=") t.nonNull() else if (t.kind == "union") bases(now) else t
+		const outer = this.slots
+		const slots = this.slotsOf(target, value)
+		this.slots = slots
 		const v = if (value == null) now else this.expr(value, want)
-		if (target.kind == "member" && this.inPlace(target)) {
-			this.embeds(value ?? target, t)
-		}
+		this.slots = outer
+		const inline = this.inlineType(target)
 		const r = switch (op) {
 			case "=": v
 			case "++", "--": this.single(now, n.t)
 			case "??=": if (now.hasNull()) t.nonNull() else this.never(now, n.t)
 			default: this.operate(op.slice(0, op.length - 1), now, v, want, n.t)
 		}
-		this.fit(r, t, value ?? target)
+		if (inline != null) {
+			this.copied(value ?? target, r, inline)
+		} else if (slots.length > 0) {
+			takes(target, r) // each element was checked by its own
+		} else {
+			this.fit(r, t, value ?? target)
+		}
 		if (value != null) {
 			this.convert(value, r)
 		}
-		const narrowed = if (op == "=") this.heldAs(value!.type!, t) else r
 		this.clobber(target)
+		// Copying into an embedded field changes its contents but preserves its class
+		// and identity. The source's structural type cannot narrow the destination.
+		if (inline != null) {
+			return
+		}
+		const narrowed = if (op == "=") this.heldAs(value!.type!, t) else r
 		for (const b of this.places(target, t)) {
 			const d = b.type!
 			const narrows = target.kind != "array" && (d.kind == "union" || d.kind == "object" || d.kind == "interface")
@@ -4426,11 +4495,42 @@ class Checker {
 		return if (t.kind != "union" || !v.isNumber() || ms.some(m => m == v)) v else ms.find(m => v.fits(m)) ?? v
 	}
 
+	/// The elements of array literal value that pattern p stores in embedded fields, each with its field's type, and the
+	/// literals in it with such elements, for array to check each as if assigned alone; none if value is not a literal
+	/// with an element for each of p's. Fails where p then stores in a field whose own fields code here cannot set.
+	private slotsOf(p: Node, value: Node | null): Slot[] {
+		const out: Slot[] = []
+		if (p.kind != "array") {
+			return out
+		}
+		const vs = if (value?.kind == "array" && value!.parts!.length == p.parts!.length
+			&& !value!.parts!.some(e => e.kind == "unary" && e.t.kind == "...")) value!.parts! else null
+		for (const i of 0 ... p.parts!.length - 1) {
+			const q = p.parts![i]
+			const v = vs?.at(i)
+			const inner = this.slotsOf(q, v)
+			const t = this.inlineType(q)
+			if (v != null && (t != null || inner.length > 0)) {
+				out.push({ value: v, type: t })
+			} else if (t != null) {
+				this.settable(t, start(q))
+			}
+			out.append(inner)
+		}
+		return out
+	}
+
 	/// Replacing an embedded object overwrites the fields seen by references into its storage.
-	private inPlace(p: Node): bool {
-		const obj = p.parts![0]
+	private inlineType(p: Node): Type | null {
+		if (p.kind != "member" && p.kind != "index") {
+			return null
+		}
+		const [obj, i] = p.parts!
+		const key = if (p.kind == "member" || isTok(i, "string")) this.key(i.t)
+			else if (isTok(i, "ident") && i.type?.kind == "literal" && i.type!.base == String) unquoted(i.type!.text)
+			else null
 		const t = obj.type ?? (if (isTok(obj, "this")) this.self else this.place(obj)?.type)
-		return t == null || fieldOf(t, this.text(p.parts![1].t))?.embedded == true
+		return if (key == null || t == null) null else inlineType(t, key)
 	}
 
 	/// A write to x.f may also change y.f or y.child.f, even when x is an expression we cannot track.
@@ -4444,7 +4544,7 @@ class Checker {
 		}
 		// In-place copies and computed field names can affect paths with any spelling.
 		const elem = p.kind == "index" && ["array", "fixed"].includes(p.parts![0].type?.kind ?? "")
-		if (p.kind == "member" && this.inPlace(p) || p.kind == "index" && !elem) {
+		if (p.kind == "member" && (p.parts![0].type == null || this.inlineType(p) != null) || p.kind == "index" && !elem) {
 			this.calls()
 			return
 		}
@@ -4947,10 +5047,10 @@ class Checker {
 		}
 	}
 
-	/// Records a use of member k of t, or of each class param t stands for; a class's constructor is the class
-	/// ([Modules]). Fails if checking that member failed.
+	/// Records a use of member k of each type a value of t may be of; a class's constructor is the class ([Modules]).
+	/// Fails if checking that member failed.
 	private runs(t: Type, k: string, static: bool) {
-		for (const c of if (t.kind == "param") t.underlying()?.alternatives() ?? [] else [t]) {
+		for (const c of arms(t)) {
 			const a = about(declarer(c, k, static) ?? c, k, static)
 			if (a.state == "failed") {
 				throw new Failed()
@@ -5805,12 +5905,22 @@ class Checker {
 	/// The type of selection n on o, or the object literal type an embedded field takes when assigned.
 	private field(o: Type, n: Node, assigned: bool): Type {
 		const [a, name] = n.parts!
-		const f = if (assigned) fieldOf(o, this.text(name.t)) else null
-		const m = if (isTypeValue(o) && !typeName(a)) this.reflection(o, name, assigned)
-			else this.member(o, name, assigned, isTok(a, "this"))
-		const t = if (f != null && f.embedded) embedding(f.type) else m
+		const t = if (isTypeValue(o) && !typeName(a)) this.reflection(o, name, assigned)
+			else this.selection(o, name, assigned, isTok(a, "this"), this.key(name.t))
 		name.type = t
 		return t
+	}
+
+	/// Dot and constant string selection write the same slot. An inline slot
+	/// accepts a literal of its storage shape and keeps its nominal type on reads.
+	private selection(o: Type, name: Node, assigned: bool, own: bool, key: string): Type {
+		const m = this.member(o, name, assigned, own, key)
+		const t = if (assigned) inlineType(o, key) else null
+		// Only a shared inline layout can be initialized with one structural literal.
+		if (assigned && t == null && arms(o).some(a => inlineType(a, key) != null)) {
+			throw this.error(name.t.loc, `no common embedded storage for \`${key}\` on \`${show(o)}\``)
+		}
+		return if (t != null) embedding(t) else m
 	}
 
 	/// The type of a member of a Type standing for t where it says more than builtin/type.bob's ([Reflection]).
@@ -5860,9 +5970,9 @@ class Checker {
 		const c = s ?? methodsOf(o) ?? o
 		const w = declarer(c, k, static != null) ?? c
 		const a = about(w, k, static != null)
-		const g = w.generic ?? w
-		if (a.hidden && g != this.host && !this.testing) {
-			throw this.error(name.loc, `\`${k}\` is private to \`${show(g)}\``)
+		const hidden = this.privateTo(r ?? c, k, static != null)
+		if (hidden != null) {
+			throw this.error(name.loc, `\`${k}\` is private to \`${show(hidden)}\``)
 		}
 		if (describe) {
 			if (assigned) { throw this.error(name.loc, "cannot assign to a member descriptor") }
@@ -5878,7 +5988,25 @@ class Checker {
 			return reflectedField(record, meta(t), c, if (method) "method" else "field", readonlyMember(w, k, false))
 		}
 		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
-		if (assigned && readonlyMember(w, k, s != null) && !(own && this.fn?.builds == g)) {
+		const warned: (Warning | null)[] = [null]
+		for (const arm of arms(r ?? c)) {
+			this.usable(arm, k, s != null, name, assigned, own, warned)
+		}
+		if (a.c != "") {
+			this.c = a.c
+		}
+		return t
+	}
+
+	/// Checks that member k, or static member k, of o, one type a selection at name may be of, can be used, or if
+	/// assigned be set, and notes that it is; own says whether through `this`. Its warning is given unless in warned.
+	private usable(o: Type, k: string, static: bool, name: Tok, assigned: bool, own: bool, warned: (Warning | null)[]) {
+		const w = declarer(o, k, static) ?? o
+		const a = about(w, k, static)
+		if (assigned && readonlyOf(o) != null) {
+			throw this.error(name.loc, `cannot assign to \`${k}\` of \`${show(o)}\`, which is readonly`)
+		}
+		if (assigned && readonlyMember(w, k, static) && !(own && this.fn?.builds == (w.generic ?? w))) {
 			throw this.error(name.loc, `cannot assign to \`${k}\`, which is \`readonly\``)
 		}
 		if (assigned && a.method) {
@@ -5888,15 +6016,11 @@ class Checker {
 			throw this.error(name.loc,
 				`\`${k}\` is used before its type is known; declare its type, e.g. \`${k}: i32\``)
 		}
-		if (a.state == "failed") {
-			throw new Failed()
+		if (!warned.includes(a.warning)) {
+			warned.push(a.warning)
+			this.warn(a.warning, name.loc, k)
 		}
-		this.warn(a.warning, name.loc, k)
-		this.runs(c, k, s != null)
-		if (a.c != "") {
-			this.c = a.c
-		}
-		return t
+		this.runs(o, k, static)
 	}
 
 	/// A property of a reflected Type, independent of the statics of the type it describes.
@@ -5942,13 +6066,13 @@ class Checker {
 		}
 		const i = args[0]
 		if (isTok(i, "string")) {
-			const m = this.member(o, i, assigned, isTok(n.parts![0], "this"))
+			const m = this.selection(o, i, assigned, isTok(n.parts![0], "this"), this.key(i.t))
 			i.type = m
 			return m
 		}
 		const t = this.value(i)
 		if (isTok(i, "ident") && t.kind == "literal" && t.base == String) {
-			return this.member(o, i, assigned, isTok(n.parts![0], "this"), unquoted(t.text))
+			return this.selection(o, i, assigned, isTok(n.parts![0], "this"), unquoted(t.text))
 		}
 		const r = this.byName(o, n, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
 		if (r != null) {
@@ -6343,6 +6467,7 @@ class Checker {
 		let elem: Type | null = null
 		const ts: Type[] = []
 		const rows: Type[] = []
+		let stored = false
 		for (const i of 0 ... n.parts!.length - 1) {
 			const e = n.parts![i]
 			const ew = if (w == null) null else element(w, i)
@@ -6356,8 +6481,14 @@ class Checker {
 				rows.push(s)
 			}
 			const t = if (s != null) elementOf(s)! else this.expr(e, ewant)
+			const slot = this.slots.find(x => x.value == e)
 			if (ew != null && shaped) {
-				this.fit(t, ew, e)
+				const own = if (slot?.type == null) t else this.copied(e, t, slot!.type!)
+				if (slot == null) {
+					this.fit(t, ew, e)
+				}
+				stored = stored || slot != null
+				ts.push(if (slot == null || own.isLoose()) ew else own)
 			} else if (tuple) {
 				ts.push(based(t))
 			} else {
@@ -6367,6 +6498,9 @@ class Checker {
 		}
 		if (sized) {
 			this.spans(n, w!, rows)
+		}
+		if (stored) {
+			return Type.tuple(ts, false) // what is copied has its own type until it is stored
 		}
 		if (shaped || n.parts!.length == 0 && w != null && !w.mentions(this.inferring)) {
 			return w!
@@ -6438,7 +6572,7 @@ class Checker {
 		let k = 0
 		for (const q of n.parts!) {
 			if (q.kind == "unary") {
-				for (const f of fields(constraint(spreads[k]))) {
+				for (const f of copiedFields(spreads[k])) {
 					if (cls != null && spreads[k] != cls) {
 						this.fit(f.type, this.fieldType(cls, f.name, q), q)
 					}
@@ -6447,7 +6581,10 @@ class Checker {
 						fs.push({ ...f, readonly: false, method: false }) // a copy, whose fields are its own
 					} else {
 						this.replaced(n, f.name, had.type)
+						// A replacing spread supplies the layout as well as the value type.
 						had.type = f.type
+						had.embedded = f.embedded
+						had.mixin = f.mixin
 					}
 				}
 				k++
@@ -6523,11 +6660,17 @@ class Checker {
 		}))
 	}
 
-	/// The type of the field name of class cls, as set by the literal at that copies one.
+	/// The type of the field name of class cls, as set by the literal at that copies one. The copy is new, so a readonly
+	/// field is set as an initializer sets it.
 	private fieldType(cls: Type, name: string, at: Node): Type {
-		const f = fieldOf(cls, name)
-		if (f == null) {
+		const owner = declarer(cls, name, false) ?? cls
+		const f = fieldOf(owner, name)
+		if (f == null || f.method) {
 			throw this.error(start(at), `\`${show(cls)}\` has no field \`${name}\``)
+		}
+		const g = this.privateTo(owner, name)
+		if (g != null) {
+			throw this.error(start(at), `\`${name}\` is private to \`${show(g)}\``)
 		}
 		return f.type
 	}
@@ -7343,10 +7486,11 @@ class Checker {
 		if (m.kind == "union" && u.isUntyped() && ["binary", "unary"].includes(p.kind) && p.t.kind != "??" && numeral(p) == null) {
 			throw this.untyped(u, p.t) // of one type for one arg of a type param, another for another
 		}
-		// An object literal keeps an object of its own members, in its order, of t's types where t has them, converting
-		// to t as typed values do.
+		// Context types the loose members only. A typed spread keeps its own storage layout,
+		// including inline slots. Conversion to the wider view happens on the whole object.
 		const literal = p.kind == "object" && u.kind == "object"
-		const c = if (literal) Type.object((u.fields ?? noFields).map(f => new Field(f.name, m.member(f.name) ?? f.type.widen(true))))
+		const c = if (literal) Type.object((u.fields ?? noFields).map(f => if (f.embedded || !f.type.isLoose()) f
+			else ({ ...f, type: m.member(f.name) ?? f.type.widen(true) })))
 			else m
 		p.type = c
 		if (checked) {
@@ -7552,10 +7696,61 @@ function within(c: Type, t: Type): bool {
 	return false
 }
 
+/// The nominal storage overwritten by an assignment, including through promotion.
+export function inlineType(o: Type, key: string): Type | null {
+	const each = arms(o).map(a => {
+		const f = fieldOf(declarer(a, key, false) ?? a, key)
+		return if (f != null && f.embedded) f.type else null
+	})
+	return if (each.length > 0 && each.every(t => t == each[0])) each[0] else null
+}
+
+/// The types that have the members of t: those a value of it may be of, a union's or a type set's, and what a type
+/// param's constraint allows. What a selection may do has to hold for each.
+function arms(t: Type): Type[] {
+	const u = t.underlying() ?? t
+	if (u.kind != "union" || u.isString()) {
+		return [methodsOf(u) ?? u]
+	}
+	const out: Type[] = []
+	for (const m of u.types ?? noTypes) {
+		out.append(arms(m))
+	}
+	return out
+}
+
+/// The class member k, or static member k, of t is private to, where code of class host cannot use it on every type t
+/// may be, else null.
+function privateTo(t: Type, k: string, static: bool, host: Type | null): Type | null {
+	for (const a of arms(t)) {
+		const w = declarer(a, k, static) ?? a
+		const g = w.generic ?? w
+		if (about(w, k, static).hidden && g != host) {
+			return g
+		}
+	}
+	return null
+}
+
+/// Has array pattern p, and each in it, take a value of t.
+function takes(p: Node, t: Type): null {
+	p.type = t
+	for (const i of 0 ... p.parts!.length - 1) {
+		if (p.parts![i].kind == "array") {
+			takes(p.parts![i], element(t, i)!)
+		}
+	}
+}
+
 /// The type of the literal an embedded t takes: a `T[n]`, or the object of a class's fields, not its methods
 /// ([Classes and interfaces]).
 function embedding(t: Type): Type {
 	return if (t.kind == "fixed") t else Type.object(fields(t).filter(f => !f.method).map(f => new Field(f.name, f.type)))
+}
+
+/// The members of the static view that can be stored in a structural copy.
+export function copiedFields(t: Type): Field[] {
+	return fields(constraint(t)).filter(f => !f.hidden && (!f.method || f.name != "constructor" && !isGeneric(f.type)))
 }
 
 /// Whether a value of t crosses isolates as spawn copies it ([Deferred computation]): a value held in place, an array
@@ -7612,7 +7807,7 @@ function cWhole(t: Type): bool {
 /// The class that declares member k, or static member k, of class c: c or one it embeds ([Classes and interfaces]),
 /// else null.
 export function declarer(c: Type, k: string, static: bool): Type | null {
-	const fs = if (c.kind == "class") members(c) else []
+	const fs = if (c.kind == "class" || c.kind == "object") members(c) else []
 	if (!static && k == "constructor" || fs.some(f => f.name == k && f.static == static)) {
 		return c
 	}
@@ -7629,9 +7824,7 @@ function promotion(t: Type, name: string): Field[] {
 	let path = none
 	let o = t
 	while (true) {
-		const fs = if (o.kind == "class" || o.kind == "object") members(o) else []
-		const f = if (fs.some(g => g.name == name)) null
-			else fs.find(g => g.mixin && !g.static && g.type.member(name) != null)
+		const f = if (o.kind == "class" || o.kind == "object") promoter(o, name) else null
 		if (f == null) {
 			return path
 		}
@@ -7674,9 +7867,8 @@ export function reached(o: Type, host: Type | null = null, name = false): [strin
 		if (describe && (!describesMembers(t) || t.generic == null && t.params != null)) { continue }
 		const m = t.member(k, static)
 		if (m == null || k == "constructor" || out.some(e => e[0] == k)) { continue }
-		const w = declarer(c, k, static) ?? c
-		const a = about(w, k, static)
-		if (a.hidden && (w.generic ?? w) != host || describe && (a.hidden && a.method || isGeneric(m))) {
+		const a = about(declarer(c, k, static) ?? c, k, static)
+		if (privateTo(c, k, static, host) != null || describe && (a.hidden && a.method || isGeneric(m))) {
 			continue
 		}
 		out.push([k, m])
