@@ -78,13 +78,18 @@ void bober_guard(void (*boundary)(void (*)(void *), void *), int fd) {
   trace_image = fd;
 }
 
+/// Calls into Bober at the root of a fiber, test or initializer, where an uncaught throw becomes a trap.
+void bober_guarded(void (*f)(void *), void *env) {
+  if (guard) guard(f, env);
+  else f(env);
+}
+
 static void initialize(void *unused) { lets_init(); }
 
 /// Runs the top-level lets' initializers, this isolate's own.
 static void init_lets(void) {
   in_init = true;
-  if (guard) guard(initialize, 0);
-  else lets_init();
+  bober_guarded(initialize, 0);
   in_init = false;
 }
 
@@ -236,14 +241,16 @@ static void release_throw(Thrown *held) {
   free(held);
 }
 
-void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show) {
+__attribute__((cold)) _Noreturn void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show) {
   if (!pc) pc = ((void **)__builtin_frame_address(0))[1];  // saved return PC on arm64 and x86-64
   release_throw(caught), caught = 0;
   Thrown *e = bober_malloc(sizeof(Thrown));
   *e = (Thrown){.tag = tag, .bits = bits, .ref = ref, .pc = pc, .show = show};
   memcpy(&e->header.exception_class, "bober\0\0\0", 8);
   _Unwind_RaiseException(&e->header);
+  // Even an uncaught throw lands at a boundary, which shows it after the cleanups have run.
   release_throw(e);
+  trap_at("internal error: exception unwinding failed", pc);
 }
 
 static Thrown *exception_of(void *payload) { return (Thrown *)((char *)payload - offsetof(Thrown, tag)); }
@@ -272,7 +279,6 @@ _Noreturn void bober_report(const uint8_t *shown, void *pc, void *payload) {
   char what[sizeof msg] = "uncaught throw: ";
   if (shown) show(what + 16, 2048 - 16, shown);
   else strcpy(what + 16, "<error displaying thrown value>");
-  if (!payload) trap_at(what, pc);
   format_trace(exception_of(payload)->trace, pc, what, msg, sizeof msg);
   bober_discard(payload);
   finish_trap();
@@ -596,8 +602,7 @@ static void run(const char *name, void (*f)(void *), void *env) {
     bober_spawn_finish(), bober_fibers_reset(), end(&l, true);
     if (up) clear_throws(&here);
   } else {
-    if (guard) guard(f, env);
-    else f(env);
+    bober_guarded(f, env);
     end(&l, false);
   }
   if (!up) clear_throws(0);

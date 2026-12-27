@@ -139,12 +139,14 @@ static void next(void) {
   if (f != fb.running) to(f);
 }
 
-/// A new fiber's first frame: runs its function value, then ends the fiber.
+void bober_guarded(void (*f)(void *), void *env);
+
+/// A new fiber's first frame: runs its function value under its own exception boundary, then ends the fiber.
 static void begin(void) {
   Fiber *self = fb.running;
   void *f = self->run;
   self->run = 0;
-  (*(void (**)(void *))f)(f);
+  bober_guarded(*(void (**)(void *))f, f);
   off(self);
   fb.dead = self;
   next();

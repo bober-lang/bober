@@ -113,6 +113,10 @@ The comment does not reach into the blocks inside what it is above, so one above
 
 ## Deterministic and Fast Testing
 
+Assertions run in every build. A failed assertion in a native `-release` program traps with `assert failed`. For ordinary assertions, debug builds and `bober test` (including `-release`) also show the expression and its values. `assert … throws …` skips those details in every build.
+
+Outside `test` blocks and `*.test.bob` files, `bober check` warns when an assertion goes beyond simple integer or string comparisons. You can accept an intentional check with `// expect-lint: assert`.
+
 Tests are built into the language (`test` blocks and value-diffing `assert`) and run in a deterministic virtual environment by default. Clocks use logical time, so sleeping or waiting on a timeout never burns wall-clock time: once all fibers are parked, time jumps straight to the next deadline. TCP and UDP sockets run in-process over an embedded lwIP loopback stack driven by that same logical clock, so network and HTTP tests do not touch OS sockets or collide on ports. Randomness (including `std/crypto/random`) is seeded deterministically, environment variables are hidden, and each test gets its own temporary directory.
 
 Use `-name` to search top-level test names with a regular expression. Anchor the pattern with `^` and `$` for an exact match. Each selected test runs with all its subtests. Repeat `-name` to select tests matching any of the patterns. Each pattern must match at least one test in the requested file or directory.

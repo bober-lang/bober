@@ -85,7 +85,7 @@ int32_t bober_jobs(int32_t n);
 /// call C whose import is not @Deterministic (src/lower.bob), so that they are run again (src/io.c, which does so too).
 void bober_taint(void);
 /// Raises a value as a union holds it, preserving the original return address pc (null on the first throw).
-void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show);
+_Noreturn void bober_throw(int64_t tag, int64_t bits, void *ref, void *pc, void *show);
 
 /// The program's argument i, 0 its name, null past the last.
 const char *bober_arg(int32_t i);
