@@ -68,10 +68,10 @@ static void trace_walk(Trace *trace, bober_at at) {
   } while (unw_step(&cursor) > 0);
 }
 
-/// Of what a signal interrupted at at. No unwind table is of most of the C library's code, nor of no code, once called:
+/// Of what a signal interrupted at at. No unwind table is of the C library's assembly, nor of no code, once called:
 /// then from where that returns to, the call being before it, by the frame pointer if on arm64 it shows that it made a
 /// frame, else as if it made none, else by the frame pointer. Only one such function is passed: of a crash in one that
-/// another called, as in printf's, or called back by one, as by qsort, the trace ends there, and is empty if at once.
+/// another called, the trace ends there, and is empty if at once.
 static Trace *trace_interrupted(bober_at at) {
   Trace *trace = calloc(1, sizeof *trace);
   if (!trace) return 0;

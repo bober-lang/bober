@@ -3,7 +3,7 @@
 # builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, version, the line
 # naming the commit (src/update.bob), and target, that of all these but the bundle, which is of every target; skills/;
 # spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers and libraries, with libc.so, which
-# loads images; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
+# loads images, both first compiled anew by bobcc, for the build's own programs too; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
 # target's of: musl, mimalloc, and of LLVM (src/backend/llvm/Makefile) the builtins and libunwind, with the host's
 # headers of Linux, those of its CPU in asm/<CPU>, the other CPU's being targets.sh's to add, as macOS's package gets
 # all of sysroot/; and in bober/, laid out as the repo, the C that lib/ holds compiled. With LICENSE, and NOTICES,
@@ -13,6 +13,7 @@ set -e
 notice() { printf '== %s\n\n' "$1"; shift; cat "$@"; echo; }
 rm -rf build/dist
 mkdir -p build/dist/bober/bin
+[ "$(uname)" = Darwin ] || build/bober compile-musl
 cp build/bober build/dist/bober/bin/
 build/bober bundle build/dist/bober/lib
 git log -1 --format='bober %h %cs' > build/dist/bober/lib/version

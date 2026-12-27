@@ -1,5 +1,5 @@
-# A crash in C says where, and then the trace of what called it, though the C library has no unwind tables; its address
-# is a multiple of 16, as strlen may read from one before.
+# A crash in C says where, and then the trace of what called it, though the C library's assembly has no unwind tables;
+# its address is a multiple of 16, as strlen may read from one before.
 told() { ("$bober" "$@" 2>&1 || echo "exit $?") 2>&1 | grep -v 'Segmentation fault' | sed 's/pc 0x[1-9a-f][0-9a-f]*/pc …/'; }
 cat > crash.bob <<'X'
 import { args } from "std/process"
@@ -41,6 +41,17 @@ X
 level=-release
 [ "$(uname)" = Darwin ] && level=-O2
 told run $level plain.bob
+# So has the C library, in which printf's crash is some functions deep.
+cat > show.c <<'X'
+#include <stdio.h>
+int show(long p) { return printf("%s", (const char *)p) + 1; }
+X
+cat > printf.bob <<'X'
+import { show } from "./show.c"
+
+function main() { print(`${show(64)}`) }
+X
+for level in -O1 -O2 $level; do told run $level printf.bob; done
 # A call of no code, from C inlined.
 echo 'static inline int call(long p) { return ((int (*)(void))p)() + 1; }' > call.h
 cat > call.bob <<'X'
