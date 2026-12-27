@@ -14,6 +14,10 @@ while [ $i -le 256 ]; do
 done > main.bob
 cat >> main.bob <<X
 interface N { n(): i32 }
+class Fields {
+	one: N | null
+	some: ...(N | null)[3]
+}
 class Held[T] {
 	v: T
 
@@ -30,7 +34,16 @@ function main() {
 		const x: N = new Held[$names](xs[i]).v
 		wrong += if (x.n() == i) 0 else 1
 	}
-	print(\`\${wrong}\`)
+	// Null, as zero bytes are, wherever a zero value is: also of an interface, the members of which only mono knows.
+	const none = new ($names | null)[](3)
+	const some = new (N | null)[](3)
+	let fixed: (N | null)[3]
+	let one: N | null
+	const f = new Fields()
+	const nulls = none[2] == null && some[2] == null && fixed[2] == null && one == null && f.one == null
+		&& f.some[2] == null
+	some[1] = new C256()
+	print(\`\${wrong} \${nulls} \${some.map(x => x?.n() ?? -1)}\`)
 }
 X
 for level in -O1 -O2 -release; do
