@@ -27,10 +27,11 @@
 //! lists promotion takes from. Each cleans every card.
 //!
 //! The pages a collection frees go back to the system if few were taken for the time since the last (WORTH), else are
-//! zeroed, which is faster. So that a program that allocates little stays small, one also runs while it waits, once
-//! LEAST bytes are allocated and their pages would go back, and the pages zeroed before go back then too, or if there
-//! are LEAST of them, on their own. That is once it has waited for as long as this should take, unless a deadline comes
-//! sooner than that again (src/io.c's bober_io_wait). A major one then does without the 64 MiB.
+//! zeroed, which is faster. When pages go back, mimalloc gives its free pages back too, where linked. So that a
+//! program that allocates little stays small, one also runs while it waits, once LEAST bytes are allocated and their
+//! pages would go back, and the pages zeroed before go back then too, or if there are LEAST of them, on their own.
+//! That is once it has waited for as long as this should take, unless a deadline comes sooner than that again
+//! (src/io.c's bober_io_wait). A major one then does without the 64 MiB.
 //! BOBER_GC_VERIFY=1 checks after each minor's trace that no old object or fiber left still holds a ref to a young
 //! object, as one that a missed barrier hides would.
 
@@ -120,7 +121,7 @@ typedef struct {
   int64_t olds, kept, major;  // the bytes of old objects, the dead since the last major too, those live after it, and
                               // how many make the next collection a major one, if over the least (overdue)
   int64_t last;    // when the last collection ended
-  double pace[2];  // how many ns the last minor collection took for each byte allocated, and the last major for each old
+  double pace[2], last_pace[2];  // ns per byte allocated for a minor, per old byte for a major, estimated and last
   bool give;       // whether the pages freed go back to the system
   bool minor, verifying;
   void **bottom;  // the frame pointer of the isolate's entry, where a walk of its first fiber's frames stops; 0 between
@@ -171,7 +172,8 @@ static void stats(void) {
 
 /// Starts the running thread's heap, of isolate id, whose entry's frame pointer is at.
 static void begin(uint32_t id, void **at) {
-  h_ = (Heap){.id = id, .last = bober_mono(), .pace = {1, 1}, .bottom = at, .lets = calloc(1, lets_size + 1)};
+  h_ = (Heap){.id = id, .last = bober_mono(), .pace = {1, 1}, .last_pace = {1, 1},
+              .bottom = at, .lets = calloc(1, lets_size + 1)};
   if (!h_.lets) fputs("out of memory\n", stderr), exit(1);
 }
 
@@ -303,6 +305,14 @@ static void advise(int a) {
 
 /// Whether n bytes of pages are worth giving back, for the time since the last collection.
 static bool worth(int64_t n) { return (bober_mono() - h_.last) / WORTH >= n; }
+
+/// Gives back malloc's free pages too, where the program or its launcher links mimalloc.
+static void purge(void) {
+#ifdef __ELF__
+  extern void mi_collect(bool force) __attribute__((weak));
+  if (mi_collect) mi_collect(true);
+#endif
+}
 
 /// Gives n pages from p back by mapping them anew (src/rt.h), advised as the heap is, lest they be a mapping of their
 /// own, so that they are zero.
@@ -706,9 +716,15 @@ static void collect(enum Collection kind) {
   allocated += h_.young, collections++, majors += !h_.minor;
   pthread_mutex_unlock(&page_mu);
   if (advice) advise(SMALLS);
+  if (h_.give) purge();
   h_.young = h_.took = h_.reserved = 0;
   h_.last = bober_mono();
-  if (bytes >= LEAST) h_.pace[!h_.minor] = (double)(h_.last - from) / bytes;
+  // Take the faster of the last two, lest one slow collection leave no wait long enough for the next.
+  if (bytes >= LEAST) {
+    double pace = (double)(h_.last - from) / bytes, last = h_.last_pace[!h_.minor];
+    h_.pace[!h_.minor] = pace < last ? pace : last;
+    h_.last_pace[!h_.minor] = pace;
+  }
   PROBE(gc_end, h_.olds);
 }
 
@@ -736,6 +752,7 @@ int64_t bober_gc_patience(int64_t most) {
 
 void bober_gc_wait(void) {
   if (h_.young >= LEAST) collect(WAITING);
+  else purge();  // only trimming, so collect did not do it
   if (__atomic_load_n(&resident, __ATOMIC_RELAXED) >= LEAST) trim();
 }
 
@@ -762,6 +779,7 @@ void bober_gc_finish(void) {
   h_.give = worth(bytes);
   for (uint32_t p = h_.owned, n; p; p = n) n = next[p], release(p, pages[p].kind == BIG ? pages[p].pages : 1);
   drop();
+  if (h_.give) purge();
 }
 
 /// Sets the bits of the refs of the n bytes at p, values laid out as l, of which n is a multiple; if l's low bit is set,

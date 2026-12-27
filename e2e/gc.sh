@@ -205,6 +205,8 @@ sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
 # A program that waits gives back what it no longer holds, though too little was allocated to collect; not if told when
 # to collect. Nor does it hold what a collection zeroed while it was busy, just before it waits.
 cat > wait.bob <<'X'
+import { free, malloc } from "stdlib.h"
+import { memset } from "string.h"
 import { startsWith } from "std/algo"
 import { readFile } from "std/fs"
 import { args } from "std/process"
@@ -236,14 +238,75 @@ function main() throws IoError {
 		last = new u8[](1000)
 	}
 	last = []
+	// Leave 16 MiB free in malloc too, both when collecting and when only giving back zeroed pages.
+	const blocks: u64[] = []
+	for (const _ of 1 ... 256) {
+		blocks.push(memset(malloc(65536), 1, 65536))
+	}
+	for (const p of blocks) {
+		free(p)
+	}
 	sleep(4 * second)
 	const kib = anon()
 	print(if (kib < 10000) "small" else `${kib} KiB`)
 }
 X
 "$bober" build -release -o wait wait.bob
-./wait "$(uname)" zeroed
+"$bober" run -O1 wait.bob "$(uname)" zeroed
 BOBER_GC_STATS=1 ./wait "$(uname)" held 2> stats
 sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
 BOBER_GC_EVERY=32mb BOBER_GC_STATS=1 ./wait "$(uname)" held 2> stats > /dev/null
 sed -n 's/^gc: .*, \([0-9]* collections, [0-9]* major\), .*/\1/p' stats
+
+# After a 1 ms collection, a single 700 ms outlier must still let the next collection fit a 10 ms wait.
+# Two slow collections in a row should change the estimate. Advance the clock only during the collection.
+cat > pace.c <<'X'
+#include <stdint.h>
+#include <time.h>
+
+void bober_reserve(int64_t);
+int64_t bober_gc_patience(int64_t);
+static int64_t now, step;
+int clock_gettime(clockid_t id, struct timespec *t) {
+  t->tv_sec = now / 1000000000;
+  t->tv_nsec = now % 1000000000;
+  now += step;
+  return 0;
+}
+void tick(int64_t ns) { step = ns; }
+int eligible(void) {
+  now += 1000000000;  // long enough since the last collection to give the pages back
+  return bober_gc_patience(10000000) > 0;
+}
+X
+cat > pace.bob <<'X'
+import { bober_reserve, eligible, tick } from "./pace.c"
+import { GC } from "std/runtime"
+
+let held: u8[] = []
+
+function batch(major: bool) {
+	bober_reserve(4 << 20)
+	held = new u8[](2 << 20)
+	if (major) {
+		GC.collect("minor") // enough old to make the next idle collection a major
+		bober_reserve(1 << 20)
+		held = new u8[](600000)
+	}
+	held = []
+}
+
+function main() {
+	for (const major of [false, true]) {
+		batch(major)
+		for (const i of 0 ... 2) {
+			tick(if (i == 0) 500000 else 350000000)
+			GC.collect(if (major) "full" else "minor")
+			tick(0)
+			batch(major)
+			assert eligible() == (if (i < 2) 1 else 0)
+		}
+	}
+}
+X
+"$bober" run -O1 pace.bob
