@@ -167,7 +167,7 @@ A package lists its own C libraries in `bober.pkg`. Bober compiles C sources its
 
 `-sysroot` uses the C library installed below a directory in place of Bober's own, `-sysroot /` that of the system, for `run`, `test`, `build` and `dbg`. Each has a build directory of its own.
 
-`bober build -release -shared` makes a shared library and `-archive` a static one, for a program of another language to call. On Linux they need `-sysroot`, as a library runs on the C library of its program.
+`bober build -release -shared` makes a shared library and `-archive` a static one, for a program of another language to call. On Linux they need `-sysroot`, as a library runs on the C library of its program. A program linked `-static` with one needs `-Wl,--eh-frame-hdr` too, which C compilers may leave out then and Bober's exceptions are found by.
 
 ```bober
 function add(a: i32, b: i32): i32 @C["add"] { return a + b }

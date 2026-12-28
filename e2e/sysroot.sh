@@ -84,4 +84,4 @@ grep -Fx '(i32) local = 2000' session
 
 echo "a directory without a C library"
 mkdir empty
-"$bober" run -sysroot empty main.bob 2>&1 | sed "s,$PWD,DIR,g; s,for [a-z0-9_]*-linux,for CPU-linux,"
+"$bober" run -sysroot empty main.bob 2>&1 | sed "s,$PWD,DIR,g; s,for [a-z0-9_]*-linux,for CPU-linux,; s,for $(uname -m)\, .*,for CPU,"

@@ -3,11 +3,12 @@
 //! All the compiler knows of an OS is its Platform here: no other file asks which one the target is.
 
 import { Arch, arch as hostArch, os as hostOs } from "../std/os"
-import { exists } from "../std/fs"
-import { dir as parent, isAbs, join } from "../std/fs/path"
+import { startsWith } from "../std/algo"
+import { exists, lstat, readLink } from "../std/fs"
+import { base, dir as parent, isAbs, join } from "../std/fs/path"
 import { hash } from "../std/hash"
 import * as process from "../std/process"
-import { min } from "../std/math"
+import { max, min } from "../std/math"
 import { formatInt, split } from "../std/string"
 import { foreign, root } from "./root"
 
@@ -22,8 +23,8 @@ import { foreign, root } from "./root"
 /// the sysroot of its C library, given bober's root and the target if not its own, and what else to say where it is not
 /// there;
 /// the lines of a CMake toolchain file that name sysroot, and what CMake calls the OS;
-/// lld's arguments that link args into out, and those a program of bober's needs besides; the file that names all a
-/// shared library exports, functions, and lld's arguments for it and the name the library gives itself;
+/// lld's arguments that link args into out, those a program of bober's needs besides, and those of one to run here
+/// though its C library is not where the system has its own; the file that names all a shared library exports, functions, and lld's arguments for it and the name the library gives itself;
 /// of sysroot: the static libraries an image links, the shared ones it has the loader load, and the loader to run it by,
 /// "" if that is the system's; the symbols the launcher adds to the loader's; the names of libraries every
 /// program links with its C library, or that this has in it; and the directories of sysroot with others, shared or
@@ -50,6 +51,7 @@ export type Platform = {
 	system: string,
 	link: (sysroot: string, args: string[], out: string, kind: LinkKind) => string[],
 	program: (out: string) => string[],
+	here: string[],
 	exports: (names: string[]) => string,
 	exporting: (name: string, exports: string) => string[],
 	statics: string[],
@@ -116,6 +118,7 @@ set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
 	// unwinder takes it.
 	program: _ => ["--build-id", "-z", "separate-loadable-segments", "--gc-sections", "-z", "nostart-stop-gc"],
 	exports: names => `{ global: ${names.join("; ")}; local: *; };\n`,
+	here: [],
 	// Never unloaded, as the run time has threads, signal handlers and what it does at exit. Those defined alone, as
 	// what nothing uses is no part of it.
 	exporting: (name, exports) => [`--version-script=${exports}`, "--undefined-version", "-soname", name, "-Bsymbolic",
@@ -132,22 +135,41 @@ set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
 
 /// Linux with the C library installed in sysroot, a system's root, for the CPU cpu as triples name it: glibc or musl, in
 /// the directories distributions have them in, the loader where every program names it. Programs load it, and may load
-/// other libraries there; malloc is its own. Bober's own unwinder, its names kept to itself, as a C++ library's or GCC's
-/// may be loaded too, and the builtins come with the run time (src/bober.bob's linked), as sysroot has none. null if
-/// what C programs are compiled and linked with is not there.
-function installed(sysroot: string, cpu: string): Platform | null throws IoError {
+/// other libraries there; malloc is its own. Bober's own unwinder, by names of its own (src/sysroot.bob), as the
+/// system's, which code of C++ calls, is loaded too, and the builtins come with the run time (src/bober.bob's linked), as
+/// sysroot has none. What is missing, if what C programs are compiled and linked with is not there.
+function installed(sysroot: string, cpu: string): Platform | string throws IoError {
+	const has = (path: string) => exists(within(sysroot, path))
 	const loaders = [if (cpu == "x86_64") "lib64/ld-linux-x86-64.so.2" else "lib/ld-linux-aarch64.so.1",
 		`lib/ld-musl-${cpu}.so.1`]
-	const loader = loaders.find(l => exists(`${sysroot}/${l}`))
-	const libs = [`usr/lib/${cpu}-linux-gnu`, `lib/${cpu}-linux-gnu`, "usr/lib64", "lib64", "usr/lib",
-		"lib"].filter(d => exists(`${sysroot}/${d}`))
-	const crt = libs.find(d => exists(`${sysroot}/${d}/Scrt1.o`))
+	const loader = loaders.find(has)
+	if (loader == null) {
+		return `it has no loader for ${cpu}, neither ${loaders[0]} of glibc nor ${loaders[1]} of musl`
+	}
+	const libs = [`usr/lib/${cpu}-linux-gnu`, `lib/${cpu}-linux-gnu`, "usr/lib64", "lib64", "usr/lib", "lib"].filter(has)
+	const crt = libs.find(d => has(`${d}/Scrt1.o`))
+	const packages = "the package libc6-dev brings it on Debian and Ubuntu, for example, and musl-dev on Alpine"
+	if (crt == null) {
+		return `it has no Scrt1.o, which programs start with; ${packages}`
+	}
 	// The run time reads headers of the kernel's too, which musl's package leaves to another.
-	const has = ["stdio.h", "linux/fs.h"].every(h => headers(sysroot, cpu).some(d => exists(`${d}/${h}`)))
-	if (loader == null || crt == null || !has) {
-		return null
+	const dirs = headers(sysroot, cpu)
+	if (!dirs.some(d => exists(`${d}/stdio.h`))) {
+		return `it has no stdio.h in ${dirs[1]}; ${packages}`
+	} else if (!dirs.some(d => exists(`${d}/linux/fs.h`))) {
+		return `it has no headers of Linux in ${dirs[1]}; the package linux-libc-dev brings them on Debian and Ubuntu, for example, and linux-headers on Alpine`
 	}
 	const glibc = loader == loaders[0]
+	// Before 2.34 glibc was in more parts, which are empty since; libmvec has the vector functions C compilers call. The
+	// loader has names of its own, as x86-64's __tls_get_addr. Code of C++ names libgcc's unwinder, if there is any.
+	const parts = [...(if (glibc) ["libc.so.6", "libm.so.6", "libmvec.so.1", "libpthread.so.0", "libdl.so.2", "librt.so.1"]
+		else ["libc.so"]), "libgcc_s.so.1"]
+	const shared = parts.map(f => libs.map(d => `${d}/${f}`).find(has) ?? "").filter(f => f != "")
+	if (glibc) {
+		shared.push(loader)
+	}
+	// Glibc has a few functions, as atexit, only in a static library beside the shared one.
+	const statics = [`${crt}/libc_nonshared.a`].filter(has)
 	return {
 		...linux,
 		triple: if (glibc) "linux-gnu" else "linux-musl",
@@ -155,24 +177,97 @@ function installed(sysroot: string, cpu: string): Platform | null throws IoError
 			if (sysroot == "") "" else `\nset(CMAKE_SYSROOT "${sysroot}")`}`,
 		link: (sysroot, args, out, kind) => {
 			const start = if (kind == "shared") ["-shared"]
-				else ["-pie", "--dynamic-linker", `/${loader}`, `${sysroot}/${crt}/Scrt1.o`]
+				else ["-pie", "--dynamic-linker", `/${loader}`, within(sysroot, `${crt}/Scrt1.o`)]
+			const linked: string[] = []
+			for (const a of args) {
+				const l = if (startsWith(a, "-l")) library(sysroot, libs, a.slice(2, a.length)) else null
+				linked.push(...(if (l == null) [a] else named(l)))
+			}
+			const loaded: string[] = []
+			for (const f of shared) {
+				loaded.push(...named(within(sysroot, f)))
+			}
 			return ["ld.lld", `--sysroot=${sysroot}`, ...start, "--eh-frame-hdr", "--exclude-libs=libunwind.a", "-o", out,
-				`${sysroot}/${crt}/crti.o`, ...args, ...libs.map(d => `-L${sysroot}/${d}`), "--as-needed", "-lm",
-				"-lpthread", "-ldl", "-lrt", "-lc", `${sysroot}/${crt}/crtn.o`]
+				within(sysroot, `${crt}/crti.o`), ...linked,
+				...libs.map(d => `-L${within(sysroot, d)}`), ...statics.map(f => within(sysroot, f)), "--as-needed", ...loaded,
+				within(sysroot, `${crt}/crtn.o`)]
 		},
-		// Glibc has a few functions, as atexit, only in a static library beside the shared one.
-		statics: libs.filter(d => d == crt && exists(`${sysroot}/${d}/libc_nonshared.a`)).map(d => `${d}/libc_nonshared.a`),
-		// The loader has names of its own, as x86-64's __tls_get_addr; before 2.34 glibc was in more parts, which are
-		// empty since.
-		shared: if (glibc) [...["libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"].map(f =>
-			libs.map(d => `${d}/${f}`).find(l => exists(`${sysroot}/${l}`)) ?? "").filter(l => l != ""), loader]
-			else [`${crt}/libc.so`],
+		// The loader and the libraries of sysroot, not the system's: by DT_RPATH, which the libraries it loads heed too.
+		here: if (sysroot == "") [] else ["--dynamic-linker", within(sysroot, loader), "--disable-new-dtags", "-rpath",
+			libs.map(d => within(sysroot, d)).join(":")],
+		statics: statics,
+		shared: shared,
 		own: ["libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a", "libunwind.a", "libgcc.a",
 			"libgcc_eh.a", "libgcc_s.a", "libclang_rt.builtins.a"],
 		libs: libs,
 		loader: "",
 		launcher: []
 	}
+}
+
+/// Where the file path of sysroot is: there, or if a link on the way is absolute, which is of sysroot's files, where that
+/// leads. A path of no file is as it is.
+export function within(sysroot: string, path: string): string throws IoError {
+	const given = `${sysroot}/${path}`
+	if (sysroot == "") {
+		return given
+	}
+	let at: string[] = []
+	let rest = split(path, "/")
+	let links = 0
+	let absolute = false
+	while (rest.length > 0) {
+		const n = rest[0]
+		rest = rest.slice(1, rest.length)
+		if (n == "" || n == ".") {
+			continue
+		} else if (n == "..") {
+			at = at.slice(0, max(0, at.length - 1))
+			continue
+		}
+		at.push(n)
+		const f = [sysroot, ...at].join("/")
+		const link = linkOf(f)
+		if (link == null) {
+			continue
+		}
+		links++
+		if (links > 40) { // which Linux follows no more of, as they may lead round
+			return given
+		}
+		absolute = absolute || isAbs(link)
+		at = if (isAbs(link)) [] else at.slice(0, at.length - 1)
+		rest = [...split(link, "/"), ...rest]
+	}
+	return if (absolute) [sysroot, ...at].join("/") else given
+}
+
+/// lld's arguments that link the library at path, as -l does: one that does not say its name is known by its file's.
+function named(path: string): string[] { return [`-L${parent(path)}`, `-l:${base(path)}`] }
+
+/// Where the link at path leads, or null if none is there.
+function linkOf(path: string): string | null throws IoError {
+	try {
+		return if (lstat(path).isSymlink) readLink(path) else null
+	} catch (e: IoError) {
+		if (e.kind != "NotFound" && e.kind != "NotADirectory") {
+			throw e
+		}
+		return null
+	}
+}
+
+/// The library -l names l in the directories libs of sysroot, the shared one first, or null if there is none.
+export function library(sysroot: string, libs: string[], l: string): string | null throws IoError {
+	for (const d of libs) {
+		for (const f of if (startsWith(l, ":")) [l.slice(1, l.length)] else [`lib${l}.so`, `lib${l}.a`]) {
+			const at = within(sysroot, `${d}/${f}`)
+			if (exists(at)) {
+				return at
+			}
+		}
+	}
+	return null
 }
 
 /// The directories of the C library's headers in sysroot, for the CPU of: Debian has those of each CPU apart, in the first,
@@ -221,6 +316,7 @@ ${a.macros}`,
 		link: (sysroot, args, out, kind) => ["ld64.lld", if (kind == "shared") "-dylib" else "-execute", "-arch", arch,
 			"-platform_version", a.ld, minimum, minimum, "-syslibroot", sysroot, "-o", out, ...args, "-lSystem"],
 		// The debug map's names of objects relative.
+		here: [],
 		program: out => ["-oso_prefix", if (isAbs(out)) parent(out) + "/" else ".", "-dead_strip_dylibs"],
 		exports: names => names.map(n => `_${n}\n`).join(""),
 		exporting: (name, exports) => ["-exported_symbols_list", exports, "-install_name", `@rpath/${name}`],
@@ -278,12 +374,10 @@ export function platformOf(target: string): Platform | null {
 	return if (p != null && p.arches.includes(cpu)) p else null
 }
 
-/// The platform of target with the C library of the directory given, rooted, if not "". null if there is none for it.
-export function platformAt(target: string, given: string): Platform | null throws IoError {
-	const p = platformOf(target)
-	return if (p == null || given == "") p
-		else if (p.format == "elf") installed(under(given), cpu(split(target, "-")[0]))
-		else if (exists(`${given}/usr/lib/libSystem.B.tbd`)) p else null
+/// The platform p of target with the C library of the directory given, rooted, or what that lacks for it.
+export function platformAt(p: Platform, target: string, given: string): Platform | string throws IoError {
+	return if (p.minimum == "") installed(under(given), cpu(split(target, "-")[0]))
+		else if (exists(`${given}/usr/lib/libSystem.B.tbd`)) p else "it has no usr/lib/libSystem.B.tbd, as Apple's SDKs have"
 }
 
 /// The CPU arch as triples name it.
@@ -303,7 +397,11 @@ export const host = `${hostArch}-${hostOs}`
 export const targetName = if (cross == "") host else cross
 /// The directory BOBER_SYSROOT names, whose C library is used in place of the target's own, or "" for that.
 export const chosen = process.env("BOBER_SYSROOT") ?? ""
-export const target: Platform = platformAt(targetName, chosen)!
+export const target: Platform = (() => {
+	const p = platformOf(targetName)!
+	const at = if (chosen == "") p else platformAt(p, targetName, chosen)
+	return if (at instanceof string) p else at // which main tells of
+})()
 /// The target's OS, as std/os names it: iOS's simulator is iOS.
 export const os = split(targetName, "-")[1]
 /// Its triple, as LLVM takes it.

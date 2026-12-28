@@ -74,8 +74,8 @@ import { builtin, root, shown } from "./root"
 import { CLib, Identity, Package, builds, dir, given, here, isName, load, misnamed, nearest, out,
 	librarySources } from "./pkg"
 import { Add, Pkg, PkgCommand, Publish, pkg, pkgUsage } from "./registry"
-import { Unit, compile, compileMusl, foreignRoot, foreignTargets, member, networkDirs, networkSources, runtimeSources,
-	unwinder } from "./sysroot"
+import { Unit, compile, compileMusl, foreignRoot, foreignTargets, member, networkDirs, networkSources, ownNames,
+	runtimeSources, unwinder } from "./sysroot"
 import { notice, update, version } from "./update"
 import { wasm } from "./wasm"
 import * as process from "../std/process"
@@ -160,6 +160,8 @@ class Backend @optarg.Cc {
 	/// What a release build makes: a static library, or a shared one if not "", the name it gives itself; else a program.
 	archive: bool @optarg.Skip = false
 	soname: string @optarg.Skip = ""
+	/// Whether the program is to run here, not elsewhere: by the loader and libraries of the sysroot given.
+	here: bool @optarg.Skip = false
 	/// The constants -tune sets.
 	tuned: Tune @optarg.Skip = new Tune()
 }
@@ -189,7 +191,7 @@ class RunHelp @optarg.Cc {
 
 /// build and install a program
 class Install @optarg.Cc {
-	/// install into ~/.local/bin, not build/bin
+	/// install into ~/.local/bin, not build/tools
 	g: bool = false
 	/// install as this file
 	o: string @optarg.Verbose @optarg.Value["<file>"] = ""
@@ -601,6 +603,8 @@ function start(argv: string[]): i32 {
 	}
 	if (c instanceof Build) {
 		c.compile.archive = c.archive
+	} else if (c instanceof Builds) {
+		c.compile.here = true
 	}
 	const ignores = if (c instanceof Builds) ignored(c) else null
 	if (ignores != null) {
@@ -620,15 +624,13 @@ function start(argv: string[]): i32 {
 	const outer = c instanceof CompileUnit || c instanceof CompileSysroot
 	const library = c instanceof Build && (c.shared || c.archive)
 	const libc = sysrootOf(c) // else that of the bober that runs this one, if any
-	let at = if (libc == "") chosen else real(given(libc))
-	if (at != "" && platformAt(on, at) == null || at == "" && libc != "") {
-		complain(`bober: cannot use the C library at ${if (at == "") libc else at}: it has none that programs for ${on
-			} can be built with, as its headers or its start files are missing${
-			if (p.format == "elf") "; the package libc6-dev brings them on Debian and Ubuntu, for example, and musl-dev and linux-headers on Alpine"
-				else ""}`)
+	const at = if (libc == "") chosen else real(given(libc))
+	const lacks = if (at == "") (if (libc == "") null else "there is no such directory") else platformAt(p, on, at)
+	if (lacks instanceof string) {
+		complain(`bober: cannot use the C library at ${if (at == "") libc else at} for ${on}: ${lacks}`)
 		return 2
 	}
-	if (library && at == "" && p.format == "elf") {
+	if (library && at == "" && p.minimum == "") {
 		complain("bober: a library runs on the C library of the program that loads it, which `-sysroot` names, "
 			+ "for example `-sysroot /` for this system's")
 		return 2
@@ -643,7 +645,7 @@ function start(argv: string[]): i32 {
 		}
 		const pkg = parent(parent(process.executable()))
 		const own = p.sysroot(root, wanted)
-		if (packaged() && on != host && !foreignTargets(pkg).includes(on)) {
+		if (packaged() && on != host && (at == "" || p.minimum != "") && !foreignTargets(pkg).includes(on)) {
 			complain(`bober: cannot build for ${on}; this bober builds for ${
 				[host, ...foreignTargets(pkg).filter(t => t != host)].join(", ")}`)
 			return 2
@@ -651,7 +653,7 @@ function start(argv: string[]): i32 {
 			complain(`bober: cannot build for ${on}: its C library is not at ${own}${p.hint}`)
 			return 2
 		}
-		if (packaged() && (on != host || at != "" && p.format == "elf")) {
+		if (packaged() && (on != host || at != "" && p.minimum == "")) {
 			setenv("BOBER_TARGET", wanted, 1) // whose C processes of bober compile
 			setenv("BOBER_SYSROOT", at, 1) // and with whose headers
 			files = rooted(foreignRoot(pkg, on, at)) // as this starts over where bober was started
@@ -787,8 +789,9 @@ function command(c: Command): i32 {
 		}
 		case Install: if (c.args.length == 1 || c.args.length == 0 && here != null) {
 			const n = if (c.args.length == 1) c.args[0] else load(".").name
+			// Not where the package's own programs are built, as one may have its name.
 			const to = if (c.o != "") given(c.o)
-				else join(if (c.g) join(process.env("HOME") ?? "", ".local/bin") else join(builds, "bin"), base(n))
+				else join(if (c.g) join(process.env("HOME") ?? "", ".local/bin") else join(builds, "tools"), base(n))
 			elsewhere(n, ["install", "-o", rooted(to), n])
 			const f = new Compile()
 			f.release = true
@@ -1634,7 +1637,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		const [at, version] = made
 		const command = if (f.soname != "") [rooted(sharedLibrary(p, ms, linking()[0], at, main, f))]
 			else if (f.archive) [rooted(staticLibrary(p, ms, linking()[0], at, main))]
-			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests, f.Os))]
+			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests, f))]
 			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
 		built = if (tests) inputs(p, p.module(normal(main))) else []
@@ -3569,15 +3572,16 @@ function starter(p: Program, m: i32, tests: bool, name: string): LLVM {
 
 /// The executable of main, or of its tests, of p's program of mains, a release build's, build/bin/<name> or
 /// build/bin/<name>.test: linked, as ld does, of the object file that the image at, this build's own link to it, removed
-/// once read, holds of each of its modules, of what links links, and of a C main calling the entry; if small, for -Os.
+/// once read, holds of each of its modules, of what links links, and of a C main calling the entry.
 function executable(p: Program, mains: i32[], links: string[], at: string, main: string, tests: bool,
-	small: bool): string {
+	f: Compile): string {
 	const exe = product(main, tests)
 	const own = `${dir}/obj/${base(exe)}` // its objects', which another program's have no part of
 	mkdirAll(parent(exe))
 	mkdirAll(own)
 	starter(p, p.module(normal(main)), tests, shown(exe)).emit(`${own}/main.o`, false)
-	ld([`${own}/main.o`, ...taken(p, mains, at, own), ...links], exe, if (small) "small" else "static")
+	const run = if (f.here && cross == "") target.here else []
+	ld([...run, `${own}/main.o`, ...taken(p, mains, at, own), ...links], exe, if (f.Os) "small" else "static")
 	return exe
 }
 
@@ -3815,18 +3819,18 @@ export function runtime(out: string): string[] throws CompileError | IoError {
 		src: join(root, `src/${c}.c`),
 		out: `${out}/${c}.c.o`,
 		dirs: if (chosen == "") [] else [`${unwind}/libunwind/include`],
-		macros: [],
+		macros: if (chosen == "" || target.minimum != "") [] else ownNames(),
 		level: 2
 	} as Unit)))
 }
 
 /// What the run time links that a given sysroot has not: LLVM's unwinder, built with its headers, and the builtins.
 function support(): string[] {
-	if (chosen == "" || target.format != "elf") {
+	if (chosen == "" || target.minimum != "") {
 		return []
 	}
 	const a = join(shared, "libunwind.a")
-	const os = compiled(unwinder(unwind).map(u => ({ ...u, out: join(shared, u.out) } as Unit)))
+	const os = compiled(unwinder(unwind, true).map(u => ({ ...u, out: join(shared, u.out) } as Unit)))
 	if (!newer(a, os)) {
 		save(a, ar(os.map(o => member(o))))
 	}
@@ -3867,7 +3871,7 @@ function launcher(out: string, loader = ""): string {
 	if (!newer(exe, [o])) {
 		mkdirAll(parent(exe))
 		const tmp = `${exe}.${getpid()}` // its own, as another bober may be at it too
-		const args = if (loader == "") [o] else ["--dynamic-linker", loader, o]
+		const args = if (loader == "") [...target.here, o] else ["--dynamic-linker", loader, o]
 		if (link(sysroot, args, tmp, "pie") != 0) {
 			throw new CompileError(`cannot link ${exe}`)
 		}

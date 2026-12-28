@@ -45,17 +45,21 @@ export function foreignTargets(pkg: string): string[] throws IoError {
 /// The directory of the target's files, laid out as the package pkg, that a build for it takes as root (src/root.bob):
 /// lib, with pkg's bundle, which is of every target, and the C that links with it, and build/musl, the C library. Built
 /// first if this bober has not yet, and those of an older bober at pkg removed. Links in it are to pkg.
-/// With the sysroot chosen, which has the C library, lib has besides libunwind and the builtins, and all is built anew
-/// where a header read of it has changed; its processes find the sysroot in BOBER_SYSROOT, as target in BOBER_TARGET.
+/// With the sysroot chosen, which has the C library, lib has besides libunwind and the builtins, and all is built anew,
+/// in another directory, as other bobers may be at this one, if a header read of it has changed; its processes find the
+/// sysroot in BOBER_SYSROOT, as target in BOBER_TARGET.
 export function foreignRoot(pkg: string, target: string, chosen: string): string throws CompileError | IoError {
 	const version = formatInt(combine(compilerId(), hash(readFile(join(pkg, "lib/version")))), 16)
 	const all = join(cache, "sysroot", formatInt(hash(pkg), 16))
-	const at = join(all, version, if (chosen == "") target else `${target}+${formatInt(hash(chosen), 16)}`)
-	if (exists(at)) {
-		if (chosen == "" || split(readFile(join(at, "reads")), "\n").every(l => l == "" || l == readOf(split(l, "\t")[0]))) {
-			return at
+	const of = join(all, version, if (chosen == "") target else `${target}+${formatInt(hash(chosen), 16)}`)
+	if (chosen == "" && exists(of)) {
+		return of
+	}
+	for (const e of if (chosen != "" && exists(of)) readDir(of) else []) {
+		const reads = join(of, e.name, "reads")
+		if (exists(reads) && split(readFile(reads), "\n").every(l => l == "" || l == readOf(split(l, "\t")[0]))) {
+			return join(of, e.name)
 		}
-		removeAll(at)
 	}
 	if (exists(all)) {
 		for (const e of readDir(all).filter(e => e.name != version)) {
@@ -63,13 +67,15 @@ export function foreignRoot(pkg: string, target: string, chosen: string): string
 		}
 	}
 	stderr.write(`compiling runtime for ${target}${if (chosen == "") "" else ` with the C library of ${chosen}`}\n`)
-	const tmp = `${at}.${formatInt(random(), 36)}` // renamed whole, as another bober may be at it too
+	const tmp = `${of}.${formatInt(random(), 36)}` // renamed whole, as another bober may be at it too
 	mkdirAll(join(tmp, "lib"))
 	try {
 		build(join(pkg, "sysroot"), tmp, split(target, "-")[0], chosen != "")
 		for (const f of ["std.bobc", "version"]) {
 			symlink(join(pkg, "lib", f), join(tmp, "lib", f))
 		}
+		const at = if (chosen == "") of else join(of, formatInt(hash(readFile(join(tmp, "reads"))), 16))
+		mkdirAll(dir(at))
 		try {
 			rename(tmp, at)
 		} catch (e: IoError) {
@@ -77,12 +83,12 @@ export function foreignRoot(pkg: string, target: string, chosen: string): string
 				throw e
 			}
 		}
+		return at
 	} finally {
 		if (exists(tmp)) {
 			removeAll(tmp)
 		}
 	}
-	return at
 }
 
 /// The line of to/reads for the header at path, as it is: a header there may come to be, too.
@@ -331,7 +337,7 @@ function units(from: string, to: string, cpu: string, chosen: bool): Unit[] thro
 		us.push({ src: f, out: `glue/${base(f)}.o`, dirs: includes, macros: [], level: 2 })
 	}
 	for (const c of runtimeSources) {
-		us.push({ src: join(from, "bober/src", `${c}.c`), out: `${c}.c.o`, dirs: [join(from, "libunwind/include")], macros: [], level: 2 })
+		us.push({ src: join(from, "bober/src", `${c}.c`), out: `${c}.c.o`, dirs: [join(from, "libunwind/include")], macros: if (chosen) ownNames() else [], level: 2 })
 	}
 
 	if (chosen) {
@@ -376,7 +382,7 @@ function units(from: string, to: string, cpu: string, chosen: bool): Unit[] thro
 		}
 	}
 
-	return [...us, ...unwinder(from)]
+	return [...us, ...unwinder(from, chosen)]
 }
 
 /// The sources of the tests' network, src/net.c on lwIP, of bober's at root.
@@ -389,8 +395,23 @@ export function networkDirs(root: string): string[] {
 	return ["src", "src/net", "vendor/lwip/src/include"].map(d => join(root, d))
 }
 
-/// LLVM's unwinder, of the sources in from.
-export function unwinder(from: string): Unit[] {
+/// The names LLVM's unwinder and the run time, which calls it, have in place of those any unwinder has, where a sysroot
+/// given has an unwinder of its own: code of C++ and what it links calls that one, by these names, and one's context is
+/// not the other's. No exception of either is unwound by the other: the run time's end where C called Bober
+/// (src/emit.bob's boundary), and its personality lets those of others pass without asking either.
+export function ownNames(): [string, string][] {
+	const names = ["Backtrace", "DeleteException", "FindEnclosingFunction", "Find_FDE", "ForcedUnwind", "GetCFA",
+		"GetDataRelBase", "GetGR", "GetIP", "GetIPInfo", "GetLanguageSpecificData", "GetRegionStart", "GetTextRelBase",
+		"RaiseException", "Resume", "Resume_or_Rethrow", "SetGR", "SetIP"].map(n => `_Unwind_${n}`)
+	names.push(...["get_fpreg", "get_proc_info", "get_proc_name", "get_reg", "getcontext", "init_local", "is_fpreg",
+		"is_signal_frame", "iterate_dwarf_unwind_cache", "local_addr_space", "regname", "resume",
+		"resume_with_frames_walked", "set_fpreg", "set_reg", "step", "strerror"].map(n => `unw_${n}`))
+	names.push(...["__register_frame", "__deregister_frame"])
+	return names.map(n => [n, `bober_${n}`] as [string, string])
+}
+
+/// LLVM's unwinder, of the sources in from, by names of its own (ownNames) if for a sysroot chosen.
+export function unwinder(from: string, chosen: bool): Unit[] {
 	const unwind = join(from, "libunwind")
 	return ["libunwind.cpp", "UnwindLevel1.c", "UnwindLevel1-gcc-ext.c", "UnwindRegistersRestore.S",
 		"UnwindRegistersSave.S"].map(f => ({
@@ -399,7 +420,7 @@ export function unwinder(from: string): Unit[] {
 		dirs: [join(unwind, "include"), join(unwind, "src")],
 		// _GNU_SOURCE as C++ compilers have it, for glibc's dl_iterate_phdr.
 		macros: [["_GNU_SOURCE", "1"], ["NDEBUG", "1"], ["_LIBUNWIND_IS_NATIVE_ONLY", "1"],
-			["_LIBUNWIND_HAVE_GETAUXVAL", "1"]] as [string, string][],
+			["_LIBUNWIND_HAVE_GETAUXVAL", "1"], ...(if (chosen) ownNames() else [])] as [string, string][],
 		level: 2 as u32
 	}))
 }
