@@ -3,21 +3,23 @@
 import { endsWith, indexOf, lastIndexOf, sort, startsWith, unique } from "../std/algo"
 import { fromCString } from "../std/c"
 import { HashMap } from "../std/collections/hashmap"
-import { exists, mkdirAll, open, readFile, remove, stat, writeFile } from "../std/fs"
+import { exists, glob, mapFile, mkdirAll, open, readFile, readLink, remove, removeAll, rename, stat,
+	writeFile } from "../std/fs"
 import { base } from "../std/fs/path"
 import { os } from "../std/os"
 import * as process from "../std/process"
 import { replace, split } from "../std/string"
 import { Build, Compile, Run, build, compileUnit, format, ignored, machine, monoKept, monoRead, onUnit, programs,
-	reconcile, reconciling, toolchain, yamlOf } from "./bober"
+	reconcile, reconciling, toolchain, toTarget, yamlOf } from "./bober"
 import { LLVM } from "./backend/llvm"
 import { decoding, writeUnit } from "./bc/file"
 import { checking } from "./check"
 import { CompileError } from "./error"
 import { Tune, emit } from "./emit"
-import { compilerId, compilerIdOf } from "./lift"
+import { compilerId, compilerIdOf, hash } from "./lift"
 import { Bytes, u } from "./link/bytes"
 import { elf } from "./link/elf"
+import { code as codeOf } from "./link/keep"
 import { Format, Linker } from "./link/link"
 import { macho } from "./link/macho"
 import { Object, Sink } from "./link/object"
@@ -67,7 +69,7 @@ function built(files: [string, string][], level = "-O1", main = "main.bob"): str
 		}
 	}
 	try {
-		return build(`${home()}/${main}`, false, f, false)
+		return build(`${home()}/${main}`, false, f, "none")
 	} finally {
 		dir = was
 		onUnit = outer
@@ -2387,7 +2389,7 @@ test "test files of a world continued in turns, then together, hold the units a 
 export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n\n\tget(): T { return this.v }\n}\n`
 	const tested = (k: i32, tests: string[]) => {
 		writeFile(`${d}/lib.bob`, lib(k))
-		const command = programs(tests.map(t => `${d}/${t}`), true, f, false)
+		const command = programs(tests.map(t => `${d}/${t}`), true, f, "none")
 		for (const t of tests) {
 			command(`${d}/${t}`)
 		}
@@ -2924,6 +2926,39 @@ function top[T extends Holds](x: T, v: { a: HasN, b: HasN }) { x.h = v }
 			assert indexOf(readFile(output), `trap: cannot copy \`${v}\` into an embedded \`${e}\``) >= 0
 		}
 	}
+	// an array of them, whole
+	const arrays = shapes + `class A { ps: ...Cell[2] }
+class AR { ps: Cell[2] | null = null }
+interface HasPs { ps: Cell[2] | null }
+class Deep[T] { m: ...Mid[T] }
+interface HasM { m: HasPs }
+function plain(x: HasPs, v: Cell[2] | null) { x.ps = v }
+function all[T extends HasPs](x: T, v: Cell[2] | null) { x.ps = v }
+function within[T extends HasM](x: T, v: Cell[2] | null) { x.m.ps = v }
+`
+	for (const main of ["plain(new A(), null)", "all(new A(), null)", "all(new Mid[Mid[A]](), null)",
+		"within(new Deep[A](), null)", "within(new Mid[Deep[Mid[A]]](), null)"]) {
+		anew()
+		const output = `${home()}/out`
+		for (const level of ["-O1", "-release"]) {
+			assert process.run(built([["main.bob", arrays + `function main() { ${main} }\n`]], level), output) == 1
+			assert indexOf(readFile(output), "trap: cannot copy `null` into an embedded `Cell[2]`") >= 0
+		}
+	}
+	anew()
+	assert printed([["main.bob", arrays + `function main() {
+	const r = new Mid[Deep[AR]]()
+	const a = new Mid[Deep[A]]()
+	const v: Cell[2] = [new Cell(), new Cell()]
+	v[1].n = 7
+	within(r, v)
+	within(a, v)
+	v[1] = new Cell()
+	print(\`\${r.m.ps![1].n} \${a.m.ps[1].n}\`)
+	within(r, null)
+	print(\`\${r.m.ps == null}\`)
+}
+`]]) == "1 7\ntrue\n"
 	anew()
 	assert printed([["main.bob", shapes + `function main() {
 	const r = new Mid[Refs]()
@@ -2969,4 +3004,416 @@ function main() {
 0
 mine 6
 `
+}
+
+/// Writes home's program name, whose main prints n and what its library, of v, makes of it.
+function written(name: string, n: i32, v: i32) {
+	mkdirAll(home())
+	writeFile(`${home()}/${name}lib.bob`, `export class Box[T] {\n\tv: T\n\n\tconstructor(v: T) { this.v = v }\n
+\tget(): string { return \`\${this.v} of ${v}\` }\n}\n`)
+	writeFile(`${home()}/${name}.bob`, `import { Box } from "./${name}lib"\n
+function main() { print(\`${name} ${n} \${new Box[i32](${n}).get()}\`) }\n`)
+}
+
+/// Home's program name of n and v (written), lowered at level: what links it and gives what it prints then.
+function begun(name: string, n: i32, v: i32, level = "-O1"): () => string {
+	written(name, n, v)
+	const main = `${home()}/${name}.bob`
+	const f = new Compile()
+	f.O1 = level == "-O1"
+	f.O2 = level == "-O2"
+	const was = dir
+	dir = `${home()}/build`
+	try {
+		const command = programs([main], false, f, "run")
+		return () => {
+			const was = dir
+			dir = `${home()}/build`
+			try {
+				const argv = command(main)
+				assert process.run(argv, `${home()}/out`) == 0
+			} finally {
+				dir = was
+			}
+			return readFile(`${home()}/out`)
+		}
+	} finally {
+		dir = was
+	}
+}
+
+/// What begun's program prints.
+function says(name: string, n: i32, v: i32): string { return `${name} ${n} ${n} of ${v}\n` }
+
+/// Home's image, and the files beside it that are links to it or copies.
+function imagePath(): string { return `${home()}/build/image.so` }
+function links(): string[] { return glob(`${imagePath()}.*`) }
+
+/// Copies the file from to one of its own at to, with its holes.
+function copied(from: string, to: string) {
+	const f = open(from)
+	f.copy(to, stat(from).size as u64).close()
+	f.close()
+}
+
+/// Another build's replacing home's image by the one kept at from, by a file of its own, as a build does.
+function replaced(from: string) {
+	copied(from, `${home()}/other`)
+	rename(`${home()}/other`, imagePath())
+}
+
+/// Keeps a copy of home's image at to, sharing none of its links.
+function kept(to: string): string {
+	copied(imagePath(), `${home()}/${to}`)
+	return `${home()}/${to}`
+}
+
+test "a program runs as built though another build replaces the image, by one without it or of it before" {
+	anew()
+	assert begun("a", 1, 1)() == says("a", 1, 1)
+	const first = kept("first") // of a's first version
+	assert begun("b", 1, 1)() == says("b", 1, 1)
+	assert begun("a", 2, 1)() == says("a", 2, 1)
+	const second = kept("second")
+	assert begun("a", 3, 2)() == says("a", 3, 2)
+	for (const level of ["-O1", "-O2"]) {
+		for (const [n, v] of [[3, 2], [4, 2], [4, 3], [2, 1], [1, 1]]) { // unchanged, main, lib and both edited, and back
+			for (const other of [first, second]) {
+				test `at ${level} to ${n} of ${v}, by ${other == first} as it is linked` {
+					const run = begun("a", n, v, level)
+					replaced(other)
+					assert run() == says("a", n, v)
+					assert links().length == 0
+					// and again, the image now another's, and linked before, replaced once more
+					replaced(other)
+					assert run() == says("a", n, v)
+					assert begun("b", n, v, level)() == says("b", n, v)
+					assert begun("a", n, v, level)() == says("a", n, v)
+				}
+				test `at ${level} to ${n} of ${v}, by ${other == first} as a unit is compiled` {
+					let times = 0
+					const run = begun("a", n + 10, v + 10, level)
+					onUnit = (x, _) => {
+						times++
+						replaced(if (times % 2 == 0) first else second)
+					}
+					try {
+						assert run() == says("a", n + 10, v + 10)
+					} finally {
+						onUnit = null
+					}
+					assert times > 0 && links().length == 0
+					assert begun("a", n, v, level)() == says("a", n, v)
+				}
+			}
+		}
+	}
+}
+
+test "a program runs as built though the image is removed as it is built" {
+	anew()
+	assert begun("a", 1, 1)() == says("a", 1, 1)
+	const run = begun("a", 1, 1)
+	remove(imagePath())
+	assert run() == says("a", 1, 1)
+	remove(imagePath())
+	assert run() == says("a", 1, 1) && exists(imagePath()) && links().length == 0
+}
+
+test "programs lowered of one image and linked in turns each run as built" {
+	anew()
+	assert begun("a", 0, 0)() == says("a", 0, 0) && begun("b", 0, 0)() == says("b", 0, 0)
+	for (const i of 1 ... 3) {
+		const [a, b, c] = [begun("a", i, i / 2), begun("b", i / 2, i), begun("c", 7, i)]
+		assert b() == says("b", i / 2, i)
+		assert a() == says("a", i, i / 2)
+		assert c() == says("c", 7, i)
+		assert a() == says("a", i, i / 2) && b() == says("b", i / 2, i) // linked before
+		assert links().length == 0
+	}
+	// Lowered of an image that held it whole, whose modules another then replaced, its source as it was again.
+	for (const [n, v] of [[1, 0], [0, 1], [1, 1]]) {
+		begun("a", 0, 0)()
+		const a = begun("a", 0, 0)
+		assert begun("a", n, v)() == says("a", n, v)
+		begun("a", 0, 0) // lowered, not linked
+		assert a() == says("a", 0, 0)
+		const a2 = begun("a", 0, 0)
+		assert begun("a", n, v)() == says("a", n, v)
+		assert begun("b", n, v)() == says("b", n, v)
+		written("a", 0, 0)
+		assert a2() == says("a", 0, 0) && links().length == 0
+	}
+}
+
+test "a build writes the image in place only if no other has it, by a link or a lock" {
+	const file = () => stat(imagePath()).ino
+	anew()
+	assert begun("a", 1, 1)() == says("a", 1, 1)
+	const first = file()
+	assert begun("a", 2, 1)() == says("a", 2, 1)
+	assert (file() == first) == (os != "macos") // whose kernel kills who maps a signed file changed in place
+	const before = open(imagePath())
+	const bytes = hash(before.map())
+	before.close()
+	// a link to it, as a run about to start has
+	const own = `${imagePath()}.0.1.run`
+	if (exists(own)) {
+		remove(own) // a run's of this test that failed
+	}
+	assert process.run(["ln", imagePath(), own]) == 0
+	assert begun("a", 3, 1)() == says("a", 3, 1)
+	assert file() != stat(own).ino && hash(mapFile(own)) == bytes
+	remove(own)
+	// a build reading it, or a program running
+	const reader = open(imagePath())
+	reader.lock(true, true)
+	const second = file()
+	const held = hash(reader.map())
+	assert begun("a", 4, 1)() == says("a", 4, 1)
+	assert file() != second && hash(reader.map()) == held
+	reader.close()
+	// one lowered and not yet linked, whose modules' code is read of it
+	const b = begun("b", 1, 1)
+	const probe = open(imagePath(), "r+")
+	assert !probe.lock(false, false)
+	probe.close()
+	assert b() == says("b", 1, 1)
+	const free = open(imagePath(), "r+")
+	assert free.lock(false, false) // let go once linked
+	free.close()
+}
+
+test "a program runs as built though the first image is another build's, begun at once with it" {
+	anew()
+	assert begun("a", 1, 1)() == says("a", 1, 1)
+	const first = kept("first")
+	for (const n of 1 ... 3) {
+		test `${n} begun with no image, linked in turns` {
+			anew()
+			const runs = ["a", "b", "c"].slice(0, n).map(x => [x, begun(x, n, 2)] as [string, () => string])
+			for (const [x, run] of runs) {
+				assert run() == says(x, n, 2) && links().length == 0
+			}
+			for (const [x, run] of runs) {
+				assert run() == says(x, n, 2) && links().length == 0
+			}
+		}
+		test `another's there as unit ${n} is compiled, and maybe gone again` {
+			for (const gone of [false, true]) {
+				anew()
+				let i = 0
+				const run = begun("b", n, 3)
+				onUnit = (x, _) => {
+					i++
+					if (i == n) {
+						replaced(first)
+					} else if (gone && i == n + 1) {
+						remove(imagePath())
+					}
+				}
+				try {
+					assert run() == says("b", n, 3)
+				} finally {
+					onUnit = null
+				}
+				assert i > n && links().length == 0
+				assert begun("a", n, 3)() == says("a", n, 3)
+			}
+		}
+	}
+}
+
+/// How many units building home's program name of n and v compiles.
+function compiles(name: string, n: i32, v: i32): i32 {
+	let units = 0
+	const run = begun(name, n, v)
+	onUnit = (x, _) => { units++ }
+	try {
+		assert run() == says(name, n, v)
+	} finally {
+		onUnit = null
+	}
+	return units
+}
+
+/// How much code the image at path has, as it says.
+function worth(path: string): u64 { return codeOf(new Bytes(mapFile(path)), format.headers) }
+
+test "of builds at once the one whose image has the most code leaves it, and each runs its own" {
+	const big = ["b", "c"] // the image keeps no more than a few versions
+	anew()
+	assert begun("a", 1, 1)() == says("a", 1, 1)
+	const little = kept("little")
+	for (const x of big) {
+		assert begun(x, 1, 1)() == says(x, 1, 1)
+	}
+	const much = kept("much")
+	assert worth(little) > 0 && worth(much) > worth(little)
+	replaced(little)
+	for (const n of 10 ... 25) { // more of the same is worth no more, but for the versions kept
+		assert begun("a", n, 1)() == says("a", n, 1)
+	}
+	assert worth(imagePath()) < worth(much)
+	const id = (path: string): u64 => hash(mapFile(path))
+
+	test "a small one that ends last" {
+		replaced(little)
+		const run = begun("a", 2, 2)
+		replaced(much)
+		assert run() == says("a", 2, 2) && id(imagePath()) == id(much) && links().length == 0
+		assert run() == says("a", 2, 2) // though the image never had it
+		for (const x of big) {
+			assert compiles(x, 1, 1) == 0
+		}
+	}
+	test "small ones in turn, and one begun with no image" {
+		for (const from of [little, "", little]) {
+			anew()
+			if (from != "") {
+				replaced(from)
+			}
+			const run = begun("a", 3, 2)
+			replaced(much)
+			assert run() == says("a", 3, 2) && links().length == 0
+			assert (id(imagePath()) == id(much)) == (from != "") // lowered of none, it adds to the other's
+			for (const x of big) {
+				assert compiles(x, 1, 1) == 0
+			}
+		}
+	}
+	test "a big one that ends last" {
+		replaced(much)
+		const run = begun("a", 4, 2)
+		replaced(little)
+		assert run() == says("a", 4, 2) && links().length == 0
+		for (const x of [...big, "a"]) {
+			assert compiles(x, if (x == "a") 4 else 1, if (x == "a") 2 else 1) == 0
+		}
+	}
+	test "a small one after the big one, not at once with it, adds to its image" {
+		replaced(much)
+		assert begun("a", 5, 2)() == says("a", 5, 2)
+		assert compiles("a", 5, 2) == 0 && compiles("b", 1, 1) == 0
+	}
+}
+
+test "what reconcile compiled goes into the image there by then, which another build may have replaced" {
+	const image = () => { // of a, its last build of a module unchanged
+		assert begun("a", 1, 1, "")() == says("a", 1, 1)
+		assert begun("a", 2, 1, "")() == says("a", 2, 1)
+	}
+	anew()
+	image()
+	const first = kept("first")
+	assert begun("b", 2, 1)() == says("b", 2, 1)
+	const second = kept("second")
+	for (const [other, x] of [[first, "a"], [second, "a"], [second, "b"]]) {
+		anew()
+		image()
+		assert reconciling != null
+		let i = 0
+		onUnit = (x, _) => {
+			i++
+			replaced(other)
+		}
+		try {
+			reconciled()
+		} finally {
+			onUnit = null
+		}
+		assert i > 0 && links().length == 0
+		assert begun(x, 2, 1)() == says(x, 2, 1)
+		assert begun(x, 3, 4)() == says(x, 3, 4)
+	}
+}
+
+test "a program is written as LLVM gets it where the image may only be read" {
+	anew()
+	written("a", 1, 1)
+	const bober = `${fromCString(getcwd(0, 0))}/build/bober` // which runs the tests
+	const at = `${home()}/only`
+	mkdirAll(`${at}/build`)
+	process.run(["chmod", "-R", "u+w", at]) // as a run of this that failed left it
+	writeFile(`${at}/bober.pkg`, `{ "name": "@test/only" }\n`)
+	writeFile(`${at}/a.bob`, "function main() { print(1) }\n")
+	const run = (args: string) => process.run(["sh", "-c", `cd ${at} && exec ${bober} ${args}`], `${home()}/out`)
+	assert run("run -O1 a.bob") == 0 && readFile(`${home()}/out`) == "1\n"
+	assert process.run(["chmod", "-R", "a-w", `${at}/build`]) == 0
+	try {
+		assert run("build -emit-llvm -o ../ir a.bob") == 0
+	} finally {
+		process.run(["chmod", "-R", "u+w", `${at}/build`])
+	}
+	assert links().length == 0
+}
+
+test "programs of one name for WebAssembly or JavaScript are files of their own" {
+	const was = dir
+	mkdirAll(home())
+	for (const js of [false, true]) {
+		for (const tests of [false, true]) {
+			const f = new Compile()
+			f.js = js
+			f.wasm = !js
+			dir = `${home()}/build`
+			try {
+				// one given a path of its own is written as it is there, whatever that is
+				const [real, link] = [`${home()}/given-${js}-${tests}`, `${home()}/link-${js}-${tests}`]
+				writeFile(real, "old")
+				process.run(["ln", "-sf", base(real), link])
+				writeFile(`${home()}/one.bob`, "function main() { print(\"given\") }\ntest \"given\" { print(\"given\") }\n")
+				toTarget(`${home()}/one.bob`, tests, f, link)
+				assert readLink(link) == base(real) && indexOf(readFile(real), "given") >= 0
+				assert glob(`${link}.*`).length == 0 && glob(`${real}.*`).length == 0
+				const runs = ["one", "two", "two/deep"].map(d => {
+					mkdirAll(`${home()}/${d}`)
+					writeFile(`${home()}/${d}/same.bob`, `function main() { print("${d}") }\ntest "of ${d}" { print("${d}") }\n`)
+					return [d, build(`${home()}/${d}/same.bob`, tests, f, "run")] as [string, string[]]
+				})
+				const files = runs.map(r => r[1][r[1].length - 1])
+				assert unique(files).length == 3
+				for (const [d, run] of runs) { // each after all are built
+					assert indexOf(readFile(run[run.length - 1]), d) >= 0
+				}
+				assert glob(`${home()}/build/same.*.${if (js) "mjs" else "wasm"}.*`).length == 0
+			} finally {
+				dir = was
+			}
+		}
+	}
+}
+
+test "compilers building into one image at once each run what they built" {
+	const at = `${home()}/race` // a package of its own, and so an image
+	mkdirAll(at)
+	writeFile(`${at}/bober.pkg`, `{ "name": "@test/race" }\n`)
+	const bober = `${fromCString(getcwd(0, 0))}/build/bober` // which runs the tests
+	const main = (w: i32, i: i32) => `import { HashMap } from "std/collections/hashmap"\n
+function main() { const m = new HashMap[i32, i32](); m.set(1, ${i}); print(\`${w} \${m.get(1)!}\`) }\n`
+	for (const i of 0 ... 5) {
+		const runs = [0, 1, 2, 3].map(w => {
+			writeFile(`${at}/w${w}.bob`, main(w, (i + w) / 2)) // half of them unchanged since the round before
+			return process.start(["sh", "-c", `cd ${at} && exec ${bober} run -O1 w${w}.bob`], `${at}/out${w}`)
+		})
+		for (const w of 0 ... 3) {
+			assert runs[w].wait() == 0
+			assert readFile(`${at}/out${w}`) == `${w} ${(i + w) / 2}\n`
+		}
+	}
+	// and with no image yet, which each may find another's then
+	for (const i of 0 ... 9) {
+		if (exists(`${at}/build`)) {
+			removeAll(`${at}/build`)
+		}
+		const runs = [0, 1, 2, 3].map(w => {
+			writeFile(`${at}/w${w}.bob`, `function main() { print("${w} ${i}") }\n`)
+			return process.start(["sh", "-c", `cd ${at} && exec ${bober} run -O1 w${w}.bob`], `${at}/out${w}`)
+		})
+		for (const w of 0 ... 3) {
+			assert runs[w].wait() == 0
+			assert readFile(`${at}/out${w}`) == `${w} ${i}\n`
+		}
+		assert glob(`${at}/build/image.so.*`).length == 0
+	}
 }

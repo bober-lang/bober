@@ -18,8 +18,8 @@ import { Reader, Writer } from "../std/encoding/binary"
 import { EncodeError, Keys, decode as decodeJson, encode, quoted } from "../std/encoding/json"
 import * as yaml from "../std/encoding/yaml"
 import * as optarg from "../std/encoding/optarg"
-import { appendFile, chmod, exists, found, glob, mapFile, mkdirAll, open, readDir, readFile, remove, removeAll, rename,
-	stat, writeFile } from "../std/fs"
+import { FileInfo, appendFile, chmod, exists, found, glob, mapFile, mkdirAll, open, readDir, readFile, remove, removeAll,
+	rename, stat, writeFile } from "../std/fs"
 import { base, dir as parent, isAbs, join, rel } from "../std/fs/path"
 import { HashMap } from "../std/collections/hashmap"
 import { max, min } from "../std/math"
@@ -31,7 +31,7 @@ import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
 import { LinkKind, arch, chosen, cross, host, place as placed, platformAt, platformOf, sysroot, target, targetName,
 	targets, triple, inSysroot } from "./target"
-import { chr, codePoint, lower as lowercase, parseInt, replace, split, trim, unquoted, utf8 } from "../std/string"
+import { chr, codePoint, formatInt, lower as lowercase, parseInt, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import { Bodies, Reached, abi, header, locations, namesC, readFacts, readUnit, sigMarks, signatures, write, writeFacts,
@@ -61,7 +61,7 @@ import { defines as elfDefines, elf, hide as elfHide } from "./link/elf"
 import { defines, hide, macho, named } from "./link/macho"
 import { x64 } from "./link/x64"
 import { Bytes, le, store, u } from "./link/bytes"
-import { stamp, stamped, storer } from "./link/keep"
+import { code as codeOf, stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
 import { Const, Global, Kept, Object, Section, Sink, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
@@ -80,14 +80,12 @@ import { notice, update, version } from "./update"
 import { wasm } from "./wasm"
 import * as process from "../std/process"
 // expect-lint: nondeterministic
-import { kill } from "signal.h"
-// expect-lint: nondeterministic
 import { atoi, free, realpath, setenv, unsetenv } from "stdlib.h"
 // expect-lint: nondeterministic
 import { PRIO_PROCESS, setpriority } from "sys/resource.h"
 import { bober_jobs, bober_reserve } from "./rt.h"
 // expect-lint: nondeterministic
-import { chdir, execvp, getcwd, getpid, isatty, link as hardLink, unlink } from "unistd.h"
+import { chdir, execvp, getcwd, getpgid, getpid, isatty, link as hardLink, unlink } from "unistd.h"
 import { args } from "../std/process"
 
 /// What a command line gives bober, spelled as a C compiler's: these options anywhere on it, a command's after the
@@ -756,7 +754,7 @@ function command(c: Command): i32 {
 			} else if (f.release && c.emitLLVM) {
 				inspectProgram(main, given(c.o), f)
 			} else if (f.release) {
-				const exe = build(main, false, f, true)[0]
+				const exe = build(main, false, f, "run")[0]
 				if (c.o == "") {
 					print(exe)
 				} else {
@@ -774,7 +772,7 @@ function command(c: Command): i32 {
 			if (named) {
 				elsewhere(c.args[0], args())
 			}
-			const argv = build(if (named) mainOf() else source(c.args[0]), false, c.compile, true)
+			const argv = build(if (named) mainOf() else source(c.args[0]), false, c.compile, "run")
 			if (cross != "") {
 				print(argv[0])
 				return 0
@@ -796,7 +794,7 @@ function command(c: Command): i32 {
 			const f = new Compile()
 			f.release = true
 			deflation = 9
-			place(build(mainOf(), false, f, true)[0], to)
+			place(build(mainOf(), false, f, "run")[0], to)
 			return 0
 		}
 		case Check: if (c.args.length > 0 || here != null) {
@@ -860,8 +858,11 @@ function command(c: Command): i32 {
 			}
 			if (c.args.length > 0) {
 				c.compile.Og = true // the level a program is debugged at
-				// The image itself, not a pin, which the launcher removes, as lldb reads it by its path.
-				const argv = [...build(source(c.args[0]), false, c.compile, false), ...c.args.slice(1, c.args.length)]
+				// With -launch the image itself, as this process, whose a link would be, ends before the debugger starts.
+				const pin: Pin = if (c.launch) "none" else "dbg"
+				const command = build(source(c.args[0]), false, c.compile, pin)
+				const link = command[command.length - 2]
+				const argv = [...command, ...c.args.slice(1, c.args.length)]
 				unsetenv("BOBER_BUILD")
 				chdir(here ?? ".")
 				if (c.launch) {
@@ -875,7 +876,11 @@ function command(c: Command): i32 {
 					lldb.push(...["-o", o])
 				}
 				lldb.push(...["--", ...argv])
-				return bober_lldb(lldb.length, lldb)
+				try {
+					return bober_lldb(lldb.length, lldb)
+				} finally {
+					unlink(link)
+				}
 			}
 		case Gdbserver:
 			chdir(here ?? ".")
@@ -1297,10 +1302,10 @@ function together(mains: string[], f: Compile): Builder {
 		if (!commands.has(main)) {
 			const w = world(main)
 			const g = if (f.wasm || f.js || f.release) [main] else mains.filter(x => x == main || w.includes(normal(x)))
-			let c: Builder = x => build(x, true, f, true)
+			let c: Builder = x => build(x, true, f, "run")
 			if (g.length > 1) {
 				try {
-					c = programs(g, true, f, true)
+					c = programs(g, true, f, "run")
 				} catch (e: CompileError) {}
 			}
 			for (const x of g) {
@@ -1533,10 +1538,15 @@ function hasTests(path: string, names: TestNames): bool {
 /// release, each so by LLVM, optimized, and of the objects of these the executable build/bin/<name>, or with tests
 /// build/bin/<name>.test, is linked (executable). Returns the command that runs it, or its tests: the executable, or the
 /// launcher on the image's entry, named with the program's version, run by the C library's loader where it is the
-/// sysroot's, the image as image has it if pin. Throws the errors, or what failed, as a CompileError or IoError.
+/// sysroot's, the image by the link pin says. Throws the errors, or what failed, as a CompileError or IoError.
 export function build(main: string, tests: bool, f: Compile,
-	pin: bool): string[] throws CompileError | IoError | ParseError {
-	return if (f.wasm || f.js) toTarget(main, tests, f) else programs([main], tests, f, pin)(main)
+	pin: Pin): string[] throws CompileError | IoError | ParseError {
+	if (f.wasm || f.js) {
+		// of its path too, as another of its name may run at once
+		const at = `${product(main)}.${formatInt(hash(rooted(main)), 16)}${if (tests) ".test" else ""}`
+		return toTarget(main, tests, f, at + (if (f.js) ".mjs" else ".wasm"), true)
+	}
+	return programs([main], tests, f, pin)(main)
 }
 
 /// The last build's inputs and tests in declaration order, each its name and the hash of the code it runs
@@ -1594,11 +1604,13 @@ function streamSources(mains: string[]): HashMap[string, string] {
 /// where another build wrote it (done), and once it failed, what it threw. Should the image lack the unit of a module
 /// mono kept, as a build since changed it, another command's or of another of mains, or what mono decided differ from
 /// what kept modules' units name, all are compiled again, as the Unkept thrown says; the image linked anew if fresh.
-export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
+export function programs(mains: string[], tests: bool, f: Compile, pin: Pin,
 	stale: string[] = [], round = 0, fresh = false, sources: HashMap[string, string] | null = null):
 	Builder throws CompileError | IoError | ParseError {
 	const streams = sources ?? streamSources(mains)
 	const [p, hashed, streamed] = monomorphized(mains, tests, f, streams, stale, round)
+	const from = decoded
+	let first = true
 	let s = streamed
 	let anew = fresh
 	const ms = mains.map(m => p.module(normal(m)))
@@ -1619,8 +1631,12 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		}
 		let made: [string, u64] = ["", 0]
 		try {
-			made = image(p, ms, linking, pin || f.release, o, s, f, anew)
+			if (first && from != decoded) {
+				throw new Unkept("the image it was lowered of was let go", [], false)
+			}
+			made = image(p, ms, linking, if (f.release) "run" else pin, o, s, f, anew)
 			s = null // its code dropped as compiled
+			first = false
 			anew = false
 		} catch (e: Unkept | CompileError) {
 			// Of a world read in part, what mono found amiss has it read whole.
@@ -1638,7 +1654,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		const command = if (f.soname != "") [rooted(sharedLibrary(p, ms, linking()[0], at, main, f))]
 			else if (f.archive) [rooted(staticLibrary(p, ms, linking()[0], at, main))]
 			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests, f))]
-			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
+			else [...launchCommand(f.Og && pin != "run" && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
 		built = if (tests) inputs(p, p.module(normal(main))) else []
 		hashes = if (tests) hashed[mains.indexOf(main)] else []
@@ -1700,7 +1716,7 @@ function monomorphized(mains: string[], tests: bool, f: Compile, streams: HashMa
 			s.prepare(ms[0])
 			while (p.need == null && decoded != null) {
 				// those of the image not as mono now decides, and those of the program its image holds no unit of
-				const l = decoded![1]
+				const l = decoded!.linker
 				const more = program(p, ms).filter(m => p.modules[m].kept && !units[m])
 				for (const m of 0 ... p.modules.length - 1) {
 					if (p.modules[m].kept
@@ -1766,7 +1782,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 	if (decoded == null || none) {
 		return units
 	}
-	const l = decoded![1]
+	const l = decoded!.linker
 	const has = (name: string) => l.holds(key(name)).includes(name)
 	try {
 		// Of the modules of another version, the units held and the marks their decls define now.
@@ -1858,7 +1874,7 @@ function changed(p: Program): i32[] {
 	if (decoded == null || !p.modules.some(x => x.kept)) {
 		return []
 	}
-	const l = decoded![1]
+	const l = decoded!.linker
 	const held = l.holds(`bober.marks.${p.world}`)
 	if (held.includes(marksUnit(p))) {
 		return []
@@ -1939,7 +1955,7 @@ function copiesBy(l: Linker, units: string[], world: u64, by: string[]): Set[str
 function derived(p: Program): string[] {
 	const hs: u64[] = []
 	for (const ms of if (p.need == null) p.modules.map(x => x.marks)
-		else recordedPaths(decoded![1], p.world).map(path => unmarked(recorded(decoded![1], path, p.world)[2]))) {
+		else recordedPaths(decoded!.linker, p.world).map(path => unmarked(recorded(decoded!.linker, path, p.world)[2]))) {
 		hs.append(ms)
 	}
 	sort(hs)
@@ -1984,7 +2000,7 @@ function hasMark(marks: string, hs: u64[]): bool {
 /// record (recorded), so that what mono decided of all, which it did not decide again, is as it was; kept, whether its
 /// marks are of those.
 function same(p: Program, x: Module): bool {
-	const e = recorded(decoded![1], x.path, p.world)
+	const e = recorded(decoded!.linker, x.path, p.world)
 	if (e[0] != "" && x.kept) {
 		const was = unmarked(e[2])
 		return x.marks.every(h => was.includes(h))
@@ -2019,7 +2035,7 @@ function sought(p: Program, mains: i32[]): bool {
 			}
 			for (const m of todo) {
 				done.set(m, true)
-				const e = recorded(decoded![1], p.modules[m].path, p.world)
+				const e = recorded(decoded!.linker, p.modules[m].path, p.world)
 				if (e[0] == "") {
 					return false
 				}
@@ -2114,11 +2130,12 @@ function marksOf(p: Program): [u64[][], u64] {
 	return [defs.map(ds => unique(ds)), hash(sigs.join(" "))]
 }
 
-/// Compiles the program of main into file, by default build/bin/<name>.wasm, or .mjs if f.js, with tests
-/// build/bin/<name>.test.wasm or .mjs, monomorphized, of builtin/'s modules those of the target (targetSource), or in the
-/// package those of lib/wasm.bobc or lib/js.bobc; returns the command that runs it.
-function toTarget(main: string, tests: bool, f: Compile,
-	file = `${product(main, tests)}${if (f.js) ".mjs" else ".wasm"}`): string[] {
+/// Compiles the program of main into file, with tests one named *.test.wasm, or .mjs if f.js, monomorphized, of
+/// builtin/'s modules those of the target (targetSource), or in the package those of lib/wasm.bobc or lib/js.bobc. If
+/// own, a file this names, it is put there whole, as another build may be running it; else what is at file is written, a
+/// pipe or link too. Returns the command that runs it.
+export function toTarget(main: string, tests: bool, f: Compile, file: string,
+	own = false): string[] throws CompileError | IoError | ParseError {
 	bundleName = if (f.js) "js" else "wasm"
 	const p = lower([main], f.headers.I, [], targetSource(f.js))
 	const m = p.module(normal(main))
@@ -2128,7 +2145,7 @@ function toTarget(main: string, tests: bool, f: Compile,
 		mono(p, m)
 	} catch (e: CompileError) {
 		if (compares(p, main)) {
-			return toTarget(main, tests, f, file)
+			return toTarget(main, tests, f, file, own)
 		}
 		throw e
 	}
@@ -2138,12 +2155,16 @@ function toTarget(main: string, tests: bool, f: Compile,
 	}
 	mkdirAll(parent(file))
 	const host = rooted(join(root, if (packaged()) "lib/host.mjs" else "builtin/wasm/host.mjs"))
+	const tmp = if (own) `${file}.${getpid()}` else file
 	if (f.js) {
-		js(p, m, tests, file)
-		return ["node", host, rooted(file)]
+		js(p, m, tests, tmp)
+	} else {
+		wasm(p, m, tests, tmp)
 	}
-	wasm(p, m, tests, file)
-	return ["node", "--experimental-wasm-jspi", host, rooted(file)]
+	if (own) {
+		rename(tmp, file)
+	}
+	return ["node", ...(if (f.js) [] else ["--experimental-wasm-jspi"]), host, rooted(file)]
 }
 
 /// The source of the module at path for WebAssembly, or JavaScript if toJs: of builtin/'s, builtin/js/'s where it has
@@ -2209,7 +2230,7 @@ function first(wrong: string, options: [string, bool][]): string | null {
 function buildPackage(f: Compile) {
 	const mains = sources(".")
 	if (mains.length > 0) {
-		programs(mains, true, f, false)(mains[0])
+		programs(mains, true, f, "none")(mains[0])
 	}
 }
 
@@ -2261,7 +2282,7 @@ let comparing = new Set[u64]()
 function worldOf(w: u64, main: string): u64 {
 	const odd = w | 1
 	const had = comparing.has(odd)
-		|| decoded != null && decoded![1].holds(`${normal(main)}^${odd}^M`).length > 0
+		|| decoded != null && decoded!.linker.holds(`${normal(main)}^${odd}^M`).length > 0
 	return if (had) odd else odd - 1
 }
 
@@ -2283,7 +2304,7 @@ function compares(p: Program, main: string): bool {
 function partly(w: string[], mains: string[], world: u64): (lift: Lift) => string[] | null {
 	return lift => {
 		const hash = worldOf(world, mains[0])
-		const paths = if (decoded == null) [] else recordedPaths(decoded![1], hash)
+		const paths = if (decoded == null) [] else recordedPaths(decoded!.linker, hash)
 		const has = new Set[string](paths)
 		const ws = new Set[string](w.map(x => normal(x)))
 		if (ws.values().toArray().some(x => !has.has(x))) {
@@ -2292,7 +2313,7 @@ function partly(w: string[], mains: string[], world: u64): (lift: Lift) => strin
 		const fresh = paths.filter(x => {
 			const h = lift.heads.get(x)
 			return !lift.bundle.has(x)
-				&& (h == null || !startsWith(recorded(decoded![1], x, hash)[0], sourceVersion(h.source)))
+				&& (h == null || !startsWith(recorded(decoded!.linker, x, hash)[0], sourceVersion(h.source)))
 		})
 		if (fresh.some(x => endsWith(x, ".bob") && !ws.has(x) && !builtin(x))) {
 			return null
@@ -2310,7 +2331,7 @@ function within(lift: Lift): bool {
 	sigMarks(p)
 	const shape = shapes(p)
 	return p.modules.filter(x => x.source != 0 && !builtin(x.path)).every(x => {
-		const e = recorded(decoded![1], x.path, p.world)
+		const e = recorded(decoded!.linker, x.path, p.world)
 		return e[0] == "" || unmarked(e[2]).includes(shape[p.module(x.path)])
 	})
 }
@@ -2541,24 +2562,23 @@ function lowered(mains: string[], includes: string[], streams: HashMap[string, s
 		cmake(h)
 		cmaked.push(h)
 	}
-	const image = `${dir}/image.so`
-	// Mapped of one descriptor, lest another build replace it, and read shared while lowering, lest one write it in
-	// place, which it may once this is done: what is taken of it, copied, a module's bytecode once linked (Lift.module);
-	// the mapping, by relink only while the file has the same stamp.
-	const f = if (exists(image)) open(image) else null
-	f?.lock(true, true)
+	release()
+	const f = take(`${dir}/image.so`)
 	try {
-		const kept = if (f == null) null else new Bytes(f.map())
+		const kept = if (f == null) null else new Bytes(f.file.map())
 		const l = new Linker(machine, format, kept)
 		Bound.keep(l.sections("bober_bind"))
-		decoded = if (kept == null) null else [stamp(kept, format.headers), l, kept]
+		decoded = if (kept == null) null
+			else ({ held: f!, stamp: stamp(kept, format.headers), linker: l, bytes: kept })
 		mkdirAll(dir)
 		const read = (path: string) => streams.get(path) ?? readSource(path)
 		const digest = (path: string) => if (streams.has(path)) hash(streams.get(path)!) else hashed(path)
 		return hashing(`${dir}/hashes`,
 			() => lower(mains, includes, l.sections("bober_bc"), read, digest, pick, holds))
 	} finally {
-		f?.close()
+		if (f != null && decoded?.held != f) {
+			f.file.close()
+		}
 	}
 }
 
@@ -2580,9 +2600,121 @@ function linked(p: Program, ms: i32[], tests: bool, includes: string[]): [string
 		...(if (!tests) [] else if (packaged()) glob(join(root, "lib/net/*.o")) else network(shared))], lists]
 }
 
-/// Of build/image.so as lowered read it, the stamp, its linker and bytes; each store of it has a new random stamp, so
-/// a file of the same stamp is the one decoded, which relink then continues.
-let decoded: [u64, Linker, Bytes] | null = null
+/// A file that was the image when opened, which another build may replace since: what says which file it is, as its
+/// path does not. A build continues the one it lowered its program of, and runs that or the copy it made of it, whatever
+/// is at the path, as another may hold other versions of the modules this one found kept. Of builds at once the one
+/// whose copy has the most code leaves it as the image (surpassed), or the last linked anew, without what the others
+/// added, which is compiled again when built. Many builds hold one at once, locked shared; one writes it in place only
+/// if it has it alone: it has the only lock, and the image's path and its own link are the only names, as one with
+/// another a run is about to map.
+class Opened {
+	file: File
+	info: FileInfo
+	/// Whether it is open to write too, as in a directory only read it is not.
+	writable: bool
+
+	constructor(file: File, info: FileInfo, writable: bool) {
+		this.file = file
+		this.info = info
+		this.writable = writable
+	}
+
+	/// Whether path names it.
+	at(path: string): bool {
+		const i = found(path)
+		return i != null && i.ino == this.info.ino && i.dev == this.info.dev && i.born == this.info.born
+	}
+
+	/// Whether this build, which holds it by its link own, has it alone, then locked so; else it is locked shared.
+	alone(out: string, own: string): bool {
+		if (this.writable && exists(own) && this.file.lock(false, false) && this.at(out) && stat(own).nlink == 2) {
+			return true
+		}
+		this.file.lock(true, true) // which the link kept from being written meanwhile
+		return false
+	}
+}
+
+/// The image out, if there is one, locked shared, or if alone for this process alone, once it is no more replaced while
+/// opened and waiting for that.
+function take(out: string, alone = false): Opened | null {
+	while (true) {
+		const info = found(out)
+		if (info == null) {
+			return null
+		}
+		const f = openedAs(out, "r+") ?? openedAs(out, "r")
+		if (f == null) {
+			if (exists(out)) {
+				throw new CompileError(`cannot open ${out}`)
+			}
+			continue // removed since
+		}
+		const h = new Opened(f[0], info, f[1] == "r+")
+		h.file.lock(!alone, true)
+		if (h.at(out)) {
+			return h
+		}
+		h.file.close()
+	}
+}
+
+/// The file at path, opened so, and mode; null if it cannot be.
+function openedAs(path: string, mode: "r" | "r+"): [File, "r" | "r+"] | null {
+	try {
+		return [open(path, mode), mode]
+	} catch (e: IoError) {
+		return null
+	}
+}
+
+/// Whether the image out is another build's since this one took old, null if there was none, of this compiler, and has
+/// more code than this one's copy, which has size: that one is then left there, lest a small build at once with a big one
+/// have all of that compiled again.
+function surpassed(out: string, old: Opened | null, size: u64): bool {
+	if (old != null && old.at(out)) {
+		return false
+	}
+	const now = take(out)
+	if (now == null) {
+		return false
+	}
+	try {
+		const b = new Bytes(now.file.map())
+		return b.length > format.headers + 40 && storer(b, format.headers) == compilerId()
+			&& codeOf(b, format.headers) > size
+	} finally {
+		now.file.close()
+	}
+}
+
+/// What the image is linked by of this process's own, which the build of it is known by though another replaces it: a
+/// link a run's launcher removes; one a debugger, which reads the image by its path, has as long as this process lives;
+/// or none, the image's path.
+export type Pin = "run" | "dbg" | "none"
+
+let pins = 0 // made by ownLink
+
+/// The path of a link to the image, of this process's own, each its own, as runs of it may be starting at once.
+function ownLink(pin: Pin): string {
+	pins++
+	const own = `${dir}/image.so.${getpid()}.${pins}.${if (pin == "none") "run" else pin}`
+	unlink(own) // which a process of this ID left
+	return own
+}
+
+/// The image as lowered read it, held until relink has linked what was lowered of it, or lowered reads another, as the
+/// code of a module kept is read of it once asked for: its stamp, new and random each time it is stored, its linker and
+/// bytes.
+type Image = { held: Opened, stamp: u64, linker: Linker, bytes: Bytes }
+let decoded: Image | null = null
+
+/// Lets go of the image decoded, which nothing reads any more.
+function release() {
+	decoded?.held.file.close()
+	decoded = null
+}
+
 /// The Program relink last linked, the stamp of the image it left, and the program's version: a file of that stamp
 /// holds all of it, which linking it again only pins.
 let done: [Program, u64, u64] | null = null
@@ -2609,52 +2741,64 @@ let compiles = [0, 0]
 /// renamed, as a running program may have the old one mapped, or another build be reading it.
 /// Of p's modules, those of the program of mains are linked (program); another is held as its bytecode alone,
 /// `<path>^bc@<version>`, that no build checks it again.
-/// Returns its path, or if pin that of a link to it of this process's, which the launcher removes, by which what the
-/// process runs loads this build's image though another build replaces it; and the version of p's program, the hash of
-/// the names of what it is linked from, of a module its bytecode's, whichever backend compiled it.
-function image(p: Program, mains: i32[], linking: () => [string[], string[]], pin: bool, o: Options, s: Stream | null,
+/// Returns the path of this process's link to it that pin says, by which what the process runs loads this build's image
+/// though another build replaces it, or its own; and the version of p's program, the hash of the names of what it is
+/// linked from, of a module its bytecode's, whichever backend compiled it.
+function image(p: Program, mains: i32[], linking: () => [string[], string[]], pin: Pin, o: Options, s: Stream | null,
 	c: Compile, fresh = false): [string, u64] {
 	const out = `${dir}/image.so`
-	// What a process gone left, a copy <out>.<pid> or a pin <out>.<pid>.<n>.run, which keeps the image from being
+	// What a process gone left, a copy <out>.<pid> or a link <out>.<pid>.<n>.<pin>, which keeps the image from being
 	// written in place, is removed, unless another build was first; another name is of pid 0, kept.
 	for (const f of glob(`${out}.*`)) {
 		const pid = base(f).slice(base(out).length + 1, base(f).length)
-		if (kill(atoi(pid), 0) != 0) {
+		if (getpgid(atoi(pid)) < 0) { // no process, where kill fails for another user's too
 			unlink(f)
 		}
 	}
-	// The image continued, which is mapped and written of one descriptor, lest another build replace it in between:
-	// in place if this build has it alone, which no run maps or is about to, by a pin, nor another build reads, but where
+	// The image continued, which lowering holds if there was one: written in place if this build has it alone, but where
 	// the kernel kills who maps a signed file changed in place; else a copy, the image shared meanwhile.
-	const old = if (fresh || !exists(out)) null else open(out, "r+")
+	const own = ownLink(pin)
+	const old = if (fresh) null else decoded?.held ?? take(out)
+	if (old != null && hardLink(out, own) == 0 && !old.at(own)) {
+		unlink(own) // the image is another now
+	}
+	let made = ""
 	try {
-		const alone = !target.signed && old != null && old.lock(false, false) && glob(`${out}.*.run`).length == 0
-		if (old != null && !alone) {
-			old.lock(true, true)
-		}
-		return relink(p, mains, linking, pin, o, s, c, out, old, alone)
+		const alone = !target.signed && old != null && old.alone(out, own)
+		const [at, version] = relink(p, mains, linking, pin, o, s, c, out, own, old, alone, fresh)
+		made = at
+		return [at, version]
 	} finally {
-		old?.close()
+		if (made != own) {
+			unlink(own)
+		}
+		if (old != null && decoded?.held == old) {
+			old.file.lock(true, true)
+		} else {
+			old?.file.close()
+		}
 		reconcileLater()
 	}
 }
 
-/// The image out, which image links of old, the image continued if not null, written in place if alone.
-function relink(p: Program, mains: i32[], linking: () => [string[], string[]], pin: bool, o: Options, s: Stream | null,
-	c: Compile, out: string, old: File | null, alone: bool): [string, u64] {
-	const d = decoded
-	const mapped = new Bytes(if (old != null) old.map() else "")
-	let left = if (old != null) stamp(mapped, format.headers) else 0 as u64 // the stamp of the image as this leaves it
+/// The image out, which image links of old, the image continued if not null, that own is a link to if it still is at
+/// out, written in place if alone; own is then a link to what this leaves, which is at out too, unless another build's
+/// is by then that has more code (surpassed) and pin says own is what is run.
+function relink(p: Program, mains: i32[], linking: () => [string[], string[]], pin: Pin, o: Options, s: Stream | null,
+	c: Compile, out: string, own: string, old: Opened | null, alone: bool, fresh: bool): [string, u64] {
+	const d = if (old != null && decoded?.held == old) decoded else null
+	const kept = d?.bytes ?? new Bytes(if (old != null) old.file.map() else "")
+	let left = if (old != null) stamp(kept, format.headers) else 0 as u64 // the stamp of the image as this leaves it
+	// Not once another build replaced the image, a copy of old then written.
+	const linkable = if (pin == "none") old != null && old.at(out) else exists(own)
 	const tmp = `${out}.${getpid()}`
-	if (old != null && done != null && done![0] == p && done![1] == left) {
-		return [if (pin) pinned(out, tmp) else out, done![2]]
+	if (linkable && done != null && done![0] == p && done![1] == left) {
+		return [if (pin == "none") out else own, done![2]]
 	}
 	if (!c.release && s == null && p.modules.some(x => x.bc == "")) {
 		throw new Unkept("the program's code dropped as compiled", [], false) // by a relink of p linked anew
 	}
-	const unchanged = old != null && d != null && left == d[0]
-	const kept = if (unchanged) d![2] else mapped
-	const l = if (unchanged) d![1] else new Linker(machine, format, kept)
+	const l = d?.linker ?? new Linker(machine, format, kept)
 	// The image's objects by the path they are of (byHome), once evict or found looks.
 	let held: HashMap[string, string[]] | null = null
 	const of = (name: string) => {
@@ -2865,7 +3009,11 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 			l.add(cached(new Object(f, machine.arch), l.sink, "", "", r))
 		}
 	}
-	decoded = null
+	if (decoded?.held == old) {
+		decoded = null // which image lets go of, once written
+	} else {
+		release()
+	}
 	// The files linked, of the program now known, as an archive the continued image did not look in has it linked anew.
 	const [args, lists] = linking()
 	const [files, stubs] = if (c.release) [args, [] as string[]] else imageArgs(args)
@@ -3021,12 +3169,14 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 			l.export(entry(p, m, true))
 		}
 	}
-	const changed = l.changed()
+	const changed = l.changed() || !linkable
 	let at = out // where the image is written
+	let size: u64 = 0 // of its code
 	if (changed) {
 		lazy(l, archives)
 		try {
-			const w = written(l, kept, old, alone, out, tmp)
+			const w = written(l, kept, old?.file, alone, out, tmp)
+			size = l.size()
 			at = w[0]
 			left = w[1]
 		} catch (e: Stale) {
@@ -3036,8 +3186,13 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 			return image(p, mains, linking, pin, o, null, c, true)
 		}
 	}
-	const own = if (pin) pinned(at, tmp) else out
-	if (at != out) {
+	if (at != out && pin != "none" && !fresh && surpassed(out, old, size)) {
+		rename(tmp, own)
+	} else if (at != out) {
+		unlink(own)
+		if (hardLink(tmp, own) != 0 && pin != "none") {
+			throw new CompileError(`cannot create ${own}`)
+		}
 		rename(tmp, out)
 	}
 	const anew = if (fine) ms.filter(m => !p.modules[m].kept).length else made.length
@@ -3045,7 +3200,7 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]], p
 	compiles[1] += anew
 	sortBy(parts, (a, b) => a < b) // as a set, p's modules being in the order they were lowered in, another build's other
 	done = [p, left, hash(parts.join(" "))]
-	return [own, done![2]]
+	return [if (pin == "none") out else own, done![2]]
 }
 
 /// What reconcile is to compile, as the last build found modules unchanged that have a unit TPDE made (relink); and
@@ -3116,8 +3271,10 @@ export function reconcile(r: Reconcile) throws CompileError | IoError | ParseErr
 			}
 			xs.push(of)
 		}
+		release() // which swapAll waits for all to
 		swap(xs, r.archives, r.stubs, sink)
 	} finally {
+		release()
 		lock.close()
 	}
 }
@@ -3128,7 +3285,8 @@ function heldNow(): string[] {
 	try {
 		f.lock(true, true)
 		const kept = new Bytes(f.map())
-		return if (storer(kept, format.headers) != compilerId()) [] else new Linker(machine, format, kept).objects()
+		return if (storer(kept, format.headers) != compilerId()) [] else
+			new Linker(machine, format, kept).objects().map(o => o.copy())
 	} finally {
 		f.close()
 	}
@@ -3146,14 +3304,16 @@ function swap(xs: [string, Object][][], archives: string[], stubs: string[], sin
 	}
 }
 
-/// What swap does of xs together: by a copy, never in place, which would tear what a build reads of the image unlocked
-/// (keep, recorded), with the image locked alone, lest it replace a copy a build writes meanwhile.
+/// What swap does of xs together: by a copy, with the image locked alone, lest it replace a copy a build writes
+/// meanwhile.
 function swapAll(xs: [string, Object][][], archives: string[], stubs: string[], sink: Sink): bool {
 	const out = `${dir}/image.so`
-	const old = open(out)
+	const old = take(out, true)
+	if (old == null) {
+		return false
+	}
 	try {
-		old.lock(false, true)
-		const kept = new Bytes(old.map())
+		const kept = new Bytes(old.file.map())
 		if (storer(kept, format.headers) != compilerId()) {
 			return false
 		}
@@ -3177,11 +3337,15 @@ function swapAll(xs: [string, Object][][], archives: string[], stubs: string[], 
 			}
 		})
 		const tmp = `${out}.${getpid()}`
-		written(l, kept, old, false, out, tmp)
+		written(l, kept, old.file, false, out, tmp)
+		if (!old.at(out)) { // by a build that held an image of before this one
+			remove(tmp)
+			return swapAll(xs, archives, stubs, sink)
+		}
 		rename(tmp, out)
 		return true
 	} finally {
-		old.close()
+		old.file.close()
 	}
 }
 
@@ -3220,7 +3384,7 @@ function lazy(l: Linker, archives: string[]) {
 /// it, else to tmp. Returns where, and its stamp.
 function written(l: Linker, kept: Bytes, old: File | null, alone: bool, out: string, tmp: string): [string, u64] {
 	const linked = l.link()
-	stamped(linked.bytes, format.headers, compilerId())
+	stamped(linked.bytes, format.headers, compilerId(), l.size())
 	format.write(linked)
 	const continued = linked.bytes == kept
 	if (linked.bytes.length >= 1 << 31) { // with what the format added after the regions
@@ -3244,22 +3408,6 @@ function written(l: Linker, kept: Bytes, old: File | null, alone: bool, out: str
 function home(name: string): string {
 	const at = indexOf(name, "^")
 	return name.slice(0, if (at >= 0) at else lastIndexOf(name, "@"))
-}
-
-let pins = 0 // made by pinned
-
-/// A link to the image at, tmp.<n>.run, a run's own, which the launcher removes, each of this process its own, as runs
-/// of it may be starting at once.
-function pinned(at: string, tmp: string): string {
-	pins++
-	const own = `${tmp}.${pins}.run`
-	if (exists(own)) {
-		remove(own) // which a process of this ID left, whose launcher never ran
-	}
-	if (hardLink(at, own) != 0) {
-		throw new CompileError(`cannot create ${own}`)
-	}
-	return own
 }
 
 /// What emitting p's program of the modules ms whole, a release build's, learns, each made and dropped once for it;

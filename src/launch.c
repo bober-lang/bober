@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
 	if (run && !strcmp(run, ".run")) {
 		remove(argv[1]);
 #ifdef __APPLE__
-		// Not over ssh, whose programs no terminal's setting is for, nor of dbg, whose image is no link.
+		// Not over ssh, whose programs no terminal's setting is for, nor of dbg, whose link is no run's.
 		if (image && ms > 500 && seen && !getenv("SSH_CONNECTION")) explain(at, ms);
 #endif
 	}
