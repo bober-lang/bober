@@ -172,9 +172,10 @@ static pthread_key_t ours;             // set on a thread with a heap; read on a
 /// Has a fault do what it did before bober_start, by default ending the process once the handler returned.
 static void pass(int sig, siginfo_t *info, void *c) {
   struct sigaction *to = &before[sig == SIGBUS];
-  if (to->sa_flags & SA_SIGINFO) to->sa_sigaction(sig, info, c);
-  else if (to->sa_handler != SIG_DFL && to->sa_handler != SIG_IGN) to->sa_handler(sig);
-  else signal(sig, SIG_DFL), raise(sig);
+  // The flags alone do not tell: macOS keeps SA_SIGINFO past an exec, which resets the handler, as bober runs programs.
+  if (to->sa_handler == SIG_DFL || to->sa_handler == SIG_IGN) signal(sig, SIG_DFL), raise(sig);
+  else if (to->sa_flags & SA_SIGINFO) to->sa_sigaction(sig, info, c);
+  else to->sa_handler(sig);
 }
 
 /// Ends the process as the crash would have, once telling of it takes too long: on whichever thread the alarm came to.
