@@ -157,6 +157,8 @@ class Backend @optarg.Cc {
 	mllvm: string[] @optarg.Verbose @optarg.Value["<option>"] = []
 	/// set an optimizer limit:
 	tune: string[] @optarg.Verbose @optarg.Value["<key=n>"] = [] // the last, as usage lists Tune's after it
+	/// What a release build makes: "" for a program, else a shared library, the name it gives itself.
+	soname: string @optarg.Skip = ""
 	/// The constants -tune sets.
 	tuned: Tune @optarg.Skip = new Tune()
 }
@@ -242,6 +244,8 @@ class Output @optarg.Cc {
 	o: string @optarg.Value["<file>"] = ""
 	/// write LLVM IR; with -release, of the whole program, optimized, into directory -o
 	emitLLVM: bool @optarg.Name["emit-llvm"] @optarg.Verbose = false // without -release, of the file, as LLVM gets it
+	/// with -release, build a shared library of the program's @C functions
+	shared: bool = false
 }
 
 /// Build's options as help orders them, as RunHelp.
@@ -589,6 +593,9 @@ function start(argv: string[]): i32 {
 		complain(usage(null, false))
 		return 2
 	}
+	if (c instanceof Build && c.shared) {
+		c.compile.soname = if (c.o == "") "." else base(c.o) // "." for the program's, not known yet
+	}
 	const ignores = if (c instanceof Builds) ignored(c) else null
 	if (ignores != null) {
 		misused(c, ignores)
@@ -605,6 +612,7 @@ function start(argv: string[]): i32 {
 		return 2
 	}
 	const outer = c instanceof CompileUnit || c instanceof CompileSysroot
+	const shared = c instanceof Build && c.shared
 	const libc = sysrootOf(c) // else that of the bober that runs this one, if any
 	let at = if (libc == "") chosen else real(given(libc))
 	if (at != "" && platformAt(on, at) == null || at == "" && libc != "") {
@@ -612,6 +620,11 @@ function start(argv: string[]): i32 {
 			} can be built with, as its headers or its start files are missing${
 			if (p.format == "elf") "; the package libc6-dev brings them on Debian and Ubuntu, for example, and musl-dev and linux-headers on Alpine"
 				else ""}`)
+		return 2
+	}
+	if (shared && at == "" && p.format == "elf") {
+		complain("bober: a shared library runs on the C library of the program that loads it, which `-sysroot` names, "
+			+ "for example `-sysroot /` for this system's")
 		return 2
 	}
 	// Those of wanted, if another's, or for the sysroot, in a package (src/sysroot.bob); not for compile-unit, whose unit
@@ -1613,7 +1626,8 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 			throw e
 		}
 		const [at, version] = made
-		const command = if (f.release && target.library) [rooted(library(p, ms, linking()[0], at, main))]
+		const command = if (f.soname != "") [rooted(sharedLibrary(p, ms, linking()[0], at, main, f))]
+			else if (f.release && target.library) [rooted(library(p, ms, linking()[0], at, main))]
 			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests, f.Os))]
 			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
@@ -2144,6 +2158,7 @@ export function ignored(c: Builds): string | null {
 	const f = c.compile
 	const build = c instanceof Build
 	const ir = c instanceof Build && c.emitLLVM
+	const shared = c instanceof Build && c.shared
 	const defaultO1 = !(c instanceof Dbg) && new Compile().O1
 	const levels: [string, bool][] = [["-O1", f.O1 != defaultO1], ["-O2", f.O2], ["-Og", f.Og]]
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
@@ -2154,18 +2169,19 @@ export function ignored(c: Builds): string | null {
 	}
 	if (c instanceof Build && c.args.length == 0 && !f.release && !f.wasm && !f.js) {
 		return first("needs a file to build", [["-emit-llvm", ir]])
-			?? first("needs `-release`", [["-o", c.o != ""], ["-Os", f.Os], ["-baseline", f.baseline]])
+			?? first("needs `-release`", [["-o", c.o != ""], ["-shared", c.shared], ["-Os", f.Os], ["-baseline", f.baseline]])
 	}
 	if (f.wasm || f.js) {
 		return first(`cannot be used with \`${if (f.js) "-js" else "-wasm"}\``,
 			[["-wasm", f.js && f.wasm], ["-sysroot", f.headers.sysroot != ""], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
-				["-emit-llvm", ir], ...levels, mllvm])
+				["-emit-llvm", ir], ["-shared", shared], ...levels, mllvm])
 	}
 	const llvm = f.release || ir || !build || f.O2
 	const emits = if (build) "needs `-release` or `-emit-llvm`" else "needs `-release`"
 	return first(`cannot be used with \`${if (f.release) "-release" else "bober build"}\``,
 			if (f.release || ir) levels else if (build) [levels[0], levels[2]] else [])
-		?? first("needs `-release`", [["-Os", f.Os && !f.release]])
+		?? first("needs `-release`", [["-Os", f.Os && !f.release], ["-shared", shared && !f.release]])
+		?? first("cannot be used with `-emit-llvm`", [["-shared", shared && ir]])
 		?? first(emits, [["-baseline", f.baseline && !f.release && !(build && llvm)], ["-mllvm", mllvm[1] && !llvm]])
 }
 
@@ -3551,30 +3567,47 @@ function executable(p: Program, mains: i32[], links: string[], at: string, main:
 	const own = `${dir}/obj/${base(exe)}` // its objects', which another program's have no part of
 	mkdirAll(parent(exe))
 	mkdirAll(own)
-	const objects = [`${own}/main.o`]
-	starter(p, p.module(normal(main)), tests, shown(exe)).emit(objects[0], false)
-	const l = new Linker(machine, format, new Bytes(mapFile(at)))
-	for (const m of program(p, mains)) {
-		objects.push(`${own}/${m}.o`)
-		save(objects[objects.length - 1], l.sections("bober_obj", `${p.modules[m].path}^R`)[0])
-	}
-	remove(at)
-	ld([...objects, ...links], exe, if (small) "small" else "static")
+	starter(p, p.module(normal(main)), tests, shown(exe)).emit(`${own}/main.o`, false)
+	ld([`${own}/main.o`, ...taken(p, mains, at, own), ...links], exe, if (small) "small" else "static")
 	return exe
 }
 
-/// The static library of main, a release build's for a platform whose apps own main, build/<target>/bin/<name>.a, of the
-/// program of mains of p: of the object file that the image at, removed once read, holds of each of its modules, as
-/// executable links, of the objects of what links links and the members of its archives, and of an object of bober_init
-/// (src/rt.h), which calls main's entry, which returns once main did, and ends the call into Bober it began.
-function library(p: Program, mains: i32[], links: string[], at: string, main: string): string {
-	const flag = links.find(l => !endsWith(l, ".a") && !endsWith(l, ".o"))
-	if (flag != null) {
-		throw new CompileError(`${main}: a library for ${target.name} cannot link with ${flag} yet`)
-	}
-	const out = `${product(main)}.a`
+/// The object files of the modules of p's program of mains, which the image at holds, removed once read, put in own.
+function taken(p: Program, mains: i32[], at: string, own: string): string[] {
+	const l = new Linker(machine, format, new Bytes(mapFile(at)))
+	const objects = program(p, mains).map(m => {
+		const file = `${own}/${m}.o`
+		save(file, l.sections("bober_obj", `${p.modules[m].path}^R`)[0])
+		return file
+	})
+	remove(at)
+	return objects
+}
+
+/// The shared library of main, a release build's, build/bin/lib<name>.so, or .dylib: linked as executable links, of
+/// bober_init (initializer) in place of a C main. It exports the functions tagged @C, bober_init and those of the host
+/// loop (src/rt.h) alone: another library of Bober the process loads has a run time of its own, whose names are the same.
+function sharedLibrary(p: Program, mains: i32[], links: string[], at: string, main: string, f: Compile): string {
+	const file = `lib${name(main)}.${if (target.format == "macho") "dylib" else "so"}`
+	const out = `${dir}/bin/${file}`
+	const own = `${dir}/obj/${file}`
 	mkdirAll(parent(out))
-	const b = new LLVM(shown(out))
+	mkdirAll(own)
+	initializer(p, main, `${own}/init.o`, shown(out))
+	const names = ["bober_init", "bober_host_open", "bober_host_timeout", "bober_host_step", "bober_host_close"]
+	for (const m of program(p, mains)) {
+		names.push(...p.modules[m].decls.map(d => p.cName(d)).filter(n => n != ""))
+	}
+	save(`${own}/exports`, target.exports(names))
+	ld([`${own}/init.o`, ...taken(p, mains, at, own), ...links,
+		...target.exporting(if (f.soname == ".") file else f.soname, `${own}/exports`)], out, "shared")
+	return out
+}
+
+/// Writes the object file, of the module named, of bober_init (src/rt.h), which calls main's entry, which returns once
+/// main did, and ends the call into Bober it began.
+function initializer(p: Program, main: string, file: string, named: string) {
+	const b = new LLVM(named)
 	const f = b.function("bober_init", b.fn(b.int(32), [b.int(32), b.ptr()]), false)
 	b.at(b.block(f))
 	const start = b.fn(b.int(32), [b.int(32), b.ptr(), b.int(32)])
@@ -3583,7 +3616,20 @@ function library(p: Program, mains: i32[], links: string[], at: string, main: st
 	const end = b.fn(b.void(), [b.ptr()])
 	b.call(end, b.function("bober_call_out", end, false), [b.constZero(b.ptr())])
 	b.ret(status)
-	b.emit(`${out}.init.o`, false)
+	b.emit(file, false)
+}
+
+/// The static library of main, a release build's for a platform whose apps own main, build/<target>/bin/<name>.a, of the
+/// program of mains of p: of the object file that the image at, removed once read, holds of each of its modules, as
+/// executable links, of the objects of what links links and the members of its archives, and of bober_init (initializer).
+function library(p: Program, mains: i32[], links: string[], at: string, main: string): string {
+	const flag = links.find(l => !endsWith(l, ".a") && !endsWith(l, ".o"))
+	if (flag != null) {
+		throw new CompileError(`${main}: a library for ${target.name} cannot link with ${flag} yet`)
+	}
+	const out = `${product(main)}.a`
+	mkdirAll(parent(out))
+	initializer(p, main, `${out}.init.o`, shown(out))
 	const objects: [string, string][] = [["init.o", mapFile(`${out}.init.o`)]]
 	remove(`${out}.init.o`)
 	const l = new Linker(machine, format, new Bytes(mapFile(at)))
