@@ -1,6 +1,6 @@
 // Starts bober lsp in the workspace's root, where its paths are relative to: the bober the bober.path setting names,
-// relative to the root, else the workspace's build/bober if there is one, as in the bober repo (rebuild it with
-// build/bober run -release src/bober.bob help after editing the compiler), else the bober on the PATH. Reload the window
+// relative to the root, else the workspace's build/bin/bober if there is one, as in the bober repo (rebuild it with
+// build/bin/bober run -release src/bober.bob help after editing the compiler), else the bober on the PATH. Reload the window
 // after changing either. Debugs a program by that bober too: bober dbg -launch builds it and says how lldb-dap launches
 // it, which bober dbg -dap serves.
 const { execFile } = require("child_process")
@@ -19,8 +19,8 @@ exports.activate = () => {
 	const root = folder.uri.fsPath
 	const set = workspace.getConfiguration("bober", folder).get("path")
 	const path = (process.env.PATH ?? "").split(delimiter).filter(d => d != "").map(d => join(d, "bober"))
-	const bober = (set ? [resolve(root, set)] : [join(root, "build/bober"), ...path]).find(f => existsSync(f))
-	const tried = set ? `${resolve(root, set)}, which bober.path names` : `${join(root, "build/bober")} or bober on the PATH`
+	const bober = (set ? [resolve(root, set)] : [join(root, "build/bin/bober"), ...path]).find(f => existsSync(f))
+	const tried = set ? `${resolve(root, set)}, which bober.path names` : `${join(root, "build/bin/bober")} or bober on the PATH`
 	if (!bober) {
 		window.showErrorMessage(`bober: no language server, as there is no ${tried}`)
 		return

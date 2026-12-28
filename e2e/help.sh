@@ -42,7 +42,7 @@ bad version now
 # build -release builds what run -release runs, a file or the package's main.bob; without it, build makes no program.
 unset CI
 exe=$("$bober" build -release main.bob)
-cmp "$exe" build/main
+cmp "$exe" build/bin/main
 "$exe" one two
 "$bober" build -release -o out/tool main.bob
 out/tool three

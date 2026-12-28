@@ -1,9 +1,9 @@
 #!/bin/sh
 # e2e/run.sh [bober [name]]: runs each scenario e2e/<name>.sh, or the one named, by $bober, the bober given, else
-# build/bober, in a directory of its own outside any package; it passes if what it prints, then "exit <status>", is
+# build/bin/bober, in a directory of its own outside any package; it passes if what it prints, then "exit <status>", is
 # e2e/<name>.out, which UPDATE=1 writes instead. A scenario exiting 77 is skipped; the directory of one that failed is
 # kept, its output beside it.
-bober=$(cd "$(dirname "${1:-build/bober}")" && pwd)/$(basename "${1:-build/bober}")
+bober=$(cd "$(dirname "${1:-build/bin/bober}")" && pwd)/$(basename "${1:-build/bin/bober}")
 e2e=$(cd "$(dirname "$0")" && pwd)
 export bober LC_ALL=C # LC_ALL lest the locale order a glob
 unset CI GITHUB_STEP_SUMMARY # lest CI's level, -j and step summary apply to the scenarios' bober

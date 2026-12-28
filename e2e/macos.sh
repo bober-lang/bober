@@ -15,6 +15,6 @@ codesign -v build/image.so
 # A release program's unwind table has one entry an address: a module without code adds none that hides the next one's
 # first function from the collector and exceptions.
 "$bober" run -release main.bob
-objdump --macho --unwind-info build/main > unwind
+objdump --macho --unwind-info build/bin/main > unwind
 grep -o 'function offset=.*, encoding' unwind > entries
 [ -s entries ] && sort entries | uniq -d

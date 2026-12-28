@@ -2,7 +2,7 @@
 
 Each program exists twice, as `<name>.bob` and `go/<name>/main.go`, doing the same work and printing the same checksum.
 
-    build/bober run -release bench/<name>.bob
+    build/bin/bober run -release bench/<name>.bob
     (cd bench/go && go build -o ../../build/go-<name> ./<name>) && build/go-<name>
 
 `httpd` is a server; load it with `build/go-load -addr http://127.0.0.1:<port> -mode ping|orders -c 32 -d 5s`.
@@ -37,6 +37,6 @@ The run time has USDT probes `bober:gc_start`, of the bytes allocated since the 
 those still live after it; the time between them is the pause. Each build moves them, so register them after it, as
 root; the rest runs as a user if `kernel.perf_event_paranoid` is -1 and /sys/kernel/tracing is readable.
 
-    sudo perf probe -q -d 'sdt_bober:*'; sudo perf probe -q -x build/<name> 'sdt_bober:*'
-    perf stat -e 'sdt_bober:*' build/<name>
-    perf record -e 'sdt_bober:*' build/<name> && perf script
+    sudo perf probe -q -d 'sdt_bober:*'; sudo perf probe -q -x build/bin/<name> 'sdt_bober:*'
+    perf stat -e 'sdt_bober:*' build/bin/<name>
+    perf record -e 'sdt_bober:*' build/bin/<name> && perf script

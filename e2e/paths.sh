@@ -49,10 +49,10 @@ import { value as two } from "@test/lib2/lib"
 function main() { print(one() + two()) }
 X
 (cd app && "$bober" run -release deps.bob)
-for file in private-build/main private-build/file private-build/deps main.mjs main.wasm; do
+for file in private-build/bin/main private-build/bin/file private-build/bin/deps main.mjs main.wasm; do
 	if grep -aFq -e "$project/" -e "$root/" -e "$checkout/" "$file"; then
 		echo "private path in $file"
 		exit 1
 	fi
 done
-grep -aFq '/bober/std/fs/path.bob' private-build/main
+grep -aFq '/bober/std/fs/path.bob' private-build/bin/main

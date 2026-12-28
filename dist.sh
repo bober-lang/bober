@@ -13,12 +13,12 @@ set -e
 notice() { printf '== %s\n\n' "$1"; shift; cat "$@"; echo; }
 rm -rf build/dist
 mkdir -p build/dist/bober/bin
-[ "$(uname)" = Darwin ] || build/bober compile-musl
-cp build/bober build/dist/bober/bin/
-build/bober bundle build/dist/bober/lib
+[ "$(uname)" = Darwin ] || build/bin/bober compile-musl
+cp build/bin/bober build/dist/bober/bin/
+build/bin/bober bundle build/dist/bober/lib
 git log -1 --format='bober %h %cs' > build/dist/bober/lib/version
 cp -R skills LICENSE build/dist/bober/
-build/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob > build/dist/bober/spec.xml
+build/bin/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob > build/dist/bober/spec.xml
 {
 	notice "Mbed TLS, Apache-2.0 OR GPL-2.0-or-later" vendor/mbedtls/LICENSE
 	notice "Monocypher, BSD-2-Clause OR CC0-1.0" vendor/monocypher/LICENCE.md

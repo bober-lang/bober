@@ -94,10 +94,10 @@ printf 'function unused() { print(`${neverCalled()}`) }\n\nfunction main() { pri
 without() { # program, then what of Bober and of C it is not to hold
 	"$bober" run -release $1.bob
 	for s in $2; do
-		if grep -q ":$s" build/$1; then echo "$1 has $s"; fi
+		if grep -q ":$s" build/bin/$1; then echo "$1 has $s"; fi
 	done
 	[ "$(uname)" = Darwin ] && return # whose linker drops no C
-	if tr '\0' '\n' < build/$1 | grep -xq $3; then echo "$1 has $3"; fi
+	if tr '\0' '\n' < build/bin/$1 | grep -xq $3; then echo "$1 has $3"; fi
 }
 without One bobTwo c_two
 without Two bobOne c_one

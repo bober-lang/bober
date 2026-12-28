@@ -85,7 +85,7 @@ Use a blank line to group statements, declarations, fields, or comments. The for
 - `-Og` compiles with LLVM without optimizing, and keeps lines and local variables for a debugger. It wins over both.
 - `-release` compiles with LLVM, optimizes the most and leaves out the functions the program does not use. On x86-64 it needs a CPU with x86-64-v2, from about 2009 on; add `-baseline` to support older ones. Add `-Os` for a smaller program that runs slower: LLVM optimizes for size, a function that many modules use is compiled once rather than for each, and on Linux C's `malloc` is musl's rather than mimalloc, which is faster but bigger and holds more memory.
 
-`bober build -release main.bob` builds a program to ship without running it, as `build/main`, or as the file `-o` names. With no file it builds the `main.bob` in the package's `src` directory.
+`bober build -release main.bob` builds a program to ship without running it, as `build/bin/main`, or as the file `-o` names. With no file it builds the `main.bob` in the package's `src` directory.
 
 `bober run --help -v` lists all options.
 
