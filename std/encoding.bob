@@ -2,6 +2,8 @@
 //! Skip and OmitEmpty count if either spelling is on a field. A class with a text form, as semver's Version
 //! "1.2.3", is a string in every format, by its tagged members with the corresponding signatures ([Reflection]).
 
+import { HashMap } from "./collections/hashmap"
+import { maxOf } from "./limits"
 import { ParseError } from "./types"
 
 // Read tags in each format's field loop. Local flags let the compiler discard generic calls for skipped fields
@@ -76,6 +78,385 @@ export function unmarshal[T](s: string, at: i32): T throws ParseError {
 		}
 	}
 	throw new ParseError("syntax", at)
+}
+
+/// What the value of a literal type widens to, which it encodes as and is decoded as.
+export type Literal = string | bool | i64 | u64 | null
+
+/// Whether v, decoded as a Literal, is want, the value of a literal type.
+export function isLiteral(v: Literal, want: Literal): bool { return signed(v) == signed(want) }
+
+/// v, but a u64 an i64 holds as that, as an integer may be decoded as either.
+function signed(v: Literal): Literal {
+	return if (v instanceof u64 && v <= (maxOf[i64]() as u64)) v as i64 else v
+}
+
+/// What a decoder reads for a type, as data, so that types are compared once each and not each pair of them compiled.
+class Shape {
+	id = 0
+	/// Its kind, a class with a text form being a `"text"`.
+	kind = ""
+	/// Whether it is a distinct type.
+	distinct = false
+	/// A literal's value.
+	value: Literal = null
+	/// How many elements a `T[n]` or tuple has.
+	length = 0
+	/// A union's members, an array's or `T[n]`'s elem, a tuple's elements or a class's fields.
+	parts: Shape[] = []
+	/// The keys of a class's fields.
+	names: string[] = []
+}
+
+/// What stands for a type where types are looked up when a program runs.
+class Key { n = 0 }
+
+/// Of T, its Key and the turns of its members, worked out once.
+class Of[T] {
+	static readonly key = new Key()
+	static readonly turns: Turns = ordered[T]()
+}
+
+/// The Shapes of types, of each the one, so that of a class which holds itself is made of itself, and their Keys.
+class Shapes {
+	of: Shape[] = []
+	keys: Key[] = []
+}
+
+/// T's Shape, made if all has none.
+function shape[T](all: Shapes): Shape {
+	const i = all.keys.indexOf(Of[T].key)
+	if (i >= 0) {
+		return all.of[i]
+	}
+	const s = new Shape()
+	s.id = all.of.length as i32
+	all.of.push(s)
+	all.keys.push(Of[T].key)
+	s.kind = typeInfo[T].kind
+	s.distinct = isDistinct[T]()
+	switch (typeInfo[T].kind) {
+		case "literal": s.value = typeInfo[T].value
+		case "union": for (const M of typeInfo[T].members) {
+			s.parts.push(shape[M](all))
+		}
+		case "array": s.parts.push(shape[typeInfo[T].elem](all))
+		case "fixed":
+			s.length = typeInfo[T].length
+			s.parts.push(shape[typeInfo[T].elem](all))
+		case "tuple":
+			s.length = typeInfo[T].fields.length
+			for (const f of typeInfo[T].fields) {
+				s.parts.push(shape[f.type](all))
+			}
+		case "class": if (unmarshals[T]()) {
+			s.kind = "text"
+		} else {
+			for (const f of typeInfo[T].fields) {
+				let key: string = f.name
+				for (const A of f.tags) {
+					if (A.base == Name) { key = A.args[0].value as string }
+				}
+				s.names.push(key)
+				s.parts.push(shape[f.type](all))
+			}
+		}
+		default: {}
+	}
+	return s
+}
+
+/// The turn, from 0, in which a decoder tries each member of a union, and the last one.
+export class Turns {
+	of: i32[] = []
+	last = 0
+}
+
+/// The turns of T's members, which are in canonical order ([Unions]), not as written: a member comes before each that
+/// takes all it takes and more, so `"a"` before `string`, `1` before an integer, that before a float, any of them before
+/// a string, as whose text they are written, and a list, tuple or class before one of the same whose elements or fields
+/// take more, and a class with a field of literals, a tag, before one without. A distinct type comes after the type it is
+/// spelled as. The others keep their order.
+export function turns[T](): Turns { return Of[T].turns }
+
+function ordered[T](): Turns {
+	const r = new Turns()
+	const ms = shape[T](new Shapes()).parts
+	const fit = new Fit()
+	// Whether i comes before j, by way of others too: classes, compared by the fields two of them share, may come before
+	// one another in a circle, and then none of those does.
+	const takes = ms.map(a => ms.map(b => a != b && fit.fits(a, b) && !fit.fits(b, a)))
+	for (const k of 0 ... ms.length - 1) {
+		for (const i of 0 ... ms.length - 1) {
+			if (takes[i][k]) {
+				for (const j of 0 ... ms.length - 1) {
+					takes[i][j] = takes[i][j] || takes[k][j]
+				}
+			}
+		}
+	}
+	for (const _ of ms) {
+		r.of.push(-1)
+	}
+	let left = ms.length
+	while (left > 0) {
+		const free: i32[] = []
+		for (const i of 0 ... ms.length - 1) {
+			let waits = r.of[i] >= 0
+			for (const j of 0 ... ms.length - 1) {
+				waits = waits || takes[j][i] && !takes[i][j] && r.of[j] < 0
+			}
+			if (!waits) {
+				free.push(i)
+			}
+		}
+		for (const i of free) {
+			r.of[i] = r.last
+		}
+		left -= free.length
+		if (left > 0) {
+			r.last++
+		}
+	}
+	return r
+}
+
+/// Compares Shapes.
+class Fit {
+	/// The pairs found not to fit, and those tried since fits began, which are taken to: a class may hold itself.
+	private never = new HashMap[i64, bool]()
+	private tried = new HashMap[i64, bool]()
+
+	/// Whether b takes all that a does.
+	fits(a: Shape, b: Shape): bool {
+		while (true) {
+			const n = this.never.size
+			this.tried = new HashMap[i64, bool]()
+			if (!this.fit(a, b)) {
+				return false
+			}
+			if (this.never.size == n) {
+				return true
+			}
+		}
+	}
+
+	private fit(a: Shape, b: Shape): bool {
+		const pair = ((a.id as i64) << 32) | (b.id as i64)
+		if (a == b || this.tried.has(pair) && !this.never.has(pair)) {
+			return true
+		}
+		if (this.never.has(pair)) {
+			return false
+		}
+		this.tried.set(pair, true)
+		const r = this.takes(a, b) && (!a.distinct || b.distinct || !this.takes(b, a))
+		if (!r) {
+			this.never.set(pair, true)
+		}
+		return r
+	}
+
+	/// Whether b takes all that a does, but for which of them is a distinct type.
+	private takes(a: Shape, b: Shape): bool {
+		if (a.kind == "union") {
+			return a.parts.every(m => this.fit(m, b))
+		} else if (b.kind == "union") {
+			return b.parts.some(m => this.fit(a, m))
+		}
+		switch (b.kind) {
+			case "literal": return a.kind == "literal" && isLiteral(a.value, b.value)
+			case "string": return ["null", "bool", "int", "float", "string", "literal", "text"].includes(a.kind)
+			case "text": return ["null", "bool", "int", "float", "literal", "text"].includes(a.kind)
+			case "float": return a.kind == "int" || a.kind == "float" || numeric(a)
+			case "int": return a.kind == "int" || numeric(a)
+			case "bool": return a.kind == "bool" || a.kind == "literal" && a.value instanceof bool
+			case "array": return ["array", "fixed", "tuple"].includes(a.kind) && a.parts.every(x => this.fit(x, b.parts[0]))
+			case "fixed", "tuple":
+				if (a.kind != "fixed" && a.kind != "tuple" || a.length != b.length) {
+					return false
+				}
+				const [xs, ys] = [a.parts, b.parts]
+				for (const i of 0 ... (if (xs.length > ys.length) xs else ys).length - 1) {
+					if (!this.fit(xs[i % xs.length], ys[i % ys.length])) {
+						return false
+					}
+				}
+				return true
+			case "class":
+				// By the fields both have, as an input may lack a field, and have one more; but a tag is of one of them only.
+				if (a.kind != "class" || tagged(b, a)) {
+					return false
+				}
+				if (tagged(a, b)) {
+					return true
+				}
+				for (const i of 0 ... a.names.length - 1) {
+					const j = b.names.indexOf(a.names[i])
+					if (j >= 0 && !this.fit(a.parts[i], b.parts[j])) {
+						return false
+					}
+				}
+				return true
+			default: return a.kind == b.kind
+		}
+	}
+}
+
+/// Whether class a has a tag that class b has no field of.
+function tagged(a: Shape, b: Shape): bool {
+	for (const i of 0 ... a.names.length - 1) {
+		if (tags(a.parts[i]) && !b.names.includes(a.names[i])) {
+			return true
+		}
+	}
+	return false
+}
+
+/// Whether a field of s is a tag, which tells its class: of literal types, or null.
+function tags(s: Shape): bool {
+	return s.kind == "literal"
+		|| s.kind == "union" && s.parts.every(m => m.kind == "literal" || m.kind == "null") && s.parts.some(tags)
+}
+
+/// Whether s is a literal type of a number.
+function numeric(s: Shape): bool { return s.kind == "literal" && (s.value instanceof i64 || s.value instanceof u64) }
+
+/// Whether M is a distinct type, or an array, tuple or union of one, which another member of a union may be spelled as.
+function marked[M](): bool {
+	if (isDistinct[M]()) {
+		return true
+	}
+	switch (typeInfo[M].kind) {
+		case "array": return marked[typeInfo[M].elem]()
+		case "fixed": return marked[typeInfo[M].elem]()
+		case "tuple": for (const f of typeInfo[M].fields) {
+			if (marked[f.type]()) {
+				return true
+			}
+		}
+		case "union": for (const A of typeInfo[M].members) {
+			if (marked[A]()) {
+				return true
+			}
+		}
+		default: {}
+	}
+	return false
+}
+
+/// Whether M is a distinct type, whose base is the type it is declared as; a class's or interface's is its generic.
+function isDistinct[M](): bool {
+	return typeInfo[M].base != M && typeInfo[M].kind != "class" && typeInfo[M].kind != "interface"
+}
+
+/// Whether v, decoded as an M, would decode as an N too, but for which distinct types these are of: an integer or literal
+/// where N has its value, an array, `T[n]` or tuple as another where each of its elements would, so an empty array as one
+/// of any type. An integer is no float too, as what holds those is tried after it (turns).
+function decodesAs[N, M](v: M): bool {
+	const m = typeInfo[M].kind
+	const n = typeInfo[N].kind
+	if (m == "union") {
+		for (const A of typeInfo[M].members) {
+			if (v instanceof A) {
+				return decodesAs[N, A](v)
+			}
+		}
+	} else if (n == "union") {
+		for (const B of typeInfo[N].members) {
+			if (decodesAs[B, M](v)) {
+				return true
+			}
+		}
+	} else if (m == "literal") {
+		return decodesAs[N, Literal](typeInfo[M].value)
+	} else if (n == "literal") {
+		return isLiteral(widened(v), typeInfo[N].value)
+	} else if (m == "int" && n == "int") {
+		const x = v as N
+		return (x as M) == v && (x < 0) == (v < 0)
+	} else if (m == "array") {
+		return listed[N, typeInfo[M].elem](v)
+	} else if (m == "fixed") {
+		const xs: typeInfo[M].elem[] = []
+		for (const x of v) {
+			xs.push(x)
+		}
+		return listed[N, typeInfo[M].elem](xs)
+	} else if (m == "tuple") {
+		let i = 0
+		for (const f of typeInfo[M].fields) {
+			if (!decodesAt[N, f.type](v[f.name], i)) {
+				return false
+			}
+			i++
+		}
+		return takes[N](i)
+	} else {
+		return M == N || m == n && (m == "string" || m == "bool" || m == "float")
+	}
+	return false
+}
+
+/// v as a Literal, null if it is none.
+function widened[T](v: T): Literal {
+	return switch (typeInfo[T].kind) {
+		case "int": if (v < 0) v as i64 else v as u64
+		case "string": v as string
+		case "bool": v as bool
+		default: null
+	}
+}
+
+/// Whether an array of xs would decode as an N too (decodesAs).
+function listed[N, E](xs: E[]): bool {
+	for (const i of 0 ... xs.length - 1) {
+		if (!decodesAt[N, E](xs[i], i)) {
+			return false
+		}
+	}
+	return takes[N](xs.length)
+}
+
+/// Whether v, element i of a list decoded, would decode as that element of an N too (decodesAs).
+function decodesAt[N, E](v: E, i: i32): bool {
+	switch (typeInfo[N].kind) {
+		case "array": return decodesAs[typeInfo[N].elem, E](v)
+		case "fixed": return decodesAs[typeInfo[N].elem, E](v)
+		case "tuple":
+			let j = 0
+			for (const f of typeInfo[N].fields) {
+				if (i == j && !decodesAs[f.type, E](v)) {
+					return false
+				}
+				j++
+			}
+			return true
+		default: return false
+	}
+}
+
+/// Whether N is an array, `T[n]` or tuple type of lists of n elements.
+function takes[N](n: i32): bool {
+	return switch (typeInfo[N].kind) {
+		case "array": true
+		case "fixed": typeInfo[N].length == n
+		case "tuple": typeInfo[N].fields.length == n
+		default: false
+	}
+}
+
+/// v, decoded as M, a member of union T at at. An error if it would decode as another member too, both being made of
+/// distinct types, as the input does not say which it is.
+export function only[T, M](v: M, at: i32): M throws ParseError {
+	if (marked[M]()) {
+		for (const N of typeInfo[T].members) {
+			if (N != M && marked[N]() && decodesAs[N, M](v)) {
+				throw new ParseError("syntax", at, `cannot tell whether this is a ${typeInfo[M].name} or a ${N.name}`)
+			}
+		}
+	}
+	return v
 }
 
 /// The error of a union none of whose members decodes, of last, that of the members before, and e, the next one's: the

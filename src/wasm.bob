@@ -16,7 +16,7 @@ import { Code, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, Const
 import { showType } from "./bc/show"
 import { listed, miscast } from "./emit"
 import { CompileError, bug } from "./error"
-import { boundKey, calledAs, fits } from "./resolve"
+import { boundKey } from "./resolve"
 import { builtinPath } from "./root"
 // expect-lint: nondeterministic
 import { BinaryenAddDataSegment, BinaryenAddFloat32, BinaryenAddFloat64, BinaryenAddFunctionExport,
@@ -600,7 +600,8 @@ class Wasm {
 			case op.CallRef:
 				const xs = this.popN(n)
 				const f = this.pop()
-				this.pushResult(this.callClosure(f, this.args(xs, p.items(f.t))), p.b(f.t))
+				const ft = this.norm(f.t)
+				this.pushResult(this.callClosure(f, this.args(xs, p.items(ft))), p.b(ft))
 			case op.Drop: this.stack.pop()
 			case op.Local:
 				const t = this.own(c.locals[n].type)
@@ -639,7 +640,9 @@ class Wasm {
 			case op.Missing: this.stack.push({ l: -1, t: this.norm(n) })
 			case op.Member:
 				const obj = this.pop()
-				if (p.decls[n].kind == decl.Function) {
+				if (p.decls[n].kind == decl.Function && p.decls[n].owner < 0) {
+					this.adapt(n, obj)
+				} else if (p.decls[n].kind == decl.Function) {
 					this.push(this.bound(n, obj), p.decls[n].type)
 				} else {
 					this.field(obj, p.decls[n].name)
@@ -673,7 +676,9 @@ class Wasm {
 					this.stack.push(r)
 				}
 			case op.Array, op.Object:
-				if (!(c.b(i) > maxFixed && this.kindOf(n) == kind.FixedArray && i > 0 && c.ops[i - 1] == op.Init)) {
+				if (c.b(i) > maxFixed && this.kindOf(n) == kind.FixedArray && i > 0 && c.ops[i - 1] == op.Init) {
+					this.stack.push({ l: this.pop().l, t: this.own(n) })
+				} else {
 					this.array(n, this.popN(c.b(i)), c.items(c.c(i)))
 				}
 			case op.New: this.make(n)
@@ -691,9 +696,9 @@ class Wasm {
 					this.push(this.cast(v, n), n)
 				} else {
 					// Preserve the adjacent value and presence locals even across a cast.
-					const [value, given] = this.args([v], [this.norm(n)])
-					const l = this.spill(value, this.val(n))
-					this.spill(given, this.i32)
+					const l = this.temp(this.val(n))
+					this.temp(this.i32)
+					this.setOptional(l, v, n)
 					this.stack.push({ l: l, t: this.norm(n) })
 				}
 			case op.Is: this.push(this.isa(this.pop(), n), kind.Bool)
@@ -744,6 +749,9 @@ class Wasm {
 		f.outer = this.out
 		if (t != kind.None) {
 			f.slot = this.temp(this.val(t))
+			if (this.p.kind(t) == kind.Optional) {
+				this.temp(this.i32)
+			}
 		}
 		this.frames.push(f)
 		this.out = f.body
@@ -791,11 +799,20 @@ class Wasm {
 		if (!this.dead) {
 			if (f.o == op.Default) {
 				this.setLocal(f.local, this.pop())
+			} else if (f.slot >= 0 && this.p.kind(f.t) == kind.Optional) {
+				this.setOptional(f.slot, this.pop(), f.t)
 			} else if (f.slot >= 0) {
 				this.emit(BinaryenLocalSet(this.m, f.slot as u32, this.cast(this.pop(), f.t)))
 			}
 		}
 		this.stack = this.stack.slice(0, f.height)
+	}
+
+	/// Stores v as one of optional type t in local l, and whether it was given in the next.
+	private setOptional(l: i32, v: V, t: i32) {
+		const [value, given] = this.args([v], [this.norm(t)])
+		this.emit(BinaryenLocalSet(this.m, l as u32, value))
+		this.emit(BinaryenLocalSet(this.m, (l + 1) as u32, given))
 	}
 
 	/// Returns the value on the stack, if any, through the finallys on the way.
@@ -865,9 +882,9 @@ class Wasm {
 	/// it translated.
 	private each(l: i32, i: i32): i32 {
 		const xs = this.pop()
-		if (this.p.kind(xs.t) == kind.Tuple) {
+		if (this.kindOf(xs.t) == kind.Tuple) {
 			const end = this.code.next(i)
-			for (const e of 0 ... this.p.items(xs.t).length - 1) {
+			for (const e of 0 ... this.p.items(this.norm(xs.t)).length - 1) {
 				this.open(op.Each, kind.None)
 				this.field(xs, this.p.elementName(e))
 				this.renew(l)
@@ -1081,9 +1098,11 @@ class Wasm {
 				r.push(this.get(this.pop()))
 			} else if (!given) {
 				r.push(this.zero(t))
+			} else if (held && opt && this.norm(xs[k].t) == this.norm(ps[k])) {
+				r.push(this.get(xs[k]))
 			} else if (held) {
-				// The omitted value is a placeholder, never an input to an adapter.
-				const inner: V = { l: xs[k].l, t: this.p.a(xs[k].t) }
+				// The omitted value is a placeholder, never an input to a conversion.
+				const inner: V = { l: xs[k].l, t: this.own(this.p.a(xs[k].t)) }
 				const arg = this.temp(this.val(t))
 				const set = this.nested(() => this.emit(BinaryenLocalSet(this.m, arg as u32, this.cast(inner, t))))
 				this.emit(BinaryenIf(this.m, BinaryenLocalGet(this.m, (inner.l + 1) as u32, this.i32), set,
@@ -1247,30 +1266,27 @@ class Wasm {
 		return this.closure(name, t, this.get(receiver), `${this.fn(d)} bound`, eq)
 	}
 
-	/// Function value f as one of type to ([Function types]): its code a thunk calling f, its env, with the args cast
-	/// to f's params and f's result cast to to's.
-	private adapt(f: V, to: i32): u64 {
+	/// Pushes d, an adapter (Mono.adapter), bound to f, the function it calls, which alone tells it from others: its code
+	/// a thunk calling d on its env.
+	private adapt(d: i32, f: V) {
 		const p = this.p
-		const from = f.t
-		const name = this.thunk(`adapt#${from}#${to}`, to, n => {
-			const g: V = {
-				l: this.spill(BinaryenRefCast(this.m, this.param(0), this.val(from)), this.val(from)),
-				t: from
+		const ps = p.items(p.decls[d].type)
+		const t = p.type(kind.Func, p.list(ps.slice(1, ps.length)), p.b(p.decls[d].type))
+		const name = this.thunk(`adapt#${d}`, t, n => {
+			const args = [BinaryenRefCast(this.m, this.param(0), this.val(ps[0]))]
+			for (const i of 1 ... n - 1) {
+				args.push(this.param(i))
 			}
-			const xs: V[] = []
-			let w = 1
-			for (const q of p.items(to)) {
-				xs.push({ l: w, t: q })
-				w += if (p.kind(q) == kind.Optional) 2 else 1
-			}
-			this.pushResult(this.callClosure(g, this.args(xs, p.items(from))), p.b(from))
+			this.pushCall(this.callee(d, 0), args, p.b(t))
 		})
+		const g = this.spill(this.cast(f, ps[0]), this.val(ps[0]))
+		const get = () => BinaryenLocalGet(this.m, g as u32, this.val(ps[0]))
 		if (!p.compares) {
-			return this.closure(name, to, this.get(f), "", "")
+			return this.push(this.closure(name, t, get(), "", ""), t)
 		}
-		const of = (k: u32, t: u64) => BinaryenStructGet(this.m, k, this.get(f), t, false)
-		return BinaryenStructNew(this.m, [BinaryenRefFunc(this.m, name, this.codeSig(to)), this.get(f), of(2, this.i64),
-			of(3, this.ref(this.eqHeap())), of(4, this.eqref)], 5, this.heap(to))
+		const of = (k: u32, t: u64) => BinaryenStructGet(this.m, k, get(), t, false)
+		this.push(BinaryenStructNew(this.m, [BinaryenRefFunc(this.m, name, this.codeSig(t)), get(), of(2, this.i64),
+			of(3, this.ref(this.eqHeap())), of(4, this.eqref)], 5, this.heap(t)), t)
 	}
 
 	/// The function name of the code of function values of type t, made once the decls are, of the code build adds, given
@@ -1533,7 +1549,7 @@ class Wasm {
 	private copy(src: V, dst: V) {
 		const p = this.p
 		if (p.kind(src.t) == kind.Union) {
-			for (const m of p.members(src.t).filter(m => [kind.Named, kind.Object, kind.Tuple].includes(p.kind(m)))) {
+			for (const m of p.members(src.t).filter(m => [kind.Named, kind.Object, kind.Tuple].includes(this.kindOf(m)))) {
 				this.emit(BinaryenIf(this.m, this.is(src, m),
 					this.nested(() => this.copy({ l: this.spill(this.unbits(src, m), this.val(m)), t: m }, dst)), 0))
 			}
@@ -1632,17 +1648,17 @@ class Wasm {
 					set(vs[i])
 				}
 			}
-			this.stack.push(r)
+			this.push(this.get(r), t)
 		} else if (k == kind.FixedArray) {
 			if (vs.length <= maxFixed) {
 				const xs = vs.map(v => this.cast(v, p.a(n)))
-				this.push(BinaryenArrayNewFixed(this.m, this.heap(n), xs, xs.length as u32), n)
+				this.push(BinaryenArrayNewFixed(this.m, this.heap(n), xs, xs.length as u32), t)
 			} else {
 				const r = this.newFixed(n)
 				for (const i of 0 ... vs.length - 1) {
 					this.emit(BinaryenArraySet(this.m, this.get(r), this.i32c(i), this.cast(vs[i], p.a(n))))
 				}
-				this.stack.push(r)
+				this.stack.push({ l: r.l, t: this.own(t) })
 			}
 		} else {
 			const slots = this.layout(n)
@@ -1656,7 +1672,7 @@ class Wasm {
 					f++
 				}
 			}
-			this.stack.push(r)
+			this.stack.push({ l: r.l, t: this.own(t) })
 		}
 	}
 
@@ -1691,14 +1707,14 @@ class Wasm {
 		const k = p.kind(n)
 		switch (c.kind) {
 			case ConstNull: this.push(this.i32c(0), kind.Null)
-			case ConstBool: this.push(this.i32c(if (c.val != 0) 1 else 0), kind.Bool)
+			case ConstBool: this.push(this.i32c(if (c.val != 0) 1 else 0), t)
 			case ConstInt:
 				const v = p.ints[c.val]
 				this.push(if (this.val(n) == this.i64) this.i64c(v) else this.normal(this.i32c(v as i32), k), t)
 			case ConstFloat:
 				const f = fromBits[f64](p.ints[c.val] as u64)
 				this.push(if (k == kind.F32) this.f32c(f as f32) else this.f64c(f), t)
-			case ConstStr: this.push(this.str(p.strings[c.val]), kind.String)
+			case ConstStr: this.push(this.str(p.strings[c.val]), t)
 			case ConstBlob:
 				const e = p.a(n)
 				const raw = p.strings[c.val]
@@ -1732,8 +1748,8 @@ class Wasm {
 	/// Runs f on each element of xs, an array, fixed array, string or tuple.
 	private forEach[E](xs: V, f: (x: V) => void throws E) throws E | CompileError | ParseError {
 		const p = this.p
-		if (p.kind(xs.t) == kind.Tuple) {
-			for (const i of 0 ... p.items(xs.t).length - 1) {
+		if (this.kindOf(xs.t) == kind.Tuple) {
+			for (const i of 0 ... p.items(this.norm(xs.t)).length - 1) {
 				this.field(xs, p.elementName(i))
 				f(this.pop())
 			}
@@ -1812,23 +1828,23 @@ class Wasm {
 		const t = this.bare(to)
 		const fk = this.kindOf(f)
 		const tk = p.kind(t)
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) calledAs(p, f, t) else null
 		if (f == t) {
 			return this.get(v)
-		} else if (called != null) {
-			return this.box({ l: this.spill(this.cast(v, called), this.val(called)), t: called }, t)
+		} else if (fk == kind.Optional) {
+			return this.cast({ l: v.l, t: this.own(p.a(f)) }, to)
 		} else if (tk == kind.Union && isNumber(fk) && !this.holds(t, f)) {
 			const m = p.numberIn(t, fk) // the union's number member it converts to
-			const u = if (m != t) m else f
-			return this.box({ l: this.spill(this.cast(v, u), this.val(u)), t: u }, t)
+			if (m == t) {
+				return this.never(t)
+			}
+			return this.box({ l: this.spill(this.cast(v, m), this.val(m)), t: m }, t)
 		} else if (tk == kind.Union && fk == kind.Union) {
 			return this.rebox(v, t)
 		} else if (tk == kind.Union) {
 			return this.box(v, t)
 		} else if (fk == kind.Union) {
-			// Of a member that converts to t, as a number widens or a function fitting t is called as one of fewer
-			// params, that converted; else t, checked.
-			const ms = p.members(f).filter(m => m != t && (kind.widens(m, t) || tk == kind.Func && fits(p, m, t)))
+			// Of a member that converts to t, as a number widens, that converted; else t, checked.
+			const ms = p.members(f).filter(m => m != t && kind.widens(m, t))
 			const checked = () => {
 				const lacking = p.members(f).filter(m => m != this.own(to) && !ms.includes(m))
 				this.check(this.isa(v, to), miscast(lacking))
@@ -1847,28 +1863,33 @@ class Wasm {
 			}
 			this.emit(x)
 			return BinaryenLocalGet(this.m, r as u32, this.val(t))
-		} else if (fk == kind.Func && tk == kind.Func) {
-			return this.adapt(v, t)
+		} else if (fk == kind.Func && tk == kind.Func && this.formed(f) != this.formed(t)) {
+			throw bug(`a \`${showType(p, f)}\` used as a \`${showType(p, t)}\``) // which Mono.given adapts
 		} else if (isNumber(fk) && isNumber(tk)) {
 			return this.convert(this.get(v), fk, tk)
 		} else if (fk == kind.Null && this.isRef(this.val(t))) {
 			return this.nullOf(this.val(t))
-		} else if (this.isRef(this.val(t)) && this.val(f) != this.val(t)) {
-			// Of another class, as after an instanceof that cannot hold.
-			this.check(this.isa(v, t), miscast([]))
-			return this.nullOf(this.val(t))
+		} else if (this.val(f) != this.val(t)) {
+			return this.never(t) // of another class, as after an instanceof that cannot hold
 		}
 		return this.get(v)
 	}
 
-	/// Union v as union t, which has each member of v's but numbers, which widen ([Numbers and constants]), and functions,
-	/// called as one of fewer params; checked if it lacks one. Held alike and none converted, it is as it was; boxed, its
+	/// Traps in place of a value of type t, as what is cast to it never is one.
+	private never(t: i32): u64 {
+		this.check(this.i32c(0), miscast([]))
+		const vt = this.val(t)
+		return if (this.isRef(vt)) this.nullOf(vt) else this.zeroOf(vt)
+	}
+
+	/// Union v as union t, which has each member of v's but numbers, which widen ([Numbers and constants]); checked if it
+	/// lacks one. Held alike and none converted, it is as it was; boxed, its
 	/// box but of a member converted; else made anew of the member it holds.
 	private rebox(v: V, t: i32): u64 {
 		const p = this.p
 		const from = if (v.t == this.any) p.members(t) else p.members(v.t)
 		const lacking = from.filter(m => !this.holds(t, m))
-		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || calledAs(p, m, t) != null)
+		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)))
 		if (lacking.length > converted.length) {
 			const ok = BinaryenBinary(this.m, BinaryenOrInt32(), this.isa(v, t), this.isIn(v, converted))
 			this.check(ok, miscast(lacking.filter(m => !converted.includes(m))))
@@ -1878,7 +1899,7 @@ class Wasm {
 		if (alike && converted.length == 0) {
 			return this.recast(v, vt)
 		}
-		const kept = alike && this.boxed(t) // a ref of null or a function converted is another ref
+		const kept = alike && this.boxed(t) // a ref of null is another ref
 		const r = if (kept) this.spill(this.get(v), vt) else this.temp(vt)
 		for (const m of if (kept) converted else from.filter(m => this.holds(t, m) || converted.includes(m))) {
 			const set = this.nested(() => {
@@ -1953,9 +1974,12 @@ class Wasm {
 	/// Whether union u holds a value of type t: has it as a member, or is the union of any type.
 	private holds(u: i32, t: i32): bool { return u == this.any || this.p.members(u).includes(this.own(t)) }
 
-	/// Whether v's type, the type of its value if a union, fits t.
+	/// Whether v's type, the type of its value if a union, fits t; of an optional value, whether it was given.
 	private isa(v: V, t: i32): u64 {
 		const n = this.own(t)
+		if (this.p.kind(v.t) == kind.Optional) {
+			return BinaryenLocalGet(this.m, (v.l + 1) as u32, this.i32)
+		}
 		if (this.p.kind(v.t) != kind.Union) {
 			return this.i32c(if (this.p.members(n).includes(v.t)) 1 else 0)
 		}
@@ -2247,11 +2271,12 @@ class Wasm {
 		}
 	}
 
-	/// Whether union u is held as a box: the union of any type, or one of a member neither null nor a ref. Else it is
-	/// held as a ref, null as a null one, whose type a cast tells, as no two types are one (build).
+	/// Whether union u is held as a box: the union of any type, or one of a member neither null nor a ref, or of two of
+	/// one heap type. Else it is held as a ref, null as a null one, whose heap type tells the member.
 	private boxed(u: i32): bool {
-		return u == this.any
-			|| this.p.members(u).some(m => m != kind.Null && (!this.isRef(this.val(m)) || this.p.kind(m) == kind.Alias))
+		const refs = this.p.members(u).filter(m => m != kind.Null)
+		return u == this.any || refs.some(m => !this.isRef(this.val(m))
+			|| refs.some(x => x != m && this.formed(x) == this.formed(m)))
 	}
 
 	/// The result type of a function giving a t: none of null.
@@ -2272,12 +2297,13 @@ class Wasm {
 	}
 
 	/// The fields of a class instance, object or tuple of type t.
-	private layout(t: i32): Slot[] {
-		const have = this.layouts.get(t)
+	private layout(of: i32): Slot[] {
+		const have = this.layouts.get(of)
 		if (have != null) {
 			return have
 		}
 		const p = this.p
+		const t = if (p.kind(of) == kind.Alias) p.baseOf(of) else of
 		const k = p.kind(t)
 		const slots: Slot[] = []
 		if (k == kind.Named) {
@@ -2304,7 +2330,7 @@ class Wasm {
 		} else {
 			throw bug(`no fields known for the type ${showType(p, t)}`)
 		}
-		this.layouts.set(t, slots)
+		this.layouts.set(of, slots)
 		return slots
 	}
 
@@ -2407,10 +2433,13 @@ class Wasm {
 		return BinaryenGlobalGet(this.m, name, this.strType())
 	}
 
+	/// The type whose heap type a value of t has: types that differ only in literals have one, as a cast makes one of
+	/// the other.
+	private formed(t: i32): i32 { return this.p.erased(this.bare(t)) }
 	/// The heap type of a value of t, which build made.
-	private heap(t: i32): u64 { return this.built(`${this.bare(t)}`, t) }
+	private heap(t: i32): u64 { return this.built(`${this.formed(t)}`, t) }
 	/// The signature of the code of function values of type t: of its env, then its params.
-	private codeSig(t: i32): u64 { return this.built(`sig ${this.bare(t)}`, t) }
+	private codeSig(t: i32): u64 { return this.built(`sig ${this.formed(t)}`, t) }
 
 	private built(key: string, t: i32): u64 {
 		const h = this.heaps.get(key)
@@ -2433,8 +2462,8 @@ class Wasm {
 	/// The env of a closure capturing cells of types ts.
 	private envHeap(ts: u64[]): u64 { return this.structHeap(ts, false) }
 
-	/// Builds the heap types of the types ts and of those they are made of as one rec group, in which no two are one,
-	/// however alike, so that a cast tells any two apart. A function type's is its function values' struct, its code's
+	/// Builds the heap types of the types ts and of those they are made of (formed) as one rec group, in which no two are
+	/// one, however alike, so that a cast tells any two apart. A function type's is its function values' struct, its code's
 	/// signature after it.
 	private build(ts: i32[]) throws CompileError {
 		const p = this.p
@@ -2442,7 +2471,7 @@ class Wasm {
 		const made: i32[] = []
 		const at: i32[] = []
 		while (ts.length > 0) {
-			const n = this.bare(ts.pop())
+			const n = this.formed(ts.pop())
 			const k = p.kind(n)
 			if (k == kind.Union) {
 				ts.append(p.members(n))

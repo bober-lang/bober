@@ -26,7 +26,7 @@ import { system } from "./c/bind"
 import * as c from "./c/type"
 import { CompileError, bug } from "./error"
 import { sha256 } from "./link/bytes"
-import { boundKey, calledAs, fieldOf, fits } from "./resolve"
+import { boundKey, fieldOf } from "./resolve"
 import { builtin, builtinPath, root, runtime } from "./root"
 import { arch, os } from "./target"
 import { chr } from "../std/string"
@@ -2402,8 +2402,9 @@ class Emitter {
 
 	/// Pushes the result of calling the function value f with xs.
 	private callRef(f: V, xs: V[], neverReturns = false) {
-		const ps = this.p.items(f.t)
-		const res = this.p.b(f.t)
+		const t = this.norm(f.t)
+		const ps = this.p.items(t)
+		const res = this.p.b(t)
 		const ft = this.codeType(res, ps)
 		const code = this.captured(f.v, 0, this.ptr)
 		const r = this.call(ft, code, [f.v, ...this.args(xs, ps)])
@@ -2736,8 +2737,8 @@ class Emitter {
 		}
 	}
 
-	/// A function d as a value: its closure, a constant { thunk } calling it, or bound to an object the thunk of
-	/// { thunk, this }.
+	/// A function d as a value: its closure, a constant { thunk } calling it, or bound to an object, or, of an adapter, a
+	/// function (Mono.adapter), the thunk of { thunk, this }.
 	private value(d: i32, bound: bool): Value {
 		const b = this.b
 		const f = this.callee(d)
@@ -2750,7 +2751,8 @@ class Emitter {
 		if (have != null) {
 			return have
 		}
-		const thunk = b.function(sym, this.codeType(f.ret, f.params), true)
+		const params = if (bound && !f.self) f.params.slice(1, f.params.length) else f.params
+		const thunk = b.function(sym, this.codeType(f.ret, params), true)
 		const trap = this.isLang(d, "trap")
 		this.aside(thunk, () => {
 			// Leave the thunk unscoped so a call through a function value keeps its caller's line.
@@ -2758,8 +2760,8 @@ class Emitter {
 				this.stop("trap_string", this.spill(b.param(thunk, 1), this.stringTy))
 				return
 			}
-			const args = if (bound) [this.captured(b.param(thunk, 0), 1, f.first[0])] else [] as Value[]
-			for (const i of 0 ... f.params.length - 1) {
+			const args = if (bound) [this.captured(b.param(thunk, 0), 1, if (f.self) f.first[0] else this.ref)] else [] as Value[]
+			for (const i of 0 ... params.length - 1) {
 				args.push(b.param(thunk, (i + 1) as u32))
 			}
 			const r = this.callByValue(f, args, false)
@@ -2773,53 +2775,6 @@ class Emitter {
 		thunks.set(sym, v)
 		return v
 	}
-
-	/// The code of a closure { code, g } calling a function g of type from as one of type to ([Function types]): its
-	/// args cast to from's params, Missing for those to lacks, its result to to's.
-	private adapter(from: i32, to: i32): Value {
-		const b = this.b
-		const p = this.p
-		const sym = `adapt.${this.key(from)}.${this.key(to)}`
-		if (this.thunks == null) {
-			this.thunks = new HashMap[string, Value]()
-		}
-		const thunks = this.thunks
-		const have = thunks.get(sym)
-		if (have != null) {
-			return have
-		}
-		const fps = p.items(from)
-		const tps = p.items(to)
-		const fr = p.b(from)
-		const tr = p.b(to)
-		const code = b.function(sym, this.codeType(tr, tps), true)
-		thunks.set(sym, code)
-		this.aside(code, () => {
-			const g = this.captured(b.param(code, 0), 1, this.ref)
-			const start = this.label()
-			this.start(start)
-			const args = [g]
-			// Missing for each param from has past to's.
-			for (const i of 0 ... fps.length - 1) {
-				args.push(if (i < tps.length) this.through(b.param(code, (i + 1) as u32), tps[i], fps[i])
-					else this.omitted(fps[i]))
-			}
-			const r = this.call(this.codeType(fr, fps), this.captured(g, 0, this.ptr), args)
-			// Null too is cast to, as what g gives may be none of to's (Cast).
-			const v = if (this.kindOf(tr) == kind.None) null else this.through(this.returned(r, fr), fr, tr)
-			if (v == null || this.result(tr) == this.void) {
-				this.ir().retVoid()
-			} else {
-				this.ir().ret(this.returning(v, tr))
-			}
-			b.at(this.entry)
-			b.br(start)
-		})
-		return code
-	}
-
-	/// Value x of type from cast to to.
-	private through(x: Value, from: i32, to: i32): Value { return this.cast({ v: x, t: this.own(from) }, to) }
 
 	/// Emits by emit the code of fn, a thunk, then goes on with what was being emitted.
 	private aside[E](fn: Value, emit: () => void throws E, scoped = true) throws E {
@@ -2847,9 +2802,15 @@ class Emitter {
 
 	// Values.
 	/// Binds method d to the same receiver a direct call would pass, including a mixin embedded in obj, or a string,
-	/// which is copied in.
+	/// which is copied in; or an adapter to the function it calls, which alone tells it from others, so that it has
+	/// desc 0.
 	private bind(d: i32, obj: V) {
 		const x = this.p.decls[d]
+		if (x.owner < 0) {
+			const ps = this.p.items(x.type)
+			const t = this.p.type(kind.Func, this.p.list(ps.slice(1, ps.length)), this.p.b(x.type))
+			return this.push(this.closure(this.value(d, true), [this.cast(obj, ps[0])], this.desc(0)), t)
+		}
 		const self = this.upcast(obj, x.owner)
 		const t = if (self == 0) this.norm(obj.t) else this.p.type(kind.Named, x.owner)
 		this.touch(t)
@@ -3261,10 +3222,10 @@ class Emitter {
 		const k = p.kind(n)
 		switch (c.kind) {
 			case ConstNull: this.push(this.bool(false), kind.Null)
-			case ConstBool: this.push(this.bool(c.val != 0), kind.Bool)
+			case ConstBool: this.push(this.bool(c.val != 0), t)
 			case ConstInt: this.push(b.constInt(this.ll(n), p.ints[c.val]), t)
 			case ConstFloat: this.push(b.constFloat(this.ll(n), fromBits[f64](p.ints[c.val] as u64)), t)
-			case ConstStr: this.push(this.str(p.strings[c.val]), kind.String)
+			case ConstStr: this.push(this.str(p.strings[c.val]), t)
 			case ConstBlob:
 				const raw = p.strings[c.val]
 				if (k == kind.FixedArray) {
@@ -3377,14 +3338,13 @@ class Emitter {
 			}
 			return this.cast({ v: this.cast(v, u), t: u }, t)
 		}
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, v.t)) calledAs(p, f, t) else null
-		if (called != null) {
-			return this.cast({ v: this.cast(v, called), t: called }, t)
+		if (fk == kind.Optional && tk != kind.Optional) {
+			return this.cast({ v: this.ir().extract(v.v, 0), t: this.own(p.a(f)) }, to)
 		}
 		if (tk == kind.Optional) {
 			// Given, or as given as v, an optional of another type, as a generic's param bound.
 			const opt = fk == kind.Optional
-			const inner: V = { v: if (opt) this.ir().extract(v.v, 0) else v.v, t: if (opt) p.a(f) else f }
+			const inner: V = { v: if (opt) this.ir().extract(v.v, 0) else v.v, t: if (opt) p.a(f) else v.t }
 			// A missing argument has no payload to inspect, even for a checked union conversion.
 			const some = () => this.ir().insert(this.ir().insert(this.b.undef(this.ll(t)),
 				this.cast(inner, p.a(t)), 0), this.bool(true), 1)
@@ -3393,19 +3353,16 @@ class Emitter {
 		}
 		if (tk == kind.Union && fk == kind.Union) {
 			// Tags mean the same in every union: the value passes as is, checked only if f has a member t lacks; a
-			// number member t lacks but has a wider one for widens ([Numbers and constants]), a function one is called as one of
-			// fewer params. A thin one is made fat for it, and thin again.
+			// number member t lacks but has a wider one for widens ([Numbers and constants]). A thin one is made fat for it, and
+			// thin again.
 			const u = this.fat(v)
 			const lacking = this.p.members(f).filter(m => !this.holds(t, m))
 			const widened = lacking.filter(m => this.p.members(t).some(x => kind.widens(m, x)))
-			const fns = lacking.filter(m => calledAs(p, m, t) != null)
-			return this.byMember(u, fns, t, () => {
-				if (lacking.length > widened.length + fns.length) {
-					const ok = this.ir().binary("or", this.isaOf(v, lacking, t), this.tagIn(this.tagOf(u), widened))
-					this.check(ok, miscast(lacking.filter(m => !widened.includes(m) && !fns.includes(m))))
-				}
-				return this.slim(this.widen(u, widened, t), t)
-			})
+			if (lacking.length > widened.length) {
+				const ok = this.ir().binary("or", this.isaOf(v, lacking, t), this.tagIn(this.tagOf(u), widened))
+				this.check(ok, miscast(lacking.filter(m => !widened.includes(m))))
+			}
+			return this.slim(this.widen(u, widened, t), t)
 		}
 		if (tk == kind.Union) {
 			return if (this.thin(t)) this.refIn(v.v, f)
@@ -3420,10 +3377,10 @@ class Emitter {
 			return if (this.strOrNull(f)) this.retag(v.v, -strTag) else if (this.inlined(t)) this.unbox(v.v, t) else v.v
 		}
 		if (fk == kind.Union) {
-			// Of a member that converts to t, as a number widens or a function is called as one of fewer params, that
-			// converted; else t, which may be no member, where a test of a class the union does not hold narrows to it.
+			// Of a member that converts to t, as a number widens, that converted; else t, which may be no member, where a test
+			// of a class the union does not hold narrows to it.
 			const u = this.fat(v)
-			const ms = p.members(f).filter(m => m != t && (kind.widens(m, t) || tk == kind.Func && fits(p, m, t)))
+			const ms = p.members(f).filter(m => m != t && kind.widens(m, t))
 			return this.byMember(u, ms, t, () => {
 				const lacking = p.members(f).filter(m => m != this.own(to) && !ms.includes(m))
 				this.check(this.isa(v, to), miscast(lacking))
@@ -3431,7 +3388,10 @@ class Emitter {
 			})
 		}
 		if (fk == kind.Func && tk == kind.Func) {
-			return this.closure(this.adapter(f, t), [v.v], this.desc(0))
+			if (p.erased(f) != p.erased(t)) {
+				throw bug(`a \`${showType(p, f)}\` used as a \`${showType(p, t)}\``) // which Mono.given adapts
+			}
+			return v.v
 		}
 		if ((fk == kind.Named || fk == kind.Object) && tk == kind.Named && (fk != tk || p.a(f) != p.a(t))) {
 			// Of another class or an object, as mono holds an interface of one: a type param's value cast down, or after
@@ -3572,10 +3532,13 @@ class Emitter {
 			this.ir().icmp("ne", this.tagOf(v.v), this.tag(kind.Null)) else this.isa(v, t)
 	}
 
-	/// Whether v's type, the type of its tag if a union, fits t.
+	/// Whether v's type, the type of its tag if a union, fits t; of an optional value, whether it was given.
 	private isa(v: V, t: i32): Value {
 		const u = this.own(t)
 		const ts = this.p.members(u)
+		if (this.p.kind(v.t) == kind.Optional) {
+			return this.ir().extract(v.v, 1)
+		}
 		if (this.p.kind(v.t) != kind.Union) {
 			return this.bool(ts.includes(v.t))
 		}
@@ -5244,15 +5207,16 @@ class Emitter {
 	/// The fields of a class instance, object, tuple or interface, in order, their types as declared; while learning, the
 	/// type noted as laid out.
 	private layout(t: i32): Slot[] {
-		if (this.facts.phase == "learning" && composite(this.p.kind(t))) {
+		if (this.facts.phase == "learning" && composite(this.kindOf(t))) {
 			this.facts.classes.set(this.norm(t), this.norm(t))
 		}
 		return this.facts.layouts.get(t) ?? put(this.facts.layouts, t, this.slots(t))
 	}
 
 	/// layout's, made.
-	private slots(t: i32): Slot[] {
+	private slots(of: i32): Slot[] {
 		const p = this.p
+		const t = if (p.kind(of) == kind.Alias) p.baseOf(of) else of
 		const [k, a, b] = [p.kind(t), p.a(t), p.b(t)]
 		const slots: Slot[] = []
 		if (k == kind.Named) {

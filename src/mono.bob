@@ -15,7 +15,7 @@ import { Imm } from "./bc/op"
 import { Code, ConstComposite, Module, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, hidden, memberOwner, projection, redacts } from "./resolve"
+import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, func, held, heldAs, hidden, memberOwner, projection, redacts, spelledType, tellers, telling } from "./resolve"
 import { builtin, builtinPath } from "./root"
 
 /// The fact (Names, a, 0) that the code of a module names a, an instance of a generic class.
@@ -58,6 +58,9 @@ export class Mono {
 	private sources = new HashMap[i32, i32[]]()
 	/// The pairs of types convert has seen.
 	private converted = new HashMap[i64, bool]()
+	/// What passes says of each pair of types asked, and those it is working out.
+	private passed = new HashMap[i64, bool]()
+	private passing: i64[] = []
 	/// Lowered constant pool ids.
 	private constMap = new HashMap[i32, i32]()
 	/// Per type, as it is at run time plus 1 (0 if not lowered yet); and the unions among them, in order.
@@ -75,7 +78,8 @@ export class Mono {
 	/// dispatch functions and classes made that are not their module's own.
 	private own = new HashMap[i32, bool]()
 	private apart = new HashMap[i32, bool]()
-	/// Per module, type, member, access and operand (store type or supplied arity), the dispatch function.
+	/// Per module, type, member, access and operand (store type or supplied arity), the dispatch function; or per module
+	/// and two types, the adapter or what tells one (told).
 	private made = new HashMap[[i32, i32, i32, string, i32], i32]()
 	/// The dispatch functions and classes made.
 	private dispatches: i32[] = []
@@ -770,10 +774,10 @@ export class Mono {
 		return out
 	}
 
-	/// Whether converting into t can put a value into one of its interfaces or object types (convert).
+	/// Whether converting into t can put a value into an interface or object type, one of its own or one of those a
+	/// function converted into it takes or gives (convert).
 	private into(t: i32): bool {
-		const p = this.p
-		return p.members(t).some(x => this.ins.abstract(x) || p.kind(x) == kind.Func)
+		return this.p.members(t).some(x => this.ins.abstract(x) || this.p.kind(x) == kind.Func)
 	}
 
 	/// Notes facts as scan makes them.
@@ -885,7 +889,8 @@ export class Mono {
 	}
 
 	/// Notes the members of src that a Cast into to puts into one of its interfaces or object types: each class having
-	/// each of its members, and each interface or object type, unless to holds it as itself; once per src and to.
+	/// each of its members, and each interface or object type, unless to holds it as itself; of a function, what calling
+	/// it as one of to converts: the args into its params, its result into to's. Once per src and to.
 	private convert(src: i32, to: i32) {
 		if (src == to) {
 			return
@@ -902,6 +907,7 @@ export class Mono {
 			return
 		}
 		const targets = p.members(to)
+		const given = (x: i32) => if (p.kind(x) == kind.Optional || p.kind(x) == kind.Throws) p.a(x) else x
 		// A callable can be one arm of a union. Its adapter converts results forward and arguments back.
 		for (const g of p.members(src)) {
 			if (p.kind(g) != kind.Func || targets.includes(g)) {
@@ -909,9 +915,9 @@ export class Mono {
 			}
 			const f = if (p.kind(to) == kind.Func) to else calledAs(p, g, to)
 			if (f != null) {
-				this.convert(p.b(g), p.b(f))
+				this.convert(given(p.b(g)), given(p.b(f)))
 				for (const i of 0 ... min(p.items(f).length, p.items(g).length) - 1) {
-					this.convert(p.items(f)[i], p.items(g)[i])
+					this.convert(given(p.items(f)[i]), given(p.items(g)[i]))
 				}
 			}
 		}
@@ -942,12 +948,13 @@ export class Mono {
 		seen.set(id, true)
 		const p = this.p
 		const c = p.consts[id]
-		const k = p.kind(c.type)
+		const t = held(p, c.type)
+		const k = p.kind(t)
 		if (c.kind == ConstComposite) {
 			for (const i of 0 ... c.items.length - 1) {
 				const item = c.items[i]
 				const it = p.consts[item].type
-				const ft = if (k == kind.Array || k == kind.FixedArray) p.a(c.type) else p.items(c.type)[i]
+				const ft = if (k == kind.Array || k == kind.FixedArray) p.a(t) else p.items(t)[i]
 				if (it != ft && this.into(ft)) {
 					out.append([op.Cast, it, ft])
 				}
@@ -1076,7 +1083,8 @@ export class Mono {
 			if (x.kind != decl.Class) {
 				this.lowered = []
 				const t = x.type
-				x.type = this.low(t)
+				// A function's as its code is called; what makes a value of it casts that to the type that tells it (lower).
+				x.type = if (x.kind == decl.Function) p.holding(t, x => this.low(x)) else this.low(t)
 				if (x.type != t) {
 					p.rawTypes!.set(k, t)
 				}
@@ -1440,7 +1448,7 @@ export class Mono {
 			return
 		}
 		seen.set(t, i)
-		if (this.p.kind(t) == kind.Named) {
+		if (this.p.kind(t) == kind.Named || this.p.kind(t) == kind.Alias) {
 			reach(this.p.a(t))
 		}
 		for (const x of this.p.parts(t)) {
@@ -1481,7 +1489,20 @@ export class Mono {
 				}
 			}
 		} else {
-			r = p.map(t, x => this.low(x))
+			r = p.holding(t, x => this.low(x))
+			// A union tells what it holds by its type, so one made of a type held as others are too is distinct, as two
+			// interfaces may be held as the same classes: a list, tuple or function of one, and a distinct type of those.
+			const parts = switch (k) {
+				case kind.Array, kind.FixedArray: [p.a(t)]
+				case kind.Tuple: p.items(t)
+				case kind.Func: [...p.items(t), p.b(t)]
+				case kind.Alias: p.lists[p.b(t)]
+				default: noTypes
+			}
+			const base = if (k == kind.Alias) this.low(p.baseOf(t)) else r
+			if (k == kind.Alias && base != p.baseOf(t) || parts.some(x => this.merged(x))) {
+				r = this.distinct(t, held(p, base))
+			}
 		}
 		while (this.lows.length <= t) {
 			this.lows.push(0)
@@ -1498,6 +1519,29 @@ export class Mono {
 			this.note(mine)
 		}
 		return r
+	}
+
+	/// Whether another type may be held as t is: an interface or object type held as other than itself, or a union of
+	/// one, as a param's type may be too.
+	private merged(t: i32): bool throws CompileError {
+		const p = this.p
+		return switch (p.kind(t)) {
+			case kind.Union: p.members(t).some(m => this.merged(m))
+			case kind.Optional, kind.Rest, kind.Embed, kind.Throws: this.merged(p.a(t))
+			default: this.ins.abstract(t) && this.low(t) != t
+		}
+	}
+
+	/// Type t, held as r is, as a distinct type of r, an Alias of a decl made in builtin/type.bob, the same in every
+	/// program that holds t as r.
+	private distinct(t: i32, r: i32): i32 {
+		const p = this.p
+		const both = p.type(kind.Tuple, p.list([t, r]))
+		const d = p.decl(p.module(builtinPath("type")), -1, showType(p, t), decl.Alias, both)
+		p.decls[d].type = r
+		p.decls[d].exact = r
+		this.dispatches.push(d)
+		return p.type(kind.Alias, d, 0)
 	}
 
 	/// Adds to fs what signed does of decl d, with members if filled does not hold it: the facts it adds with none seen,
@@ -1621,7 +1665,7 @@ export class Mono {
 			return this.structs.get(t)!
 		}
 		this.structs.set(t, 0)
-		const r = p.map(t, x => this.low(x))
+		const r = p.holding(t, x => this.low(x))
 		const c = this.structs.get(t)!
 		if (c == 0) {
 			this.structs.set(t, r)
@@ -1722,6 +1766,18 @@ export class Mono {
 				} else {
 					c.set(j, op.Call, fn)
 				}
+			} else if (o == op.Cast && info[j] >= 0 && !this.passes(info[j], c.a(j))) {
+				const x = to ?? copied(j)
+				x.at = c.pos[j]
+				this.given(m, x, info[j], c.a(j))
+				to = x
+			} else if (o == op.Is && info[j] >= 0 && p.kind(c.a(j)) != kind.Literal && telling(p, c.a(j))) {
+				const fn = this.told(m, info[j], c.a(j), [])
+				if (to == null) {
+					c.set(j, op.Call, fn)
+				} else {
+					to.add(op.Call, fn)
+				}
 			} else if ((o == op.Field || o == op.SetField)
 				&& r >= 0
 				&& (this.needsDispatch(r, c.a(j))
@@ -1760,6 +1816,11 @@ export class Mono {
 				if (o == op.Const) {
 					a = this.lowerConst(rawA)
 				}
+				if ((o == op.Global || o == op.Closure || o == op.Member) && p.decls[a].kind == decl.Function) {
+					castTo = this.tagged(p.rawType(a))
+				} else if (o == op.Spawn) {
+					castTo = this.tagged(p.type(kind.Func, 0, p.b(p.subst(p.rawType(a), c.b(j)))))
+				}
 				if (castTo >= 0 && to == null) {
 					to = copied(j)
 					to.at = c.pos[j]
@@ -1783,6 +1844,27 @@ export class Mono {
 			}
 		}
 		return to ?? c
+	}
+
+	/// Adds to c, of module m, what makes the value of o on the stack its method d as a function of the type that is
+	/// declared as (spelledType), which its code is not of where that has a literal.
+	private bound(m: i32, c: Code, o: i32, d: i32) throws CompileError {
+		const p = this.p
+		if (p.compares) {
+			c.add(op.Uses, this.ins.instance(p.lang("equal"), p.list([o])))
+		}
+		c.add(op.Member, d)
+		const code = p.rawType(d)
+		if (this.tagged(code) >= 0) {
+			c.add(op.Cast, this.tagged(code))
+		}
+		this.given(m, c, code, spelledType(p, d))
+	}
+
+	/// The type a value of function type t is cast to, as the code it is of is of the type that is held as, else -1.
+	private tagged(t: i32): i32 throws CompileError {
+		const r = this.low(t)
+		return if (this.p.kind(r) == kind.Alias) r else -1
 	}
 
 	/// Immediate x of kind k lowered in place.
@@ -1865,7 +1947,7 @@ export class Mono {
 				c.add(op.Cast, to)
 			}
 		}
-		const ms = ins.flat(t)
+		const ms = this.heldApart(ins.flat(t))
 		if (ms.length > 1) {
 			c.add(op.Local, 0)
 			c.add(op.Match, p.list(ms.map(mt => this.conc(mt))))
@@ -1890,23 +1972,13 @@ export class Mono {
 			const shows = if (how == "()") this.shows(mt, name) else -1
 			const inline = stored >= 0 && embeddedType(p, o, name) >= 0
 			const copy = how == "=" && this.respells(o, name, stored)
-			const ft = if (shows >= 0 || inline) tf else if (method) p.rawType(d) else ins.fieldType(o, name)
+			const ft = if (shows >= 0 || inline) tf else if (method) spelledType(p, d) else ins.fieldType(o, name)
 			const [takes, gives] = shape(p, how, ft)
 			const recv = () => {
 				c.add(op.Local, 0)
 				cast(t, ct)
 			}
-			// The member's params past t's, defaulted, left out as Missing.
-			const pass = () => {
-				for (const i of 0 ... takes.length - 1) {
-					if (i < ps.length) {
-						c.add(op.Local, i + 1)
-						cast(ps[i], this.low(takes[i]))
-					} else {
-						c.add(op.Missing, this.low(takes[i]))
-					}
-				}
-			}
+			const pass = () => this.args(m, c, ps, takes)
 			if (shows >= 0) {
 				c.add(op.Local, 0)
 				cast(t, this.low(mt))
@@ -1927,17 +1999,14 @@ export class Mono {
 				c.add(op.SetField, name)
 			} else if (how == "" && d >= 0 && p.decls[d].kind == decl.Function) {
 				recv()
-				if (p.compares) {
-					c.add(op.Uses, ins.instance(p.lang("equal"), p.list([ins.bindable(mt, name)])))
-				}
-				c.add(op.Member, d)
+				this.bound(m, c, ins.bindable(mt, name), d)
 			} else {
 				recv()
 				pass()
 				c.add(if (how == "=") op.SetField else op.Field, name)
 			}
 			if (result != kind.None) {
-				cast(gives, this.low(result))
+				this.given(m, c, gives, result)
 			}
 			c.add(op.Return)
 		}
@@ -1952,6 +2021,312 @@ export class Mono {
 			else if (stored >= 0 && stored != ins.fieldType(t, name)) `[${showType(p, stored)}]` else ""
 		const k = this.define(m, `.${p.strings[name]}${how}[${showType(p, t)}]${suffix}`, t, types, this.low(result), c)
 		this.made.set([m, t, name, how, operand], k)
+		this.lowered = outer
+		return k
+	}
+
+	/// The first of ts of each type they are held as, as two object types of fields of two interfaces may be held alike.
+	private heldApart(ts: i32[]): i32[] throws CompileError {
+		const seen = new HashMap[i32, bool]()
+		const out: i32[] = []
+		for (const t of ts) {
+			if (!seen.has(this.conc(t))) {
+				seen.set(this.conc(t), true)
+				out.push(t)
+			}
+		}
+		return out
+	}
+
+	/// Whether a Cast alone converts a value of type from to to, both as written: to holds each value of from as what it
+	/// is, a function also being called as one of its own type (adapts).
+	private passes(from: i32, to: i32): bool throws CompileError {
+		const p = this.p
+		if (from == to) {
+			return true
+		} else if (p.kind(from) == kind.Optional || p.kind(to) == kind.Optional) {
+			const inner = (t: i32) => if (p.kind(t) == kind.Optional) p.a(t) else t
+			return this.passes(inner(from), inner(to))
+		}
+		const at = pair(from, to)
+		if (this.passing.includes(at)) {
+			return true // as far as the types refer to themselves
+		}
+		const known = this.passed.get(at)
+		if (known != null) {
+			return known
+		}
+		this.passing.push(at)
+		const r = p.members(from).every(m => this.way(m, from, to) == m)
+		this.passing.pop()
+		if (!r || this.passing.length == 0) {
+			this.passed.set(at, r)
+		}
+		return r
+	}
+
+	/// The type that m, one of from's, is converted to to by way of (heldAs); m itself where a Cast does.
+	private way(m: i32, from: i32, to: i32): i32 throws CompileError {
+		const p = this.p
+		const h = heldAs(p, m, to, from)
+		return if (func(p, m) != null && func(p, h) != null && this.low(h) == this.low(m) && !this.adapts(m, h)) m else h
+	}
+
+	/// Whether a function of type f is not one of type t as it is: its code takes or gives a value in another form, or one
+	/// that says another member of a union.
+	private adapts(f: i32, t: i32): bool throws CompileError {
+		const p = this.p
+		const [a, b] = [func(p, f)!, func(p, t)!]
+		if (p.erased(p.norm(this.low(f))) != p.erased(p.norm(this.low(t))) || !this.passes(p.b(a), p.b(b))) {
+			return true
+		}
+		for (const i of 0 ... p.items(b).length - 1) {
+			if (!this.passes(p.items(b)[i], p.items(a)[i])) {
+				return true
+			}
+		}
+		return false
+	}
+
+	/// Adds to c, of module m, what converts the value it pushed, a from, to to, both as written. All that says which member
+	/// of a union a value becomes is here: by way of what to holds it as (heldAs), of a union each member on its own; an
+	/// optional one, a Local, only where it was given; a function where to takes one of another type by an adapter.
+	private given(m: i32, c: Code, from: i32, to: i32) throws CompileError {
+		const p = this.p
+		const cast = (from: i32, to: i32) => {
+			if (this.low(from) != this.low(to)) {
+				c.add(op.Cast, this.low(to))
+			}
+		}
+		if (this.passes(from, to)) {
+			return cast(from, to)
+		}
+		if (p.kind(from) == kind.Optional && p.kind(to) == kind.Optional) {
+			const last = c.ops.length - 1
+			if (c.ops[last] == op.Missing) {
+				return cast(from, to)
+			} else if (c.ops[last] != op.Local) {
+				throw bug("an optional value that is no param's")
+			}
+			const l = c.a(last)
+			c.add(op.Is, this.low(p.a(from)))
+			c.add(op.If, this.low(to))
+			c.add(op.Local, l)
+			c.add(op.Cast, this.low(p.a(from)))
+			this.given(m, c, p.a(from), p.a(to))
+			c.add(op.Cast, this.low(to))
+			c.add(op.Else)
+			c.add(op.Missing, this.low(to))
+			c.add(op.End)
+			return
+		}
+		if (p.kind(to) == kind.Optional) {
+			this.given(m, c, from, p.a(to))
+			c.add(op.Cast, this.low(to))
+			return
+		}
+		if (p.kind(from) == kind.Optional) {
+			c.add(op.Cast, this.low(p.a(from)))
+			return this.given(m, c, p.a(from), to)
+		}
+		const way = (x: i32) => this.way(x, from, to)
+		const convert = (x: i32) => {
+			const h = way(x)
+			if (h != x && func(p, x) != null && func(p, h) != null && this.adapts(x, h)) {
+				c.add(op.Member, this.adapter(m, x, h))
+				c.add(op.Cast, this.low(h))
+			} else {
+				cast(x, h)
+			}
+			cast(h, to)
+		}
+		const ms = p.members(from)
+		// A literal is held as its base: where another held as that goes another way, its value tells.
+		const told = (x: i32) => p.kind(x) == kind.Literal
+			&& ms.some(y => y != x && this.low(y) == this.low(x) && (way(y) != y || way(x) != x) && way(y) != way(x))
+		const steps = ms.filter(told)
+		for (const x of ms.filter(x => !told(x) && way(x) != x)) {
+			if (!steps.some(y => !told(y) && this.low(y) == this.low(x) && way(y) == way(x))) {
+				steps.push(x)
+			}
+		}
+		// Of all converted, the last is what is left.
+		const all = ms.every(x => told(x) || way(x) != x)
+		if (all && steps.length == 1) {
+			cast(from, steps[0])
+			return convert(steps[0])
+		}
+		const l = c.local(0, this.low(from))
+		c.add(op.SetLocal, l)
+		const tested = if (all) steps.slice(0, steps.length - 1) else steps
+		for (const x of tested) {
+			c.add(op.Local, l)
+			c.add(op.Is, this.low(x))
+			if (told(x)) {
+				const v = this.ins.valueOf(x).op!
+				c.add(op.If, kind.Bool)
+				c.add(op.Local, l)
+				cast(from, x)
+				c.add(v.op, v.a, v.b)
+				c.add(op.Eq)
+				c.add(op.Else)
+				c.add(op.False)
+				c.add(op.End)
+			}
+			c.add(op.If, this.low(to))
+			c.add(op.Local, l)
+			cast(from, x)
+			convert(x)
+			c.add(op.Else)
+		}
+		c.add(op.Local, l)
+		if (all) {
+			cast(from, steps[steps.length - 1])
+			convert(steps[steps.length - 1])
+		} else {
+			cast(from, to)
+		}
+		for (const _ of tested) {
+			c.add(op.End)
+		}
+	}
+
+	/// The function of module m that tells whether a value of type v is a t, both as written: of what it may be held as,
+	/// that which is a t by its type, a literal by its value, and an object type, whose fields are typed without literals
+	/// (Program.own), by those of its fields of literal types, but of no interface seen, one that refers to itself being
+	/// told no further.
+	private told(m: i32, v: i32, t: i32, seen: i32[]): i32 throws CompileError {
+		const p = this.p
+		const key: [i32, i32, i32, string, i32] = [m, v, p.list(seen), "is", t]
+		const found = this.made.get(key)
+		if (found != null) {
+			return found
+		}
+		const outer = this.lowered
+		this.lowered = []
+		const c = new Code()
+		c.local(0, this.low(v))
+		const ms = this.heldApart(this.ins.flat(v))
+		if (ms.length > 1) {
+			c.add(op.Local, 0)
+			c.add(op.Match, p.list(ms.map(x => this.conc(x))))
+		}
+		for (const x of ms) {
+			if (x != ms[0]) {
+				c.add(op.Else)
+			}
+			this.tells(m, c, x, t, seen)
+			c.add(op.Return)
+		}
+		if (ms.length > 1) {
+			c.add(op.End)
+		}
+		if (ms.length != 1) {
+			c.add(op.Unreachable)
+		}
+		c.add(op.End)
+		const k = this.define(m, `.is[${showType(p, v)}, ${showType(p, t)}]`, p.type(kind.Tuple, p.list([v, t, ...seen])), [this.low(v)],
+			kind.Bool, c)
+		this.made.set(key, k)
+		this.lowered = outer
+		return k
+	}
+
+	/// Adds to c, of module m, whether its param, held as an x, is a t (told).
+	private tells(m: i32, c: Code, x: i32, t: i32, seen: i32[]) throws CompileError {
+		const p = this.p
+		const value = () => {
+			c.add(op.Local, 0)
+			if (c.locals[0].type != this.conc(x)) {
+				c.add(op.Cast, this.conc(x))
+			}
+		}
+		// The members of t that x may be one of, by value; of one that it is anyway, no test.
+		const ts = p.members(t).filter(u => {
+			return if (p.kind(u) == kind.Literal) p.a(u) == x
+				else this.conc(x) == this.conc(u) || this.ins.abstract(u) && fits(p, x, u)
+		})
+		const fields = (u: i32) => if (p.kind(x) == kind.Object && this.ins.abstract(u)) tellers(p, u, seen) else []
+		if (ts.length == 0 || ts.some(u => p.kind(u) != kind.Literal && fields(u).length == 0)) {
+			c.add(if (ts.length == 0) op.False else op.True)
+			return
+		}
+		for (const u of ts) {
+			if (u != ts[0]) {
+				c.add(op.If, kind.Bool)
+				c.add(op.True)
+				c.add(op.Else)
+			}
+			if (p.kind(u) == kind.Literal) {
+				const lit = this.ins.valueOf(u).op!
+				value()
+				c.add(lit.op, lit.a, lit.b)
+				c.add(op.Eq)
+				continue
+			}
+			const fs = fields(u)
+			for (const f of fs) {
+				if (f != fs[0]) {
+					c.add(op.If, kind.Bool)
+				}
+				value()
+				c.add(op.Field, f[0])
+				const within = if (p.kind(u) == kind.Named) [...seen, u] else seen
+				c.add(op.Call, this.told(m, this.ins.fieldType(x, f[0]), f[1], within))
+			}
+			for (const _ of 1 ... fs.length - 1) {
+				c.add(op.Else)
+				c.add(op.False)
+				c.add(op.End)
+			}
+		}
+		for (const _ of 1 ... ts.length - 1) {
+			c.add(op.End)
+		}
+	}
+
+	/// Adds to c the args of a call of takes, from its locals from 1 on, of types ps: a param past those, defaulted, is
+	/// left out.
+	private args(m: i32, c: Code, ps: i32[], takes: i32[]) throws CompileError {
+		for (const i of 0 ... takes.length - 1) {
+			if (i < ps.length) {
+				c.add(op.Local, i + 1)
+				this.given(m, c, ps[i], takes[i])
+			} else {
+				c.add(op.Missing, this.low(takes[i]))
+			}
+		}
+	}
+
+	/// The function of module m that a function of type f, bound to it by a Member, is as one of type t ([Function
+	/// types]): it takes that, then t's args, each converted to f's param, and converts f's result to t's.
+	private adapter(m: i32, f: i32, t: i32): i32 throws CompileError {
+		const p = this.p
+		const key: [i32, i32, i32, string, i32] = [m, f, 0, "adapt", t]
+		const found = this.made.get(key)
+		if (found != null) {
+			return found
+		}
+		const outer = this.lowered
+		this.lowered = []
+		const [a, b] = [func(p, f)!, func(p, t)!]
+		const types = [this.low(f), ...p.items(b).map(x => this.low(x))]
+		const c = new Code()
+		for (const x of types) {
+			c.local(0, x)
+		}
+		const name = `.adapt[${showType(p, f)}, ${showType(p, t)}]`
+		const k = this.define(m, name, p.type(kind.Tuple, p.list([f, t])), types, this.low(p.b(b)), c)
+		this.made.set(key, k) // before its code, as the types may refer to themselves
+		c.add(op.Local, 0)
+		this.args(m, c, p.items(b), p.items(a))
+		c.add(op.CallRef, p.items(a).length)
+		if (p.b(a) != kind.None && p.b(b) != kind.None) {
+			this.given(m, c, p.b(a), p.b(b))
+		}
+		c.add(op.Return)
+		c.add(op.End)
+		this.typeFacts(k)
 		this.lowered = outer
 		return k
 	}
@@ -2004,10 +2379,7 @@ export class Mono {
 				const d = ins.memberOf(o, name)
 				value()
 				if (d >= 0 && p.decls[d].kind == decl.Function) {
-					if (p.compares) {
-						c.add(op.Uses, ins.instance(p.lang("equal"), p.list([ins.bindable(v, name)])))
-					}
-					c.add(op.Member, d)
+					this.bound(m, c, ins.bindable(v, name), d)
 				} else {
 					c.add(op.Field, name)
 				}
@@ -2015,8 +2387,8 @@ export class Mono {
 					if (from != to) {
 						c.add(op.Call, this.copying(m, from, to))
 					}
-				} else if (this.low(from) != this.low(to)) {
-					c.add(op.Cast, this.low(to))
+				} else {
+					this.given(m, c, from, to)
 				}
 				n++
 			})
@@ -2057,7 +2429,7 @@ export class Mono {
 		for (const x of ps) {
 			c.local(0, this.low(x))
 		}
-		const vs = this.ins.flat(t)
+		const vs = this.heldApart(this.ins.flat(t))
 		if (vs.length > 1) {
 			c.add(op.Local, ps.length - 1)
 			c.add(op.Match, p.list(vs.map(v => this.conc(v))))

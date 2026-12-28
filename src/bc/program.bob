@@ -378,10 +378,10 @@ export class Program {
 	}
 
 	constNull(): i32 { return this.addConst(ConstNull, kind.Null, 0, []) }
-	constBool(v: bool): i32 { return this.addConst(ConstBool, kind.Bool, if (v) 1 else 0, []) }
+	constBool(t: i32, v: bool): i32 { return this.addConst(ConstBool, t, if (v) 1 else 0, []) }
 	constInt(t: i32, v: i64): i32 { return this.addConst(ConstInt, t, this.int(v), []) }
 	constFloat(t: i32, bits: i64): i32 { return this.addConst(ConstFloat, t, this.int(bits), []) }
-	constStr(s: i32): i32 { return this.addConst(ConstStr, kind.String, s, []) }
+	constStr(t: i32, s: i32): i32 { return this.addConst(ConstStr, t, s, []) }
 	constBlob(t: i32, bytes: i32): i32 { return this.addConst(ConstBlob, t, bytes, []) }
 	constComposite(t: i32, items: i32[]): i32 { return this.addConst(ConstComposite, t, 0, items) }
 
@@ -460,6 +460,24 @@ export class Program {
 			}
 		}
 		return if (out.length == 1) out[0] else this.row(kind.Union, this.list(out), 0)
+	}
+
+	/// t as map makes it, f giving what a value of each type is held as, but the literal types an array's or tuple's
+	/// elements, an object's fields or a function's params and result are of, or a distinct type's args, which only its
+	/// type tells once it is in a union ([Literal types]).
+	holding[E](t: i32, f: (t: i32) => i32 throws E): i32 throws E {
+		const ks = [kind.Array, kind.FixedArray, kind.Tuple, kind.Object, kind.Func, kind.Optional, kind.Alias]
+		if (!ks.includes(this.kinds[t])) {
+			return this.map(t, f)
+		}
+		return this.map(t, x => {
+			const ms = this.members(x)
+			const ls = ms.filter(m => this.kinds[m] == kind.Literal)
+			if (ls.length == 0 || ls.length == ms.length) {
+				return if (ls.length == 0) f(x) else x
+			}
+			return this.union([...ls, f(this.union(ms.filter(m => !ls.includes(m))))])
+		})
 	}
 
 	/// t with each type it is made of mapped by f, a union's members made one again, a Member of a type now known
@@ -595,7 +613,7 @@ export class Program {
 	/// The base of distinct type t, an Alias (src/check.bob, [Type aliases]): its alias's exact type, of t's args.
 	baseOf(t: i32): i32 { return this.subst(this.decls[this.as[t]].exact, this.bs[t]) }
 	/// t as its values are held: a literal type or distinct one as its base, a rest or embed as what it holds, another
-	/// re-made of its parts as tagged (own), a union's of which may collapse; equal types have equal ids. What the back
+	/// re-made of its parts as tagged (own; holding), a union's of which may collapse; equal types have equal ids. What the back
 	/// ends tell the members of a union by, and so what a type test compares.
 	norm(t: i32): i32 {
 		while (this.norms.length <= t) {
@@ -606,7 +624,7 @@ export class Program {
 				case kind.Literal, kind.Rest, kind.Embed: this.norm(this.as[t])
 				case kind.Alias: this.norm(this.baseOf(t))
 				case kind.Named: t
-				default: this.map(t, x => this.own(x))
+				default: this.holding(t, x => this.own(x))
 			}
 			this.norms[t] = n
 		}
@@ -630,6 +648,46 @@ export class Program {
 		return if (this.kinds[t] != kind.Union || ms.length == 0) t
 			else if (ms.includes(k)) k
 			else ms[0]
+	}
+
+	/// t with each literal type in it as its base: types of one erased are made alike, so that a value of one is, as it is,
+	/// one of the other. A union in it keeps the literals its members hold, as its values are tagged with those.
+	erased(t: i32): i32 {
+		const k = this.kinds[t]
+		const a = this.as[t]
+		const b = this.bs[t]
+		const list = () => this.list(this.lists[a].map(x => this.erased(x)))
+		return switch (k) {
+			case kind.Literal: a
+			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray: this.type(k, this.erased(a), b)
+			case kind.Tuple, kind.Object: this.type(k, list(), b)
+			case kind.Func: this.type(k, list(), this.erased(b))
+			case kind.Union: this.union(this.lists[a].map(m => if (this.kinds[m] == kind.Literal) this.as[m] else m))
+			default: t
+		}
+	}
+
+	/// The type a value of type m is held as in t, or in union t the member, as src/check.bob's heldAs has it, where a
+	/// type arg may be any type ([Assignability]): m if a member, or a literal of one; else of a distinct type, what its
+	/// base is, as is one where t lists literals of that, read as one; of a number, the member it widens to; of a string
+	/// or bool literal, the distinct type of its base; m where none is.
+	heldIn(t: i32, m: i32): i32 {
+		const ms = this.members(t)
+		const k = this.kinds[m]
+		if (ms.includes(m) || k == kind.Literal && ms.includes(this.as[m])) {
+			return m
+		}
+		if (k == kind.Alias) {
+			const b = this.baseOf(m)
+			const h = this.heldIn(t, b)
+			return if (ms.includes(h) || ms.some(x => this.kinds[x] == kind.Literal && this.as[x] == h)) h else m
+		}
+		const b = if (k == kind.Literal) this.as[m] else m
+		if (kind.isInt(b) || kind.isFloat(b)) {
+			const n = this.numberIn(t, b)
+			return if (n == t) m else n
+		}
+		return if (k != kind.Literal) m else ms.find(x => this.kinds[x] == kind.Alias && this.baseOf(x) == b) ?? m
 	}
 
 	/// The types t is made of, a distinct type of its args and base.
@@ -674,11 +732,16 @@ export class Program {
 	field(t: i32, name: i32): i32 {
 		const n = this.lists[this.as[t]].length
 		for (const i of 0 ... n - 1) {
-			if ((if (this.kinds[t] == kind.Object) this.names[this.bs[t]][2 * i] else this.elementName(i)) == name) {
+			if (this.partName(t, i) == name) {
 				return i
 			}
 		}
 		return -1
+	}
+
+	/// The name of field i of object or tuple type t, a Str.
+	partName(t: i32, i: i32): i32 {
+		return if (this.kinds[t] == kind.Object) this.names[this.bs[t]][2 * i] else this.elementName(i)
 	}
 
 	/// The name of a tuple's element i, `"0"`, `"1"`, …, a Str.
@@ -690,8 +753,8 @@ export class Program {
 	}
 
 	/// Member name of t where t tells it, as reflection gives it ([Reflection]): an array's or fixed array's elem, a
-	/// function's result or params[i], an instance's generic, another closed type's base itself,
-	/// or a distinct type's base's elem. Otherwise keep a Member.
+	/// function's result or params[i], an instance's generic, a distinct type's own
+	/// base, another closed type itself as its base, or a distinct type's base's elem. Otherwise keep a Member.
 	private typeMember(t: i32, name: i32): i32 {
 		const k = this.kinds[t]
 		const s = this.strings[name]
@@ -706,7 +769,7 @@ export class Program {
 			return this.row(k, this.as[t], 0)
 		}
 		if (s == "base" && this.closed(t)) {
-			return t
+			return if (k == kind.Alias) this.baseOf(t) else t
 		}
 		const ps = if (k == kind.Func) this.items(t) else []
 		const declared = (x: i32) => if (this.kinds[x] == kind.Optional) this.as[x] else x
@@ -930,16 +993,18 @@ export class Program {
 			y.env = env
 			y.mods = x.mods
 			y.doc = x.doc
-			y.type = this.subst(this.rawType(g), env)
-			if (x.descriptors()) {
-				const runtime = this.items(y.type).filter(t => !this.holdsType(t))
-				y.type = this.type(kind.Func, this.list(runtime), this.b(y.type))
-			}
+			y.type = this.running(g, this.subst(this.rawType(g), env))
 			this.decls.push(y)
 		}
 		this.instances.set(pair(g, env), d)
 		this.instances.set(pair(d, 0), d) // as a type lowered names it
 		return d
+	}
+
+	/// Type t of an instance of decl g as its code runs: without g's descriptor params, which its env has (descriptors).
+	running(g: i32, t: i32): i32 {
+		return if (!this.decls[g].descriptors()) t
+			else this.type(kind.Func, this.list(this.items(t).filter(x => !this.holdsType(x))), this.b(t))
 	}
 
 	/// The class or interface decl d is a member of, or -1.

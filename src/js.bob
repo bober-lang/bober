@@ -19,7 +19,7 @@ import { showType } from "./bc/show"
 import { listed, miscast } from "./emit"
 import { specifier } from "./dts"
 import { CompileError, bug } from "./error"
-import { boundKey, calledAs, fits } from "./resolve"
+import { boundKey } from "./resolve"
 import { builtinPath } from "./root"
 
 /// Translates p, monomorphized for its module main, into the ES module at path, whose export start($h) runs main, or
@@ -89,8 +89,8 @@ class Js {
 	private pending: (() => void throws CompileError | ParseError)[] = []
 	/// Async call-graph reverse edges: callee node -> callers that must be async if callee is. A node is d:D function
 	/// or test decl D, i:D var or field D's initializer, a:D lazy var D's accessor, init the program's initialization,
-	/// c:C class C's initializer, t:T any function value of type T, h:N host import N, s:D the showing of a thrown
-	/// value by D, and ad:F:T the adapter of a function of type F to T.
+	/// c:C class C's initializer, t:T any function value of type T (valued), h:N host import N, and s:D the showing of
+	/// a thrown value by D.
 	private rev = new HashMap[string, string[]]()
 	// The function being emitted.
 	private curNode = ""
@@ -302,7 +302,7 @@ class Js {
 	}
 
 	/// Emits function name of module m, which runs the code build emits but the first time, as $flag tells.
-	private once(flag: string, name: string, node: string, m: i32, build: () => void throws ParseError) {
+	private once(flag: string, name: string, node: string, m: i32, build: () => void throws ParseError | CompileError) {
 		this.top.push(`let $${flag} = false;`)
 		this.emitFn(name, node, m, [], () => {
 			this.emit(`if ($${flag}) return;`)
@@ -533,8 +533,8 @@ class Js {
 			case op.CallRef:
 				const xs = this.popN(n)
 				const f = this.pop()
-				const callArgs = this.args(xs, p.items(f.t))
-				this.pushCall(`t:${this.bare(f.t)}`, `${f.e}(${callArgs.join(", ")})`, p.b(f.t))
+				const ft = this.norm(f.t)
+				this.pushCall(this.valued(f.t), `${f.e}(${this.args(xs, p.items(ft)).join(", ")})`, p.b(ft))
 			case op.Drop: this.stack.pop()
 			case op.Local: this.push(this.load(n), c.locals[n].type)
 			case op.SetLocal: this.setLocal(n, this.pop())
@@ -559,7 +559,9 @@ class Js {
 			case op.Missing: this.stack.push({ e: "", t: this.norm(n) })
 			case op.Member:
 				const obj = this.pop()
-				if (p.decls[n].kind == decl.Function) {
+				if (p.decls[n].kind == decl.Function && p.decls[n].owner < 0) {
+					this.adapt(n, obj)
+				} else if (p.decls[n].kind == decl.Function) {
 					this.push(this.bound(n, obj), p.decls[n].type)
 				} else {
 					this.field(obj, p.decls[n].name)
@@ -589,7 +591,7 @@ class Js {
 			case op.Closure:
 				const ls = c.items(c.c(i)).map(l => this.locals[l])
 				const ft = this.norm(p.decls[n].type)
-				this.edge(`t:${ft}`, `d:${n}`)
+				this.edge(this.valued(ft), `d:${n}`)
 				if (p.compares) {
 					const id = boundKey(p, n, t => `${this.norm(t)}`) ?? this.fn(n)
 					const eq = this.capturesEq(this.fn(n), c.items(c.c(i)).map(l => c.locals[l].type))
@@ -682,7 +684,7 @@ class Js {
 			if (f.o == op.Default) {
 				this.setLocal(f.local, this.pop())
 			} else if (f.slot != "") {
-				this.emit(`${f.slot} = ${this.cast(this.pop(), f.t)};`)
+				this.emit(`${f.slot} = ${this.args([this.pop()], [f.t])[0]};`)
 			}
 		}
 		this.stack = this.stack.slice(0, f.height)
@@ -727,11 +729,11 @@ class Js {
 	private each(l: i32, i: i32): i32 {
 		const popped = this.pop()
 		const xs: V = { e: this.keep(popped.e), t: popped.t }
-		if (this.p.kind(xs.t) == kind.Tuple) {
+		if (this.kindOf(xs.t) == kind.Tuple) {
 			const end = this.code.next(i)
 			const base = this.sBase
 			this.sBase = this.sCur
-			for (const e of 0 ... this.p.items(xs.t).length - 1) {
+			for (const e of 0 ... this.p.items(this.norm(xs.t)).length - 1) {
 				this.open(op.Each, kind.None)
 				this.field(xs, this.p.elementName(e))
 				this.renew(l)
@@ -915,7 +917,7 @@ class Js {
 				const f = this.pop()
 				const threw = this.spill("false")
 				const err = this.temp()
-				this.emit(`try {\n${this.calls(`t:${this.bare(f.t)}`, `${f.e}()`)};\n} catch (${err}) {\nif (!(${err} instanceof $B)) throw ${err};\n${into.e}.f0 = ${err};\n${threw} = true;\n}`)
+				this.emit(`try {\n${this.calls(this.valued(f.t), `${f.e}()`)};\n} catch (${err}) {\nif (!(${err} instanceof $B)) throw ${err};\n${into.e}.f0 = ${err};\n${threw} = true;\n}`)
 				this.stack.push({ e: threw, t: this.own(ret) })
 			case "rethrow":
 				this.emit(`throw ${this.pop().e}.f0;`)
@@ -938,8 +940,10 @@ class Js {
 			const held = given && this.p.kind(xs[k].t) == kind.Optional
 			if (!given) {
 				r.push(if (this.p.kind(ps[k]) == kind.Rest) "[]" else "undefined")
+			} else if (held && opt && this.norm(xs[k].t) == this.norm(ps[k])) {
+				r.push(xs[k].e)
 			} else if (held) {
-				const inner: V = { e: xs[k].e, t: this.p.a(xs[k].t) }
+				const inner: V = { e: xs[k].e, t: this.own(this.p.a(xs[k].t)) }
 				// A conversion can emit statements, including a union tag read.
 				const arg = this.spill("undefined")
 				const set = this.nested(() => this.emit(`${arg} = ${this.cast(inner, t)};`))
@@ -992,22 +996,33 @@ class Js {
 			throw new CompileError(`\`${this.name(d)}\` comes from TypeScript typings, so it can only be called directly`)
 		} else if (x.code() == null) {
 			const h = this.name(d)
-			this.edge(`t:${ft}`, `h:${h}`)
+			this.edge(this.valued(ft), `h:${h}`)
 			const k = this.kindOf(this.p.b(ft))
 			return this.told(`(..._a) => ${wrapHost(`$h.${h}(..._a)`, k)}`, h, "[]", "null")
 		}
-		this.edge(`t:${ft}`, `d:${d}`)
+		this.edge(this.valued(ft), `d:${d}`)
 		return this.told(if (this.closures.has(d)) `${this.fn(d)}.bind(null, null)` else this.fn(d), this.fn(d), "[]",
 			"null")
 	}
 
 	/// Method d bound to obj.
 	private bound(d: i32, obj: V): string {
-		this.edge(`t:${this.norm(this.p.decls[d].type)}`, `d:${d}`)
+		this.edge(this.valued(this.p.decls[d].type), `d:${d}`)
 		const self = this.upcast(obj, this.p.decls[d].owner) ?? obj
 		const e = self.e
 		const eq = if (this.p.compares) this.capturesEq(`${this.fn(d)}_bound`, [self.t]) else ""
 		return this.told(`${this.fn(d)}.bind(null, ${e})`, `${this.fn(d)} bound`, `[{ v: ${e} }]`, eq)
+	}
+
+	/// Pushes d, an adapter (Mono.adapter), bound to f, the function it calls, which alone tells it from others.
+	private adapt(d: i32, f: V) {
+		const p = this.p
+		const ps = p.items(p.decls[d].type)
+		const t = p.type(kind.Func, p.list(ps.slice(1, ps.length)), p.b(p.decls[d].type))
+		this.edge(this.valued(t), `d:${d}`)
+		const e = this.spill(this.cast(f, ps[0]))
+		const g = `${this.fn(d)}.bind(null, ${e})`
+		this.push(if (!p.compares) g else `Object.assign(${g}, { $i: ${e}.$i, $e: ${e}.$e, $q: ${e}.$q })`, t)
 	}
 
 	/// Function value f, which may name its env _e; of a program that compares functions (Program.compares) with $i,
@@ -1046,34 +1061,6 @@ class Js {
 			})
 		}
 		return f
-	}
-
-	/// Function value f adapted to type to.
-	private adapt(f: V, to: i32): string {
-		const p = this.p
-		const from = this.norm(f.t)
-		const toNorm = this.norm(to)
-		const name = `$adapt_${from}_${toNorm}`
-		const node = `ad:${from}:${toNorm}`
-		if (!this.made.has(name)) {
-			this.made.set(name, true)
-			const m = this.mod
-			this.pending.push(() => {
-				const ps = p.items(toNorm)
-				this.emitFn(name, node, m, pnames(ps.length, ["_f"]), () => {
-					this.ret = p.b(toNorm)
-					const xs: V[] = []
-					for (const i of 0 ... ps.length - 1) {
-						xs.push({ e: `_p${i}`, t: this.own(ps[i]) })
-					}
-					this.pushCall(`t:${from}`, `_f(${this.args(xs, p.items(from)).join(", ")})`, p.b(from))
-					this.return()
-				})
-			})
-		}
-		this.edge(`t:${toNorm}`, node)
-		const g = `${name}.bind(null, ${f.e})`
-		return if (!p.compares) g else `Object.assign(${g}, { $i: ${f.e}.$i, $e: ${f.e}.$e, $q: ${f.e}.$q })`
 	}
 
 	/// Whether d is Array's push, pop or slice, or FixedArray's slice, which are JS Array's.
@@ -1239,7 +1226,7 @@ class Js {
 
 	/// Field at, as JS that reads or assigns it.
 	private read(at: Place): string {
-		return if (this.p.kind(at.v.t) == kind.Tuple) `${at.v.e}[${at.k}]` else `${at.v.e}.f${at.k}`
+		return if (this.kindOf(at.v.t) == kind.Tuple) `${at.v.e}[${at.k}]` else `${at.v.e}.f${at.k}`
 	}
 
 	/// obj as an instance of class decl c: obj, or a mixin embedded in it; null if neither.
@@ -1265,7 +1252,7 @@ class Js {
 	private copy(src: V, dst: V) {
 		const p = this.p
 		if (p.kind(src.t) == kind.Union) {
-			for (const m of p.members(src.t).filter(m => [kind.Named, kind.Object, kind.Tuple].includes(p.kind(m)))) {
+			for (const m of p.members(src.t).filter(m => [kind.Named, kind.Object, kind.Tuple].includes(this.kindOf(m)))) {
 				const inner = this.nested(() => this.copy({ e: this.spill(this.unbits(src, m)), t: m }, dst))
 				this.emit(`if (${this.is(src, m)}) {\n${inner}\n}`)
 			}
@@ -1305,10 +1292,10 @@ class Js {
 		if (k == kind.Array || k == kind.FixedArray) {
 			const e = p.a(n)
 			if (spreads.length == 0) {
-				this.push(`[${vs.map(v => this.cast(v, e)).join(", ")}]`, n)
+				this.push(`[${vs.map(v => this.cast(v, e)).join(", ")}]`, t)
 				return
 			}
-			const r: V = { e: this.spill("[]"), t: n }
+			const r: V = { e: this.spill("[]"), t: this.own(t) }
 			for (const i of 0 ... vs.length - 1) {
 				if (spreads.includes(i)) {
 					this.forEach(vs[i], x => this.emit(`${r.e}.push(${this.cast(x, e)});`))
@@ -1329,7 +1316,7 @@ class Js {
 					f++
 				}
 			}
-			this.stack.push(r)
+			this.stack.push({ e: r.e, t: this.own(t) })
 		}
 	}
 
@@ -1342,10 +1329,10 @@ class Js {
 		const k = p.kind(n)
 		switch (c.kind) {
 			case ConstNull: this.pushConst("null", kind.Null)
-			case ConstBool: this.pushConst(if (c.val != 0) "true" else "false", kind.Bool)
+			case ConstBool: this.pushConst(if (c.val != 0) "true" else "false", t)
 			case ConstInt: this.pushConst(jsInt(p.ints[c.val], k), t)
 			case ConstFloat: this.pushConst(jsFloat(p.ints[c.val], k == kind.F32), t)
-			case ConstStr: this.pushConst(jsStr(p.strings[c.val]), kind.String)
+			case ConstStr: this.pushConst(jsStr(p.strings[c.val]), t)
 			case ConstBlob:
 				const e = p.a(n)
 				const raw = p.strings[c.val]
@@ -1367,7 +1354,7 @@ class Js {
 						default: jsInt(u as i64, e)
 					})
 				}
-				this.push(`[${xs.join(", ")}]`, n)
+				this.push(`[${xs.join(", ")}]`, t)
 			case ConstComposite:
 				const vs: V[] = []
 				for (const x of c.items) {
@@ -1397,8 +1384,8 @@ class Js {
 	/// Runs f on each element of xs, an array, fixed array, string or tuple.
 	private forEach[E](xs: V, f: (x: V) => void throws E) throws E | CompileError {
 		const p = this.p
-		if (p.kind(xs.t) == kind.Tuple) {
-			for (const i of 0 ... p.items(xs.t).length - 1) {
+		if (this.kindOf(xs.t) == kind.Tuple) {
+			for (const i of 0 ... p.items(this.norm(xs.t)).length - 1) {
 				this.field(xs, p.elementName(i))
 				f(this.pop())
 			}
@@ -1467,11 +1454,10 @@ class Js {
 		const t = this.bare(to)
 		const fk = this.kindOf(f)
 		const tk = p.kind(t)
-		const called = if (tk == kind.Union && fk == kind.Func && !this.holds(t, f)) calledAs(p, f, t) else null
 		if (f == t) {
 			return v.e
-		} else if (called != null) {
-			return this.box({ e: this.spill(this.cast(v, called)), t: called }, t)
+		} else if (fk == kind.Optional) {
+			return this.cast({ e: v.e, t: this.own(p.a(f)) }, to)
 		} else if (tk == kind.Union && isScalar(fk) && !this.holds(t, f)) {
 			const m = p.numberIn(t, fk)
 			if (m == t) {
@@ -1484,19 +1470,17 @@ class Js {
 		} else if (tk == kind.Union) {
 			return this.box(v, t)
 		} else if (fk == kind.Union) {
-			// Of a member that converts to t, as a number widens or a function fitting t is called as one of fewer
-			// params, that converted; else t, checked.
-			const ms = p.members(f).filter(m => m != t && (kind.widens(m, t) || tk == kind.Func && fits(p, m, t)))
+			// Of a member that converts to t, as a number widens, that converted; else t, checked.
+			const ms = p.members(f).filter(m => m != t && kind.widens(m, t))
 			const lacking = p.members(f).filter(m => m != this.own(to) && !ms.includes(m))
 			if (ms.length == 0) {
 				this.check(this.isa(v, to), miscast(lacking))
 				return this.unbits(v, t)
 			}
-			const o = if (p.kind(to) == kind.Alias) to else t
-			this.check(this.isIn(v, [o, ...ms]), miscast(lacking))
+			this.check(this.isIn(v, [this.own(to), ...ms]), miscast(lacking))
 			const r = this.spill("null")
-			if (this.holds(f, o)) {
-				this.emit(`if (${this.is(v, o)}) { ${r} = ${this.unbits(v, o)}; }`)
+			if (this.holds(f, to)) {
+				this.emit(`if (${this.is(v, this.own(to))}) { ${r} = ${this.unbits(v, t)}; }`)
 			}
 			for (const m of ms) {
 				const set = this.nested(() => {
@@ -1506,13 +1490,13 @@ class Js {
 				this.emit(`if (${this.is(v, m)}) {\n${set}\n}`)
 			}
 			return r
-		} else if (fk == kind.Func && tk == kind.Func) {
-			return this.adapt(v, t)
+		} else if (fk == kind.Func && tk == kind.Func && p.erased(this.norm(f)) != p.erased(t)) {
+			throw bug(`a \`${showType(p, f)}\` used as a \`${showType(p, t)}\``) // which Mono.given adapts
 		} else if (isScalar(fk) && isScalar(tk)) {
 			return this.convert(v.e, fk, tk)
 		} else if (fk == kind.Null) {
 			return "null"
-		} else if (this.norm(f) != t) {
+		} else if (p.erased(this.norm(f)) != p.erased(t)) {
 			this.check(this.isa(v, t), miscast([]))
 			return "null"
 		}
@@ -1525,7 +1509,7 @@ class Js {
 		const p = this.p
 		const from = if (v.t == this.any) p.members(t) else p.members(v.t)
 		const lacking = from.filter(m => !this.holds(t, m))
-		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)) || calledAs(p, m, t) != null)
+		const converted = lacking.filter(m => p.members(t).some(x => kind.widens(m, x)))
 		if (lacking.length > converted.length) {
 			this.check(`(${this.isa(v, t)}) || (${this.isIn(v, converted)})`,
 				miscast(lacking.filter(m => !converted.includes(m))))
@@ -1534,7 +1518,7 @@ class Js {
 		if (alike && converted.length == 0) {
 			return v.e
 		}
-		const kept = alike && this.boxed(t) // a ref of null or a function converted is another ref
+		const kept = alike && this.boxed(t) // a ref of null is another ref
 		const r = this.spill(if (kept) v.e else "null")
 		for (const m of if (kept) converted else from.filter(m => this.holds(t, m) || converted.includes(m))) {
 			const set = this.nested(() => {
@@ -1572,9 +1556,13 @@ class Js {
 	/// Whether union u holds a value of type t: has it as a member, or is the union of any type.
 	private holds(u: i32, t: i32): bool { return u == this.any || this.p.members(u).includes(this.own(t)) }
 
-	/// Whether v's type, the type of its value if a union, is t or a member of it; a constant if v is no union.
+	/// Whether v's type, the type of its value if a union, is t or a member of it; a constant if v is no union; of an
+	/// optional value, whether it was given.
 	private isa(v: V, t: i32): string {
 		const n = this.own(t)
+		if (this.p.kind(v.t) == kind.Optional) {
+			return `${v.e} !== undefined`
+		}
 		if (this.p.kind(v.t) != kind.Union) {
 			return if (this.p.members(n).includes(v.t)) "true" else "false"
 		}
@@ -1673,7 +1661,7 @@ class Js {
 			case op.Shl: `(${x} << ${mask})`
 			default: `(${x} ${if (big || kind.isSigned(k)) ">>" else ">>>"} ${mask})`
 		}
-		this.push(normNum(r, k), t)
+		this.push(if (k == kind.Bool) `!!${r}` else normNum(r, k), t)
 	}
 
 	// Traps.
@@ -1694,6 +1682,10 @@ class Js {
 	private norm(t: i32): i32 { return this.p.norm(t) }
 	private own(t: i32): i32 { return this.p.own(t) }
 
+	/// The node of the function values of type t: types that differ only in literals have one, as a cast makes one of
+	/// the other.
+	private valued(t: i32): string { return `t:${this.p.erased(this.bare(t))}` }
+
 	/// t, normalized, an optional param's as what it holds.
 	private bare(t: i32): i32 {
 		const n = this.norm(t)
@@ -1709,12 +1701,13 @@ class Js {
 	}
 
 	/// The fields of a class instance, object or tuple of type t.
-	private layout(t: i32): Slot[] {
-		const have = this.layouts.get(t)
+	private layout(of: i32): Slot[] {
+		const have = this.layouts.get(of)
 		if (have != null) {
 			return have
 		}
 		const p = this.p
+		const t = if (p.kind(of) == kind.Alias) p.baseOf(of) else of
 		const k = p.kind(t)
 		const slots: Slot[] = []
 		if (k == kind.Named) {
@@ -1741,7 +1734,7 @@ class Js {
 		} else {
 			throw bug(`no fields known for the type ${showType(p, t)}`)
 		}
-		this.layouts.set(t, slots)
+		this.layouts.set(of, slots)
 		return slots
 	}
 
