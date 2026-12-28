@@ -1,17 +1,21 @@
-//! Names to IPs from /etc/hosts and the nameservers of /etc/resolv.conf, without the C library.
+//! Names to IPs from /etc/hosts and the nameservers of /etc/resolv.conf, without the C library; on macOS, iOS and Android from
+//! the system's resolver in place of the nameservers.
 
 import { endsWith, indexOf, lastIndexOf, startsWith } from "../algo"
 import { isSpace, hash } from "../ascii"
 import { HashMap } from "../collections/hashmap"
 import { Set } from "../collections/set"
 import { readFile } from "../fs"
-import { Handle, ipBytes, ipText } from "../../builtin/sys"
+import { Handle, failure, ipBytes, ipText } from "../../builtin/sys"
+import { free, malloc } from "../../builtin/c"
+import { fromCBytes } from "../c"
 import { min } from "../math"
 import { chr } from "../../builtin/string"
 import { lower, parseInt, split } from "../string"
 import { deadline, hour, monotonic, second, sooner } from "../time"
 import { bytes } from "../crypto/random"
 import { ParseError } from "../types"
+import { BOBER_DNS_NONE, bober_dns_ask } from "./dns.h"
 
 const A: u16 = 1
 const CNAME: u16 = 5
@@ -70,6 +74,8 @@ export class Resolver {
 	/// The domains a name with fewer than ndots dots is tried in first, and any other after itself.
 	search: string[] = []
 	ndots = 1
+	/// Whether to ask the system's resolver rather than servers, where there is one.
+	system = false
 	private cache = new HashMap[string, Entry]()
 
 	/// The IPs of host, v6 first, or in the order /etc/hosts gives them; an IP as it is. Unless host ends in a dot it
@@ -147,6 +153,11 @@ export class Resolver {
 		}
 		const id = bytes(2)
 		const q = encode((id[0] as u16) << 8 | (id[1] as u16), name, t)
+		const own = if (this.system) ask(q, name, by) else null
+		if (own != null) {
+			// The system keeps answers itself, as long as they are of the network it is on.
+			return [answers(own, name, t, "the system's resolver")[0], 0]
+		}
 		let err: IoError | null = null
 		for (const _ of 1 ... this.attempts) {
 			for (const server of this.servers) {
@@ -181,6 +192,30 @@ export class Resolver {
 		} catch (e: IoError) {
 			throw new IoError(e.kind, "resolve", server)
 		}
+	}
+}
+
+/// The system's resolver's answer to q, for name, by by; null if there is none. Within 10 s it has tried its servers more
+/// than once. For a name of the local network, of .local, it asks all there, and most say nothing if they have none, as a
+/// printer with an IPv4 address alone asked for its IPv6 ones: what none has said in 2 s is not found.
+function ask(q: string, name: string, by: i64): Message | null throws IoError {
+	const near = endsWith(name, ".local")
+	const end = sooner(by, deadline(if (near) 2 * second else 10 * second))
+	const size: u64 = 1 << 16
+	const to = malloc(size)
+	try {
+		const n = bober_dns_ask(q, q.length as u64, to, size, end)
+		if (n == BOBER_DNS_NONE) {
+			return null
+		} else if (n < 0) {
+			const e = failure(n, "resolve", "the system's resolver")
+			throw if (near && e.kind == "TimedOut" && end != by) new IoError("NotFound", "resolve", name) else e
+		}
+		return decode(fromCBytes(to, n as u64))
+	} catch (e: ParseError) {
+		throw new IoError("Protocol", "resolve", "the system's resolver")
+	} finally {
+		free(to)
 	}
 }
 
@@ -224,7 +259,8 @@ function exactly(h: Handle, n: i32, net: string, end: i64): string throws IoErro
 	return s
 }
 
-/// The resolver of /etc/resolv.conf and /etc/hosts, made once per isolate; the defaults if they cannot be read.
+/// The resolver of /etc/resolv.conf and /etc/hosts, made once per isolate; the defaults if they cannot be read. It asks the
+/// system's in place of the nameservers, where there is one.
 let system: Resolver | null = null
 
 /// The IPs of host as the system's resolver gives them, by as its.
@@ -239,6 +275,7 @@ function systemResolver(): Resolver {
 	if (system == null) {
 		const r = parseResolv(contents("/etc/resolv.conf"))
 		r.hosts = parseHosts(contents("/etc/hosts"))
+		r.system = true
 		system = r
 	}
 	return system!

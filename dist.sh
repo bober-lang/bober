@@ -53,7 +53,7 @@ if [ "$(uname)" != Darwin ]; then
 	cp -R build/musl/usr/include/asm "$s/asm/$(uname -m)"
 	mkdir $s/bober
 	{
-		ls src/rt.c src/gc.c src/fiber.c src/io.c src/net.c src/launch.c src/*.h src/os/*.[ch] std/bober.pkg std/tls/*.h \
+		ls src/rt.c src/gc.c src/fiber.c src/io.c src/net.c src/launch.c src/*.h src/os/*.[ch] std/bober.pkg std/tls/*.h std/net/*.h \
 			vendor/monocypher/*.[ch] vendor/sqlite/sqlite3.[ch]
 		find vendor/mlkem-native vendor/mldsa-native vendor/mbedtls/include vendor/mbedtls/library \
 			vendor/mbedtls/tf-psa-crypto src/net vendor/lwip/src/core vendor/lwip/src/include -name '*.[chS]' -o -name '*.inc'
