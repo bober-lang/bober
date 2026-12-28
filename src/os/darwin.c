@@ -58,14 +58,40 @@ bober_at bober_os_at(void *c) {
 
 bool bober_os_denied(int sig, const siginfo_t *info) { return sig == SIGBUS; }
 
+/// A write going on, to a file that is not to raise SIGPIPE until the last of them to it is over; unless set, as it did
+/// not before either.
+typedef struct Writing { struct Writing *next; int fd; bool set; } Writing;
+static Writing *writing;
+static pthread_mutex_t writes = PTHREAD_MUTEX_INITIALIZER;
+
+static Writing *writing_to(int fd) {
+  Writing *w = writing;
+  while (w && w->fd != fd) w = w->next;
+  return w;
+}
+
 long bober_os_write(int fd, const void *buf, unsigned long n) {
   // SIGPIPE comes to the process, on any thread, so masking it here does not do. A socket has this from the start.
-  bool set = !fcntl(fd, F_GETNOSIGPIPE) && !fcntl(fd, F_SETNOSIGPIPE, 1);
+  pthread_mutex_lock(&writes);
+  Writing *other = writing_to(fd);
+  Writing own = {writing, fd, other ? other->set : !fcntl(fd, F_GETNOSIGPIPE) && !fcntl(fd, F_SETNOSIGPIPE, 1)};
+  writing = &own;
+  pthread_mutex_unlock(&writes);
   long r = write(fd, buf, n);
   int e = errno;
-  if (set) fcntl(fd, F_SETNOSIGPIPE, 0);
+  pthread_mutex_lock(&writes);
+  Writing **at = &writing;
+  while (*at != &own) at = &(*at)->next;
+  *at = own.next;
+  if (own.set && !writing_to(fd)) fcntl(fd, F_SETNOSIGPIPE, 0);
+  pthread_mutex_unlock(&writes);
   errno = e;
   return r;
+}
+
+void bober_os_stay(void) {  // ld has no flag for it, as -z nodelete
+  Dl_info info;
+  if (dladdr((void *)bober_os_stay, &info)) dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE | RTLD_LAZY);
 }
 
 int64_t bober_os_memory(void) { return physical(); }

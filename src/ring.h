@@ -231,7 +231,7 @@ static void close_ring(bool forked) {
       Ring *saved = malloc(sizeof *saved);
       pthread_t thread;
       if (saved) *saved = ring;
-      if (saved && !pthread_create(&thread, 0, reap_ring, saved)) pthread_detach(thread);
+      if (saved && !bober_thread(&thread, 0, reap_ring, saved)) pthread_detach(thread);
       else free(saved), reap_ring(0);  // only under resource exhaustion
     } else unmap_ring();
   } else unmap_ring();

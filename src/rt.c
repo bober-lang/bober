@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <unwind.h>
 #include "os/os.h"
@@ -164,6 +165,8 @@ static void altStack(void) {
 static volatile sig_atomic_t crashed;  // the signal crash tells of
 static pthread_t crasher;              // the thread that crash runs on, once one does
 static struct sigaction before[2];     // what SIGSEGV and SIGBUS did before bober_start: in an app, maybe its reporter's
+static struct sigaction alarmed;      // what SIGALRM did before crash, and the alarm there was: an app's
+static struct itimerval alarming;
 static pthread_key_t ours;             // set on a thread with a heap; read on any without allocating, as _Thread_local may
 
 /// Has a fault do what it did before bober_start, by default ending the process once the handler returned.
@@ -182,6 +185,11 @@ static void crash_late(int sig) {
   raise(crashed);
 }
 
+/// Leaves SIGALRM and its timer to the app again, once told of the crash.
+static void told(void) {
+  setitimer(ITIMER_REAL, &alarming, 0), sigaction(SIGALRM, &alarmed, 0);
+}
+
 /// Writes the n bytes at p to where the errors go, on this thread: put may have another write them, and the fiber wait.
 static void tell(const char *p, size_t n) {
   for (ssize_t w; n > 0;) {
@@ -193,13 +201,15 @@ static void tell(const char *p, size_t n) {
 
 /// Tells of a fault that is a bug of the compiler, the run time or C code: first what the kernel said, which takes no
 /// memory or lock; then the trace, as of a trap, which does, and so may fault or wait forever if the fault left them
-/// broken or held. The process then ends by sig all the same, where it faulted: at a second fault of this thread, or
-/// after 5 s. Any other thread that faults meanwhile waits for that (fault).
+/// broken or held. The process then ends by sig all the same, where it faulted, at a second fault of this thread, or
+/// after 5 s; but an app's own handler (pass) may have it go on. Any other thread that faults meanwhile waits (fault).
 static void crash(int sig, siginfo_t *info, void *c) {
   crashed = sig;
   sigset_t set, old;
   sigemptyset(&set), sigaddset(&set, SIGALRM), sigaddset(&set, SIGSEGV), sigaddset(&set, SIGBUS);
-  signal(SIGALRM, crash_late), pthread_sigmask(SIG_UNBLOCK, &set, &old), alarm(5);
+  sigaction(SIGALRM, &(struct sigaction){.sa_handler = crash_late}, &alarmed);
+  setitimer(ITIMER_REAL, &(struct itimerval){.it_value.tv_sec = 5}, &alarming);
+  pthread_sigmask(SIG_UNBLOCK, &set, &old);
   bober_at at = bober_os_at(c);
   bool known = info->si_code > 0 && info->si_code != SI_USER;  // else a process sent it, and there is no address
 #ifdef SI_KERNEL
@@ -218,8 +228,14 @@ static void crash(int sig, siginfo_t *info, void *c) {
     format_trace(trace, 0, name, msg, sizeof msg - 1);
     if (strchr(msg, '\n')) strcat(msg, "\n"), tell(msg, strlen(msg));
   }
-  alarm(0);
+  told();
   pthread_sigmask(SIG_SETMASK, &old, 0);  // sig again waits for fault to return, so that a core dump is of the fault
+}
+
+/// Has a fault told of do what it did before (pass), after which an app may go on, so that the next is told of too.
+static void pass_on(int sig, siginfo_t *info, void *c) {
+  if (bober_library) __atomic_store_n(&crasher, 0, __ATOMIC_RELEASE);
+  pass(sig, info, c);
 }
 
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
@@ -230,11 +246,10 @@ static void fault(int sig, siginfo_t *info, void *c) {
     pass(sig, info, c);
     return;
   }
-  pthread_t by = __atomic_load_n(&crasher, __ATOMIC_ACQUIRE);
-  if (by && !pthread_equal(by, pthread_self()))
-    for (;;) pause();
+  pthread_t by;
+  while ((by = __atomic_load_n(&crasher, __ATOMIC_ACQUIRE)) && !pthread_equal(by, pthread_self())) poll(0, 0, 10);
   if (by) {  // telling of the crash faulted
-    signal(sig, SIG_DFL), raise(sig);
+    told(), pass_on(sig, info, c);
     return;
   }
   uintptr_t sp = bober_os_at(c).sp, at = (uintptr_t)info->si_addr;
@@ -247,10 +262,10 @@ static void fault(int sig, siginfo_t *info, void *c) {
     put(saved[1], what, n), put(saved[1], "\n", 1), bober_library ? abort() : _exit(1);
   }
   if (overflow) put(saved[1], "trap: stack overflow\n", 21), bober_library ? abort() : _exit(1);
-  if (!__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-    for (;;) pause();
+  for (by = 0; !__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); by = 0)
+    poll(0, 0, 10);
   crash(sig, info, c);
-  pass(sig, info, c);
+  pass_on(sig, info, c);
 }
 
 /// String s as text, in buf; s is boxed, laid out as builtin/string.bob says.
@@ -376,8 +391,10 @@ static const int64_t *filter(const uint8_t *types, uint8_t encoding, int64_t ind
 
 _Unwind_Reason_Code bober_personality(int version, _Unwind_Action actions, uint64_t class, struct _Unwind_Exception *e,
                                      struct _Unwind_Context *ctx) {
+  // One of another language may be thrown by another unwinder (src/sysroot.bob's ownNames), whose ctx is not ours to ask.
+  if (memcmp(&e->exception_class, "bober\0\0\0", 8)) return _URC_CONTINUE_UNWIND;
   const uint8_t *p = (const uint8_t *)_Unwind_GetLanguageSpecificData(ctx);
-  if (!p || memcmp(&e->exception_class, "bober\0\0\0", 8)) return _URC_CONTINUE_UNWIND;
+  if (!p) return _URC_CONTINUE_UNWIND;
   uintptr_t start = _Unwind_GetRegionStart(ctx), ip = _Unwind_GetIP(ctx) - 1;
   if (*p++ != 0xff)  // LLVM split the function
     bober_trap("internal error: landing pads not relative to the function");
@@ -502,7 +519,8 @@ void bober_start(int argc, char **argv, int32_t tested) {
     // Not for the programs tests run.
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN"), unsetenv("BOBER_TTY");
   } else bober_os_entropy(&seed, sizeof seed);
-  if (!bober_library) signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
+  if (bober_library) bober_os_stay();
+  else signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
   pthread_key_create(&ours, 0), pthread_setspecific(ours, &ours);
   altStack();
   struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -1117,7 +1135,7 @@ static const char *launch(Spawn *s) {
   pthread_attr_setstacksize(&attr, 8 << 20);  // the main thread's, as its first fiber runs on it
   pthread_t th;
   bober_io_isolates(1);
-  int rc = pthread_create(&th, &attr, isolate_main, s);
+  int rc = bober_thread(&th, &attr, isolate_main, s);
   pthread_attr_destroy(&attr);
   if (rc) {
     bober_io_isolates(-1);

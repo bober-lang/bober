@@ -1,6 +1,7 @@
-# A library, shared or static, leaves its app's process to the app: faults of the app's own code go to the app's handler, those of code Bober
-# called are told of and then go there; an app's SIGPIPE stays as it was, though writes to what the peer closed fail; and a
-# trap, its place told, aborts. A name of its C is not the app's of the same name.
+# A library, shared or static, leaves its app's process to the app: faults of the app's own code go to the app's
+# handler, those of code Bober called are told of and then go there; an app whose handler goes on after a fault is told of
+# each, and keeps its SIGALRM and alarm; an app's SIGPIPE stays as it was, though writes to what the peer closed fail;
+# and a trap, its place told, aborts. A name of its C is not the app's of the same name.
 if [ "$(uname)" = Darwin ]; then
 	so=dylib libc=
 else
@@ -47,6 +48,7 @@ function broken(): i32 @C["lib_broken"] {
 }
 X
 cat > app.c <<'X'
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,9 +61,14 @@ static void reporter(int sig) {
 	const char *s = "the app's handler\n";
 	write(1, s, strlen(s)), _exit(3);
 }
+static sigjmp_buf back;
+static volatile sig_atomic_t alarmed;
+static void again(int sig) { siglongjmp(back, 1); }
+static void tick(int sig) { alarmed = 1; }
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
-	signal(SIGSEGV, reporter), signal(SIGBUS, reporter);
+	int recovers = !strcmp(argv[1], "recover");
+	signal(SIGSEGV, recovers ? again : reporter), signal(SIGBUS, recovers ? again : reporter), signal(SIGALRM, tick);
 	if (bober_init(argc, argv)) return 1;
 	struct sigaction a;
 	sigaction(SIGPIPE, 0, &a);
@@ -69,6 +76,12 @@ int main(int argc, char **argv) {
 	if (!strcmp(what, "pipe")) printf("%d %d\n", a.sa_handler == SIG_DFL, lib_broken() > 8);
 	if (!strcmp(what, "app")) return *(volatile int *)16;
 	if (!strcmp(what, "called")) return lib_fault();
+	if (recovers) {
+		alarm(1);
+		for (volatile int i = 0; i < 3; i++) if (!sigsetjmp(back, 1)) lib_fault(); else puts("recovered");
+		while (!alarmed) usleep(10000);
+		puts("alarmed");
+	}
 	if (!strcmp(what, "trap")) return lib_trap(1);
 	if (!strcmp(what, "overflow")) return lib_overflow();
 }
@@ -76,7 +89,7 @@ X
 for kind in -shared -archive; do
 lib=$("$bober" build -release $kind $libc lib.bob 2> first) || { cat first; exit 1; }
 cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")" -lpthread -ldl -lm # which glibc before 2.34 has apart
-for what in pipe app called trap overflow; do
+for what in pipe app called recover trap overflow; do
 	echo "$(basename "$lib" .$so) $what:"
 	status=0
 	./app $what > out 2>&1 || status=$?

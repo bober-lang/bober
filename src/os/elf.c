@@ -24,6 +24,8 @@ const char *bober_os_debug_path(void) {
   return bober_library && at.name && *at.name ? at.name : bober_os_exe();
 }
 
+void bober_os_stay(void) {}  // it is linked so (src/target.bob)
+
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};
   const Elf64_Ehdr *header = (const Elf64_Ehdr *)image.bytes;

@@ -267,6 +267,18 @@ _Noreturn void bober_end(void) {
   exit(1);
 }
 
+int bober_thread(pthread_t *t, const pthread_attr_t *attr, void *(*f)(void *), void *arg) {
+  if (!bober_library) return pthread_create(t, attr, f, arg);
+  sigset_t none, was;
+  sigfillset(&none);
+  static const int own[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS};
+  for (size_t i = 0; i < sizeof own / sizeof *own; i++) sigdelset(&none, own[i]);
+  pthread_sigmask(SIG_SETMASK, &none, &was);  // which the thread starts with
+  int err = pthread_create(t, attr, f, arg);
+  pthread_sigmask(SIG_SETMASK, &was, 0);
+  return err;
+}
+
 /// Dispatches what the kernel finds ready within ms, -1 for no limit.
 static void kernel_events(long ms) {
   bober_event e[256];
@@ -629,7 +641,7 @@ static void flush_workers(void) {
   pthread_mutex_lock(&pool.mu);
   while (pool.workers < 4 && pool.pending + io.staged > pool.workers) {
     pthread_t thread;
-    int err = pthread_create(&thread, 0, worker, 0);
+    int err = bober_thread(&thread, 0, worker, 0);
     if (!err) pthread_detach(thread), pool.workers++;
     else {
       if (!pool.workers) {
