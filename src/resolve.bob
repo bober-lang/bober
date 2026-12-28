@@ -16,7 +16,7 @@ import { Opcode } from "./bc/op"
 import { Code, Decl, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { builtin } from "./root"
+import { builtin, builtinPath } from "./root"
 import { Callees, Firsts, sums } from "./sums"
 
 /// A constant as the op that makes it, of its immediates.
@@ -127,6 +127,8 @@ export class Instances {
 	readonly whole: bool
 	private receivers = new HashMap[i32, bool]()
 	private waiting = new HashMap[i32, i32[]]()
+	/// Per type and what it is given for, whether it is overtaken as one (clashes).
+	private clashing = new HashMap[i64, bool]()
 	/// Those left to another compilation unit.
 	private deferred: i32[] = []
 	/// Per type id, whether the class instances it names are made; and the interface and object types so reached.
@@ -202,6 +204,7 @@ export class Instances {
 		if (p.lists[env].some(t => p.endless(t))) {
 			throw this.error(`\`${qualified(p, d)}\` uses itself with ever larger type arguments, so compiling it would never end`)
 		}
+		this.satisfied(d, env)
 		const k = this.add(p.instance(d, env, owner))
 		const own = !builtin(p.modules[x.module].path)
 		if (x.kind == decl.Class || x.kind == decl.Interface && own) {
@@ -393,7 +396,53 @@ export class Instances {
 	/// The kind of class or interface decl t names, -1 if it names none.
 	nominal(t: i32): i32 { return if (this.p.kind(t) == kind.Named) this.p.decls[this.p.a(t)].kind else -1 }
 	/// Whether t is held as a union of what is converted to it: an interface or object type.
-	abstract(t: i32): bool { return this.nominal(t) == decl.Interface || this.p.kind(t) == kind.Object }
+	abstract(t: i32): bool { return abstract(this.p, t) }
+
+	/// Reports a value of type s converted to t, which its type as checked fits, but which it does not fit once
+	/// instantiated: a type param mixed into it has turned out to have a member of its own in place of the one checked.
+	viewed(s: i32, t: i32) throws CompileError {
+		if (this.never(s, t)) {
+			throw this.error(`\`${showType(this.p, s)}\` does not fit \`${
+				showType(this.p, t)}\`, as a type mixed into it has a member of the same name`)
+		}
+	}
+
+	/// Reports a type arg given for a type param of decl d that its constraint does not allow once instantiated, as
+	/// viewed does of a value.
+	private satisfied(d: i32, env: i32) throws CompileError {
+		const p = this.p
+		const ps = p.decls[d].params
+		const args = p.lists[env]
+		for (const i of 0 ... ps.length - 1) {
+			if (ps[i].constraint == 0) {
+				continue
+			}
+			const s = args[args.length - ps.length + i]
+			const t = p.subst(ps[i].constraint, env)
+			if (this.never(s, t)) {
+				throw this.error(`\`${showType(p, s)}\` does not satisfy \`${p.strings[ps[i].name]} extends ${
+					showType(p, t)}\`, as a type mixed into it has a member of the same name`)
+			}
+		}
+	}
+
+	/// Whether no value of type s is a t, as s is overtaken as one (hopeless).
+	private never(s: i32, t: i32): bool { return hopeless(this.p, s, t, m => this.clashes(m, t)) }
+
+	/// Whether s is overtaken as a t, worked out once.
+	private clashes(s: i32, t: i32): bool {
+		if (s == t || !this.p.composed(s) || !this.p.composed(t)) {
+			return false
+		}
+		const at = pair(s, t)
+		const known = this.clashing.get(at)
+		if (known != null) {
+			return known
+		}
+		const r = overtaken(this.p, s, t)
+		this.clashing.set(at, r)
+		return r
+	}
 
 	/// The instance member of class or interface t named name, a Str, or -1; but a generic method.
 	member(t: i32, name: i32): i32 {
@@ -775,31 +824,35 @@ function dispatched(p: Program, d: i32): bool {
 }
 
 /// Whether s fits t, as src/type.bob's fit does: a class, interface or object type fits an interface or object type by
-/// having each of its members, its bases' counted as its own, of a type that fits; a literal type also by its base, as
-/// an object's fields are typed without; a function that throws as one that does not; a pair in seen, being worked
-/// out, is assumed to fit ([Objects and interfaces]).
-export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
+/// having each of its members, its bases' counted as its own, of a type that fits; a literal type, or one made of some,
+/// also by what its values are held as (Program.own), as an object's fields are typed without, and so as a distinct type
+/// but in a union, whose tag it would lack; a function that throws as one that does not. A pair being worked out is
+/// assumed to fit ([Objects and interfaces]), as is a type recurring without end, met deeper than any is written.
+export function fits(p: Program, s: i32, t: i32): bool {
 	const [k, j] = [p.kind(s), p.kind(t)]
-	if (s == t || j == kind.Literal && s == p.a(t) || seen.includes(pair(s, t))) {
+	if (s == t || !(k == kind.Literal && j == k) && p.own(s) == p.own(t)) {
 		return true
 	} else if (k == kind.Union) {
-		return p.items(s).every(m => fits(p, m, t, seen))
-	} else if (j == kind.Union && p.items(t).some(m => fits(p, s, m, seen))) {
+		return (j != kind.Alias || p.kind(p.own(s)) != kind.Union) && p.items(s).every(m => fits(p, m, t))
+	} else if (j == kind.Union && p.items(t).some(m => (k != kind.Literal || p.kind(m) != kind.Alias) && fits(p, s, m))) {
 		return true
 	} else if (k == kind.Throws || j == kind.Throws) {
-		return fits(p, if (k == kind.Throws) p.a(s) else s, if (j == kind.Throws) p.a(t) else t, seen)
+		return fits(p, if (k == kind.Throws) p.a(s) else s, if (j == kind.Throws) p.a(t) else t)
 	} else if (k == kind.Literal) {
-		return fits(p, p.a(s), t, seen)
+		// A string or bool literal is one of a distinct type too.
+		return fits(p, p.a(s), if (j == kind.Alias && [kind.String, kind.Bool].includes(p.kind(p.a(s)))) p.baseOf(t) else t)
+	} else if (future(p, s) && future(p, t)) {
+		return fits(p, p.lists[p.b(s)][0], p.lists[p.b(t)][0])
 	} else if (j == kind.Optional) {
-		return fits(p, if (k == j) p.a(s) else s, p.a(t), seen)
+		return fits(p, if (k == j) p.a(s) else s, p.a(t))
 	} else if (k == kind.Func && j == kind.Func) {
 		// Its params take t's args, its others are optional.
 		const [ss, ts] = [p.items(s), p.items(t)]
-		if (ss.length < ts.length || !fits(p, p.b(s), p.b(t), seen)) {
+		if (ss.length < ts.length || !fits(p, p.b(s), p.b(t))) {
 			return false
 		}
 		for (const i of 0 ... ss.length - 1) {
-			if (if (i < ts.length) !fits(p, ts[i], ss[i], seen) else p.kind(ss[i]) != kind.Optional) {
+			if (if (i < ts.length) !fits(p, ts[i], ss[i]) else p.kind(ss[i]) != kind.Optional) {
 				return false
 			}
 		}
@@ -808,10 +861,40 @@ export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
 		|| k != kind.Object && k != kind.Named) {
 		return kind.widens(s, t)
 	}
-	const up = [...seen, pair(s, t)]
+	const at = pair(s, t)
+	const known = p.fitted.get(at)
+	if (known != null) {
+		return known
+	}
+	const n = p.tried.length
+	p.fitted.set(at, true)
+	p.tried.push(at)
+	const r = p.endless(s) || p.endless(t) || providing(p, s, t)
+	if (!r) {
+		// What was found to fit since may rest on that this does.
+		for (const k of p.tried.slice(n, p.tried.length)) {
+			p.fitted.delete(k)
+		}
+		p.fitted.set(at, false)
+	}
+	if (!r || n == 0) {
+		p.tried = p.tried.slice(0, n)
+	}
+	return r
+}
+
+/// What the values of Join t of known types are held as: the type they compare as, and beside it each of theirs that
+/// does not fit that, whose values equal none of the others.
+function apart(p: Program, t: i32): i32 {
+	const j = p.b(t)
+	return p.union([j, ...p.items(t).filter(m => p.members(m).some(x => !p.members(j).some(y => fits(p, x, y))))])
+}
+
+/// Whether class, interface or object type s has each member of interface or object type t, of a type that fits.
+function providing(p: Program, s: i32, t: i32): bool {
 	// None, a member s lacks, fits nothing, as a static member does, which its values lack
-	const has = (name: i32, x: i32) => !hidden(p, s, name) && fits(p, fieldOf(p, s, name), x, up)
-	if (j == kind.Object) {
+	const has = (name: i32, x: i32) => !hidden(p, s, name) && fits(p, fieldOf(p, s, name), x)
+	if (p.kind(t) == kind.Object) {
 		const names = p.names[p.b(t)]
 		for (const i of 0 ... p.items(t).length - 1) {
 			const name = names[2 * i]
@@ -828,7 +911,176 @@ export function fits(p: Program, s: i32, t: i32, seen: i64[] = []): bool {
 		return true
 	}
 	return p.rawMembersOf(p.a(t)).every(m => embedded(p, m) || has(p.decls[m].name, p.subst(p.rawType(m), p.b(t))))
-		&& bases(p, t).every(b => fits(p, s, b, up))
+		&& bases(p, t).every(b => fits(p, s, b))
+}
+
+/// Whether s, whose type as checked fits t, lacks what t asks for as a type param mixed into a class of s, at any depth,
+/// has turned out to have a member of that name, of a type that does not fit: of s itself, or of what its members, its
+/// elements, or its params and result are. Seen holds what is said of each pair met, false of one being worked out.
+function overtaken(p: Program, s: i32, t: i32, seen = new HashMap[i64, bool]()): bool {
+	if (s == t) {
+		return false
+	}
+	const at = pair(s, t)
+	const known = seen.get(at)
+	if (known != null) {
+		return known
+	}
+	seen.set(at, false)
+	const r = lacks(p, s, t, seen)
+	seen.set(at, r)
+	return r
+}
+
+/// Works out what overtaken says of two types, nothing of one recurring without end.
+function lacks(p: Program, s: i32, t: i32, seen: HashMap[i64, bool]): bool {
+	const [k, j] = [p.kind(s), p.kind(t)]
+	if (p.endless(s) || p.endless(t)) {
+		return false
+	}
+	const each = (xs: i32[], ys: i32[]) => {
+		for (const i of 0 ... min(xs.length, ys.length) - 1) {
+			if (overtaken(p, xs[i], ys[i], seen)) {
+				return true
+			}
+		}
+		return false
+	}
+	if (wraps(k) || wraps(j)) {
+		return overtaken(p, if (wraps(k)) p.a(s) else s, if (wraps(j)) p.a(t) else t, seen)
+	} else if (k == kind.Union) {
+		return p.items(s).some(m => overtaken(p, m, t, seen))
+	} else if (j == kind.Union) {
+		// Of its types s might fit, each
+		return p.items(t).some(m => overtaken(p, s, m, seen))
+			&& !p.items(t).some(m => m == s || !overtaken(p, s, m, seen)
+				&& (fits(p, s, m) || [kind.Object, kind.Named].includes(p.kind(m)) && mixins(p, m).some(b => typeSet(p, b))))
+	} else if (k == kind.Func && j == kind.Func) {
+		// Each call converts its result and args, a t's to what s takes
+		const all = (x: i32, y: i32) => hopeless(p, x, y, m => overtaken(p, m, y, seen))
+		const [xs, ys] = [p.items(t), p.items(s)]
+		for (const i of 0 ... min(xs.length, ys.length) - 1) {
+			if (all(xs[i], ys[i])) {
+				return true
+			}
+		}
+		return all(p.b(s), p.b(t))
+	} else if (k == kind.Array && j == k || k == kind.FixedArray && j == k) {
+		return overtaken(p, p.a(s), p.a(t), seen)
+	} else if (k == kind.Tuple && j == k) {
+		return each(p.items(s), p.items(t))
+	} else if (future(p, s) && future(p, t)) {
+		return overtaken(p, p.lists[p.b(s)][0], p.lists[p.b(t)][0], seen)
+	}
+	// A value of an interface or object type is of any class with its members, each of which may be of a narrower type.
+	const open = abstract(p, s)
+	const taken = (name: i32, want: i32, static: bool) => {
+		const m = mixedIn(p, s, name, static)
+		return m != null && (m[0] && (m[1] < 0 || !(if (open) meet(p, m[1], want) else fits(p, m[1], want)))
+			|| m[1] >= 0 && hopeless(p, m[1], want, x => overtaken(p, x, want, seen)))
+	}
+	// What a type set embedded asks for, it asks of the fields s has.
+	const embeds = () => mixins(p, t).some(b => !typeSet(p, b) && overtaken(p, s, b, seen))
+	if (j == kind.Object) {
+		const names = p.names[p.b(t)]
+		for (const i of 0 ... p.items(t).length - 1) {
+			if ((names[2 * i + 1] & decl.Embed) == 0 && taken(names[2 * i], p.items(t)[i], false)) {
+				return true
+			}
+		}
+		return embeds()
+	} else if (j != kind.Named || p.decls[p.a(t)].kind != decl.Interface) {
+		return false
+	}
+	return p.rawMembersOf(p.a(t)).some(m => !embedded(p, m)
+			&& taken(p.decls[m].name, p.subst(p.rawType(m), p.b(t)), (p.decls[m].mods & decl.Static) != 0))
+		|| embeds()
+		|| p.lists[p.decls[p.a(t)].supers].some(b => overtaken(p, s, p.subst(b, p.b(t)), seen))
+}
+
+/// Whether converting an s to t always fails, clashes telling which types are overtaken as a t: of a union, if one is and
+/// no other can be a t, null and a string not either; as of one that some can be, a value of those converts, and only
+/// one of another fails, as it is converted. An arg that may be left out converts then.
+function hopeless(p: Program, s: i32, t: i32, clashes: (m: i32) => bool): bool {
+	if (wraps(p.kind(s))) {
+		return p.kind(s) != kind.Optional && hopeless(p, p.a(s), t, clashes)
+	}
+	const [ms, others] = [p.members(s).filter(m => p.composed(m)), p.members(s).filter(m => !p.composed(m))]
+	return ms.length > 0 && ms.every(clashes) && !others.some(m => among(p, m, t))
+}
+
+/// Whether s, of no members, fits t or one of the types of t's type set.
+function among(p: Program, s: i32, t: i32): bool {
+	if (wraps(p.kind(t))) {
+		return among(p, s, p.a(t))
+	}
+	return fits(p, s, t) || p.members(t).some(m => typeSet(p, m)
+		&& p.lists[p.decls[p.a(m)].supers].some(b => among(p, s, p.subst(b, p.b(m)))))
+}
+
+/// Whether a value may be both an s and a t: one of a class that has the members of two interfaces is.
+function meet(p: Program, s: i32, t: i32): bool {
+	return p.members(s).some(x => p.members(t).some(y => {
+		if (p.kind(x) == kind.Throws || p.kind(y) == kind.Throws) {
+			return meet(p, if (p.kind(x) == kind.Throws) p.a(x) else x, if (p.kind(y) == kind.Throws) p.a(y) else y)
+		}
+		return fits(p, x, y) || fits(p, y, x) || abstract(p, x) && abstract(p, y)
+			|| p.kind(x) == kind.Func && p.kind(y) == kind.Func && meet(p, p.b(x), p.b(y))
+	}))
+}
+
+/// Whether t is an interface or object type, whose values are of any class with its members.
+function abstract(p: Program, t: i32): bool {
+	return p.kind(t) == kind.Object || p.kind(t) == kind.Named && p.decls[p.a(t)].kind == decl.Interface
+}
+
+/// Whether a type of kind k says how a value is passed, not what it is.
+function wraps(k: i32): bool { return [kind.Throws, kind.Optional, kind.Rest, kind.Embed].includes(k as u8) }
+
+/// Whether t is what an async call gives.
+function future(p: Program, t: i32): bool {
+	return p.kind(t) == kind.Named && p.strings[p.decls[p.a(t)].name] == "Future"
+		&& p.modules[p.decls[p.a(t)].module].path == builtinPath("fiber")
+}
+
+/// Whether t is an interface that holds a type set, not members ([Generics]).
+function typeSet(p: Program, t: i32): bool {
+	return p.kind(t) == kind.Named && p.lists[p.decls[p.a(t)].supers].some(b => p.kind(b) == kind.Union)
+}
+
+/// The member name, static or not, class or object type t has, its own or as promoted: whether it is of a type param
+/// mixed in, and its type, -1 if private or generic, which no other member fits; null if none. An object type is made
+/// with its mixins known, so that what one of them hides was hidden by a type param's.
+function mixedIn(p: Program, t: i32, name: i32, static: bool, param = false): [bool, i32] | null {
+	if (p.kind(t) == kind.Object) {
+		const i = if (static) -1 else p.field(t, name)
+		if (i >= 0) {
+			return [param, p.items(t)[i]]
+		}
+		for (const m of if (static) [] else mixins(p, t)) {
+			const r = mixedIn(p, m, name, static, true)
+			if (r != null) {
+				return r
+			}
+		}
+		return null
+	} else if (p.kind(t) != kind.Named) {
+		return null
+	}
+	const d = p.member(p.a(t), name)
+	if (d >= 0 && ((p.decls[d].mods & decl.Static) != 0) == static) {
+		const none = (p.decls[d].mods & decl.Private) != 0 || p.decls[d].params.length > 0
+		return [param, if (none) -1 else p.subst(p.rawType(d), p.b(t))]
+	}
+	for (const m of p.rawMembersOf(p.a(t))) {
+		if (mixin(p, m)) {
+			const r = mixedIn(p, p.subst(p.rawType(m), p.b(t)), name, static, param || p.kind(p.rawType(m)) == kind.Param)
+			if (r != null) {
+				return r
+			}
+		}
+	}
+	return null
 }
 
 /// Whether member d embeds its type.
@@ -1106,6 +1358,12 @@ function literals(p: Program, t: i32): bool {
 /// may leave that out, folding or fusing it, else -1, and the type it was last cast from, else its own.
 type Slot = { t: i32, v: Known | null, at: i32, from: i32 }
 
+/// Whether a and b are the same constant.
+function constant(a: Slot | null, b: Slot | null): bool {
+	const [x, y] = [a?.v?.op, b?.v?.op]
+	return x != null && y != null && x.op == y.op && x.a == y.a && x.b == y.b && x.c == y.c
+}
+
 /// A known store to a mutable boolean, at an op of dst, inside depth run-time loops.
 type Flag = { local: i32, at: i32, depth: i32, value: Known }
 
@@ -1129,12 +1387,15 @@ class Copy {
 	/// The first string each Concat is of (src/sums.bob).
 	private firsts: Firsts = new HashMap[i32, i32]()
 	private stack: Slot[] = []
+	/// Whether a Narrow is before the op.
+	private narrows = false
 	/// The args more than its immediate says that the call after takes, as a spread into a rest param gave them.
 	private spreads = 0
-	/// Per block, its initial stack height, result type, opening op and first branch's result.
+	/// Per block, its initial stack height, result type, opening op, first branch's result and whether a jump leaves it.
 	/// A Block runs straight through unless a jump targets it. Other blocks always have an
 	/// alternate path to their End. Track a sole unconditional jump so it can fold away.
-	private frames: { base: i32, result: i32, at: i32, first: Slot | null, reached: bool, jump: i32 }[] = []
+	private frames: { base: i32, result: i32, at: i32, first: Slot | null, reached: bool, left: bool,
+		jump: i32 }[] = []
 	/// Per op of dst, whether folding removed it. A removed block still has a matching End.
 	private dead: bool[] = []
 	/// Only immutable bindings can supply types to resolve. Mutable flags can prune branches
@@ -1237,8 +1498,13 @@ class Copy {
 			} else if (o == op.If && this.p.simpleAsserts && s.ops[i + 1] == op.Else
 				&& s.ops[s.next(i + 1) - 1] == op.Fail) {
 				// Gen.assert's empty then and failing else. Skip the message before its formatters are instanced.
+				// None after one known to fail runs.
 				this.dst.at = s.pos[i]
+				left = this.bool(this.top()) == 0
 				this.plain(op.Assert, 1, kind.None)
+				if (left) {
+					this.emit(op.Unreachable, 0)
+				}
 				i = s.next(i + 1) + 1
 			} else if (if (o == op.Each) xs == null && this.p.kind(this.top().t) != kind.Tuple else v == null) {
 				this.step(i)
@@ -1247,6 +1513,10 @@ class Copy {
 			} else {
 				left = this.fold(i, v, xs)
 				i = this.past(i)
+			}
+			if (left) {
+				// What a jump takes or leaves on the stack is no value of the branch or block it leaves.
+				this.cut(if (this.frames.length > 0) this.frames[this.frames.length - 1].base else 0)
 			}
 		}
 		return left
@@ -1360,6 +1630,7 @@ class Copy {
 			const f = this.frames[this.frames.length - 1 - a]
 			f.jump = if (!f.reached && o == op.Br && f.result == kind.None) this.dst.ops.length else -1
 			f.reached = true
+			f.left = true
 		}
 		switch (o) {
 			case op.Block, op.If:
@@ -1411,6 +1682,15 @@ class Copy {
 						this.known(r!.v!)
 						return
 					}
+					if (start == op.If && !f.left && r != null && constant(f.first, r)) {
+						// What else they run stays, giving nothing: a test that never holds, whose operand is a call, say.
+						this.dead[f.first!.at] = true
+						this.dead[r.at] = true
+						this.dst.setImm(f.at, 0, kind.None)
+						this.emit(op.End)
+						this.known(r.v!)
+						return
+					}
 					if (f.result != kind.None) {
 						this.push(f.result)
 					}
@@ -1426,6 +1706,7 @@ class Copy {
 				this.push(p.union(p.members(t).filter(m => m != kind.Null)))
 			case op.Call: this.callOf(a, this.types(b))
 			case op.Spawn: this.call(a, this.ins.env(a, this.types(b)), true)
+			case op.Callee: this.callee(a)
 			case op.CallMethod: this.callMethod(a, this.argc(b))
 			case op.CallRef:
 				const n = this.argc(a)
@@ -1529,6 +1810,9 @@ class Copy {
 					// Array spreads convert each element. Object spreads here are physical class copies.
 					const ts = if (o == op.Array) spreads.map(j => arrayElement(p, this.stack[this.stack.length - b + j].t))
 						.filter(s => s >= 0) else []
+					for (const s of ts) {
+						ins.viewed(s, arrayElement(p, t))
+					}
 					if (o == op.Object) { ins.construct(t) }
 					this.plain(o, b, t, t, b, this.dst.list(spreads))
 					this.info[this.info.length - 1] = if (ts.length > 0) p.union(ts) else -1
@@ -1541,7 +1825,10 @@ class Copy {
 				}
 			case op.New: this.make(this.type(a), p.kind(a) == kind.Named)
 			case op.Closure: this.closure(a, ins.env(a, this.types(b)), s.items(s.c(i)))
-			case op.Cast: this.cast(this.type(a))
+			case op.Narrow: this.narrows = true
+			case op.Cast:
+				this.cast(this.type(a), !this.narrows)
+				this.narrows = false
 			case op.Is:
 				const t = this.type(a)
 				const v = this.top().t
@@ -1549,12 +1836,17 @@ class Copy {
 					// A literal is held as its base, so a test of one compares values.
 					this.known(ins.valueOf(t))
 					this.eq(op.Eq, true)
-				} else if (p.kind(v) != kind.Union && ![v, ...p.members(t)].some(m => ins.abstract(m))) {
-					// A value of one concrete type, a literal also of its base, is known to be a t or not, so that a
-					// branch it rules out, which may cast it to t, is dropped.
-					const is = p.members(t).includes(v) || p.kind(v) == kind.Literal && p.members(t).includes(p.a(v))
+					return
+				}
+				// A value of a concrete type, a literal also of its base, is known to be a t or not; one of a union where
+				// each of its types is, or none, so that a branch it rules out, which may cast it to t, is dropped.
+				const is = (x: i32) => p.members(t).some(m => m == x || p.kind(m) != kind.Literal && p.own(m) == p.own(x)
+					|| ins.abstract(m) && fits(p, x, m))
+				const vs = p.members(v)
+				const first = is(vs[0])
+				if (!vs.some(x => ins.abstract(x)) && vs.every(x => is(x) == first)) {
 					this.plain(op.Drop, 1, kind.None)
-					this.known(truth(is))
+					this.known(truth(first))
 				} else {
 					// Noting the operand's type, whose members that fit t mono holds in t, as for a Cast.
 					this.info[this.emit(o, t)] = this.pop().t
@@ -1758,36 +2050,71 @@ class Copy {
 		this.push(this.p.rawType(k))
 	}
 
-	/// A CallMethod of name and n args: of a class's own method it becomes a Call of the method's instance; a toString
-	/// the type lacks, or of a type tagged @Redact, a Call of builtin/'s show.
+	/// Replaces the Type on top, whose static name is called once its arguments are evaluated, by the function that holds
+	/// now, if a field.
+	private callee(name: i32) throws CompileError {
+		const p = this.p
+		const t = this.top().v?.t ?? -1
+		const s = if (t >= 0) statically(p, t, name) else null
+		if (s != null && p.decls[s[0]].kind != decl.Function) {
+			this.take()
+			const f = this.ins.instance(s[0], p.b(s[1]))
+			this.plain(op.Global, 0, p.rawType(f), f)
+		}
+	}
+
+	/// Calls the function under the n args on the stack, each converted to its param's type, those left out as Missing.
+	private callHeld(n: i32) throws CompileError {
+		const p = this.p
+		const f = this.stack[this.stack.length - 1 - n].t
+		const ps = p.items(f)
+		const base = this.stack.length - n
+		let same = true
+		for (const i of 0 ... n - 1) {
+			same = same && this.stack[base + i].t == ps[i]
+		}
+		if (!same) {
+			const xs: i32[] = []
+			for (const _ of 0 ... n - 1) {
+				const x = this.top()
+				if (x.at >= 0 && this.dst.ops[x.at] == op.Missing) { // no value to keep, left out of the function's own
+					this.dead[x.at] = true
+					this.stack.pop()
+					xs.push(-1)
+				} else {
+					xs.push(this.dst.local(0, x.t))
+					this.plain(op.SetLocal, 1, kind.None, xs[xs.length - 1])
+				}
+			}
+			for (const i of 0 ... n - 1) {
+				const x = xs[n - 1 - i]
+				if (x < 0) {
+					this.missing(ps[i])
+				} else {
+					this.plain(op.Local, 0, this.dst.locals[x].type, x)
+					this.cast(ps[i])
+				}
+			}
+		}
+		this.omitted(ps, n)
+		this.plain(op.CallRef, ps.length + 1, p.b(f), ps.length)
+	}
+
+	/// A CallMethod of name and n args: of a class's own method it becomes a Call of the method's instance; of the
+	/// function Callee left, one of that; a toString the type lacks, or of a type tagged @Redact, a Call of builtin/'s
+	/// show.
 	private callMethod(name: i32, n: i32) throws CompileError {
 		const p = this.p
 		const slot = this.stack[this.stack.length - 1 - n]
+		if (p.kind(slot.t) == kind.Func) {
+			return this.callHeld(n)
+		}
 		const t = slot.v?.t ?? -1
 		const s = if (t >= 0) statically(p, t, name) else null
 		if (s != null) {
 			// A static called through a type param: the type, known, leaves the stack; the args stay.
 			this.stack.remove(this.stack.length - 1 - n)
 			const env = p.b(s[1])
-			if (p.decls[s[0]].kind != decl.Function) {
-				const xs: i32[] = []
-				for (const i of 0 ... n - 1) {
-					const x = this.top().t
-					xs.push(this.dst.local(0, x))
-					this.plain(op.SetLocal, 1, kind.None, xs[i])
-				}
-				const f = this.ins.instance(s[0], env)
-				const ps = p.items(p.rawType(f))
-				this.plain(op.Global, 0, p.rawType(f), f)
-				for (const i of 0 ... n - 1) {
-					const x = xs[n - 1 - i]
-					this.plain(op.Local, 0, this.dst.locals[x].type, x)
-					this.cast(ps[i])
-				}
-				this.omitted(ps, n)
-				this.plain(op.CallRef, ps.length + 1, p.b(p.rawType(f)), ps.length)
-				return
-			}
 			this.omitted(p.items(p.subst(p.rawType(s[0]), env)), n)
 			this.call(s[0], env)
 			return
@@ -1901,8 +2228,8 @@ class Copy {
 	}
 
 	/// Whether type src of a value says what storing it into an embedded dst copies: not a union, nor an interface or
-	/// object type without a member for a field of dst, or for one private here, as a value of it may still be a whole
-	/// dst, or have them all.
+	/// object type without a member for a field of dst, with one of a wider type, or for one private here, as a value of
+	/// it may still be a whole dst, or have them all.
 	private tells(src: i32, dst: i32): bool {
 		const p = this.p
 		if (p.kind(src) == kind.Union) {
@@ -1915,11 +2242,22 @@ class Copy {
 		const inside = this.inside(p.a(dst))
 		for (const i of 0 ... p.items(t).length - 1) {
 			const name = p.names[p.b(t)][2 * i]
-			if (fieldOf(p, src, name) == 0 || !inside && hidden(p, dst, name)) {
+			const from = fieldOf(p, src, name)
+			if (from == 0 || !inside && hidden(p, dst, name)) {
+				return false
+			}
+			const to = p.items(t)[i]
+			if ((p.names[p.b(t)][2 * i + 1] & decl.Embed) == 0 && !fits(p, from, to) && this.meets(from, to)) {
 				return false
 			}
 		}
 		return true
+	}
+
+	/// Whether a value of type s, which does not fit t, can be one of t: some member of either fits the other.
+	private meets(s: i32, t: i32): bool {
+		const p = this.p
+		return this.ins.flat(s).some(a => fits(p, a, t)) || this.ins.flat(t).some(b => fits(p, b, s))
 	}
 
 	/// Replaces the object on the stack by a new dst of its fields, if a class, as a param's argument need not be; where
@@ -2047,6 +2385,11 @@ class Copy {
 	/// embedded, as what is copied into it is an object ([Classes and interfaces]).
 	private setField(name: i32) throws CompileError {
 		const r = this.stack[this.stack.length - 2].t
+		const of = this.stack[this.stack.length - 2].v?.t ?? -1
+		const s = if (of >= 0) statically(this.p, of, name) else null
+		if (s != null) { // of a Type, which leaves the stack
+			return this.setStatic(s[0], this.p.b(s[1]), name)
+		}
 		const owner = this.ins.owner(r, name)
 		// Substitution can resolve a constraint's function field to a class method.
 		if (this.ins.nominal(owner) == decl.Class && this.ins.isMethod(owner, name)) {
@@ -2064,6 +2407,19 @@ class Copy {
 			this.info[at] = this.p.list([r, this.top().t])
 		}
 		this.drop(2)
+	}
+
+	/// Sets static field d, name, of the class whose args are env, to the value on the stack, over that class.
+	private setStatic(d: i32, env: i32, name: i32) throws CompileError {
+		const p = this.p
+		if (p.decls[d].kind == decl.Function || (p.decls[d].mods & decl.Readonly) != 0) {
+			const why = if (p.decls[d].kind == decl.Function) "a method" else "`readonly`"
+			throw this.ins.error(`cannot assign to \`${p.strings[name]}\`, which is ${why}`)
+		}
+		const g = this.ins.instance(d, env)
+		this.stack.remove(this.stack.length - 2)
+		this.cast(p.rawType(g))
+		this.plain(op.SetGlobal, 1, kind.None, g)
 	}
 
 	/// Notes the receiver of a Field where it is held as a union.
@@ -2140,7 +2496,7 @@ class Copy {
 	}
 
 	/// Converts the value on top of the stack to t; to a Rest, spreads it.
-	private cast(t: i32) throws CompileError {
+	private cast(t: i32, sure = true) throws CompileError {
 		if (this.p.kind(t) == kind.Rest) {
 			return this.spread(this.p.a(t))
 		}
@@ -2175,6 +2531,9 @@ class Copy {
 			|| p.members(t).includes(m))
 		const to = if (spelled && !known && !this.literal(this.top())) kind.String else t
 		if (this.top().t != to) {
+			if (sure) {
+				this.ins.viewed(this.top().t, to)
+			}
 			const from = this.pop().t
 			this.info[this.emit(op.Cast, to)] = from
 			this.push(to)
@@ -2209,7 +2568,7 @@ class Copy {
 		const p = this.p
 		const [a, b] = [this.stack[this.stack.length - 2], this.top()]
 		const [x, y] = [a.t, b.t]
-		const fs = functional(p, x) || functional(p, y)
+		const fs = functional(p, x) && functional(p, y) // else none is equal, as of a union to a literal
 		if (x != kind.Null && y != kind.Null && (fs || !exact && mixed(p, a, b))) {
 			if (fs && !p.compares) {
 				p.compares = true
@@ -2281,7 +2640,8 @@ class Copy {
 	/// Type t of src for the instance: its env substituted, and what locals hold for those of them it depends on.
 	private type(t: i32): i32 throws CompileError {
 		const p = this.p
-		const r = if (p.closed(t)) t else if (!p.reflected(t)) p.subst(t, this.env) else this.resolve(t)
+		const n = if (p.closed(t)) t else if (!p.reflected(t)) p.subst(t, this.env) else this.resolve(t)
+		const r = if (p.kind(n) == kind.Join) apart(p, n) else n
 		this.ins.reach(r)
 		return r
 	}
@@ -2341,7 +2701,7 @@ class Copy {
 	/// Opens a block of result type t, by op o of immediate a.
 	private open(o: Opcode, t: i32, a: i32 = 0) throws CompileError {
 		this.frames.push({ base: this.stack.length, result: t, at: this.dst.ops.length, first: null,
-			reached: o != op.Block, jump: -1 })
+			reached: o != op.Block, left: false, jump: -1 })
 		this.emit(o, a)
 	}
 
@@ -2356,9 +2716,7 @@ class Copy {
 	/// Whether the If at op at of dst gives the same constant from both its branches, a from the first, b from the
 	/// other, and runs nothing else: every op after it dead but theirs and its Else.
 	private same(at: i32, a: Slot | null, b: Slot | null): bool {
-		const x = a?.v?.op
-		const y = b?.v?.op
-		if (this.dst.ops[at] != op.If || x == null || y == null || x.op != y.op || x.a != y.a || x.b != y.b) {
+		if (this.dst.ops[at] != op.If || !constant(a, b)) {
 			return false
 		}
 		for (const j of at + 1 ... this.dst.ops.length - 1) {
@@ -2438,7 +2796,7 @@ class Copy {
 	}
 
 	private missing(t: i32) throws CompileError {
-		this.plain(op.Missing, 0, t, t)
+		this.push(t, null, this.emit(op.Missing, t))
 	}
 
 	/// A string Add: of two known strings, the one they make; else into one Concat with those that made its operands, a

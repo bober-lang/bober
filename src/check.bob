@@ -1422,8 +1422,8 @@ export class Binding implements Ref {
 /// of the member paths if it calls. Narrowing applies to a local, and to a member path from a local or `this`, as
 /// `a.b.c`, until a part of the path is assigned (including through a possible alias, and by a copy into a field that is
 /// or may be embedded) or a call or an `await` is made. A nested function narrows a captured variable afresh, until an
-/// `await`, and not at all once it or another assigns it. In `x == v` and a case label, an integer constant v stands
-/// for the literal of its value in x's type.
+/// `await`, and not at all once it or another assigns it, which in a loop is so from the loop's start. In `x == v` and
+/// a case label, an integer constant v stands for the literal of its value in x's type.
 ///
 /// ```
 /// function label(s: Shape | null): string {
@@ -2529,7 +2529,9 @@ class Checker {
 	///
 	/// A pattern destructures: an array pattern takes elements by position, an object pattern takes fields by name,
 	/// `name: pattern` renames or nests, `= Expr` replaces a `null` value (unlike a parameter default, which replaces a
-	/// left-out argument), and `...rest` collects the remaining elements or fields, which may be none.
+	/// left-out argument), and `...rest` collects the remaining elements or fields, which may be none: a mixed-in class
+	/// ([Classes and interfaces]) whole, under its name, unless the pattern names a member of it, then those of its
+	/// members that are left and reachable directly.
 	/// Object rest copies public fields and binds public methods that have a function value. Constructors and
 	/// generic methods are omitted. Embedded fields keep their inline storage and mixin promotion. A value
 	/// assigned to the resulting rest type must supply the same inline fields.
@@ -2707,17 +2709,8 @@ class Checker {
 	/// arguments are declarations, with no function value to copy.
 	private rest(t: Type, p: Node): Type {
 		this.spreads(p, t)
-		const fs: Field[] = []
-		for (const f of copiedFields(t)) {
-			let named = false
-			for (const q of p.parts!) {
-				named = named || q.kind != "unary" && this.key(q.t) == f.name
-			}
-			if (!named) {
-				fs.push({ ...f, readonly: false, method: false }) // a copy, as a spread is
-			}
-		}
-		return Type.object(fs)
+		const named = new Set[string](p.parts!.filter(q => q.kind != "unary").map(q => this.key(q.t)))
+		return Type.object(restFields(t, named).map(f => ({ ...f, readonly: false, method: false }))) // as a spread's
 	}
 
 	/// Fails if t, the type of p, spread into an object, or of what object pattern p takes the rest of, has no fields to
@@ -3053,16 +3046,19 @@ class Checker {
 	/// instantiation, a `const` if `readonly` and a `let` otherwise. `private` members are visible only inside the
 	/// class body. Instance `readonly` fields are assigned only by their initializer or on `this` in the class's
 	/// `constructor`, not in its closures. A member of a value that may be of several types, or is of a type
-	/// parameter's, is used only as each of those types allows. Methods see the instance as `this`; static methods have
-	/// no `this`. Methods cannot capture locals of an enclosing function. A generic's static members are reached
-	/// outside its body as `C[T].m`. A static cannot share a name with an instance member, including promoted members.
+	/// parameter's or of one mixed in, is used only as each of those types allows. In generic code, a member found past a
+	/// type parameter mixed in is that one also where the argument has one of its name; an instance whose argument so
+	/// hides a member that an interface it is given for asks for, with one of a type that does not fit, is an error.
+	/// Methods see the instance as `this`; static methods have no `this`. Methods cannot capture locals of an enclosing
+	/// function. A generic's static members are reached outside its body as `C[T].m`. A static cannot share a name with
+	/// an instance member, including promoted members.
 	/// An instance field without an initializer, neither embedded nor set so, holds its type's zero value, new as a
 	/// variable's is, from before the constructor runs.
 	///
 	/// An interface may declare static methods. A type fits such an interface when it has each static method with a
 	/// fitting function type; a value never does. A type parameter constrained by it reaches those statics through its
-	/// name, as `H.hash(k)`, which each instantiation resolves to the argument's. A class with only static members is
-	/// never instantiated: `new` on it is an error.
+	/// name, as `H.hash(k)`, which each instantiation resolves to the argument's; one constrained by a class, that
+	/// class's. A class with only static members is never instantiated: `new` on it is an error.
 	///
 	/// ```
 	/// interface Hasher[K] {
@@ -3731,7 +3727,7 @@ class Checker {
 				if (p.parts!.length == 4) {
 					return this.cFor(p)
 				}
-				this.forget(p.parts![1])
+				this.forget(p.parts![1], true)
 				const broke = this.loop(p.parts![1], this.facts(p.parts![0]).yes)
 				return broke || !isTok(p.parts![0], "true")
 			case "for":
@@ -3746,7 +3742,7 @@ class Checker {
 				if (bound) {
 					this.generic(p.parts![1], xs, unrolled && !mutable)
 				}
-				this.forget(p.parts![3])
+				this.forget(p.parts![3], true)
 				this.loop(p.parts![3], [])
 				this.locals.leave()
 			case "switch":
@@ -3840,8 +3836,10 @@ class Checker {
 		this.narrow(ns)
 	}
 
-	/// Narrows to none the variables assigned in n, as a loop or try may get to any part of it after another.
-	private forget(n: Node) {
+	/// Narrows to none the variables assigned in n, as a loop or try may get to any part of it after another; for good
+	/// those of a loop that a function in it assigns, or n if nested in one, as what comes before that may run again after
+	/// it was called.
+	private forget(n: Node, loops = false, nested = false) {
 		if (n.kind == "call" || n.kind == "new") {
 			this.calls()
 		}
@@ -3850,18 +3848,39 @@ class Checker {
 			for (const b of this.places(n.parts![0])) {
 				this.narrow([new Narrowing(b, null)])
 			}
+			if (nested) {
+				this.share(n.parts![0])
+			}
 		}
 		this.locals.enter()
 		if (n.kind == "for") {
 			this.failNames(n.parts![1])
 		}
 		for (const p of n.parts ?? []) {
-			this.forget(p)
+			this.forget(p, loops, nested || loops && (n.kind == "arrow" || n.kind == "function"))
+			if (p.kind == "params") {
+				for (const q of p.parts!) {
+					this.failNames(q.parts![0])
+				}
+			}
 			if (n.kind == "block" || n.kind == "while") {
 				this.fail(p)
 			}
 		}
 		this.locals.leave()
+	}
+
+	/// Notes that a nested function assigns the variables target p names (Binding.shared).
+	private share(p: Node) {
+		if (p.kind == "array") {
+			for (const q of p.parts!) {
+				this.share(if (q.kind == "unary") q.parts![0] else q)
+			}
+		}
+		const b = if (isTok(p, "ident")) this.locals.get(this.text(p.t)) else null
+		if (b != null) {
+			b.shared = true
+		}
 	}
 
 	/// Checks a loop's body narrowed by ns, unrolled or not, and returns whether a break leaves it. What the body narrows
@@ -3895,8 +3914,8 @@ class Checker {
 		const [init, cond, step, body] = p.parts!
 		this.locals.enter()
 		this.stmt(init)
-		this.forget(step)
-		this.forget(body)
+		this.forget(step, true)
+		this.forget(body, true)
 		const yes = this.facts(cond).yes
 		const broke = this.loop(body, yes)
 		const mark = this.undo.length
@@ -4578,12 +4597,10 @@ class Checker {
 		return if (at == null) null else inlineType(at[0], at[1])
 	}
 
-	/// Whether p is a field that what its object is at run time may embed, though its type does not tell: of an interface,
-	/// object type or type param, and of a type an embedded field can have. Storing into one may be a copy.
+	/// Whether p is a field that what its object is at run time may embed, though its type does not tell.
 	private mayEmbed(p: Node): bool {
 		const at = this.selected(p)
-		const f = at?.[0].member(at![1])
-		return f != null && holdsFields(f) && arms(at![0]).some(a => ["object", "interface", "param"].includes(a.kind))
+		return at != null && mayEmbed(at[0], at[1])
 	}
 
 	/// The type of the object of member p, or index of a constant string, and the name; null if of no type yet.
@@ -5118,8 +5135,8 @@ class Checker {
 	/// Records a use of member k of each type a value of t may be of; a class's constructor is the class ([Modules]).
 	/// Fails if checking that member failed.
 	private runs(t: Type, k: string, static: bool) {
-		for (const c of arms(t)) {
-			const a = about(declarer(c, k, static) ?? c, k, static)
+		for (const h of holders(t, k, static)) {
+			const a = about(h, k, static)
 			if (a.state == "failed") {
 				throw new Failed()
 			}
@@ -5720,7 +5737,9 @@ class Checker {
 			const o = this.path(p.parts![0])
 			return if (o == null) null else `${o}.${this.text(p.parts![1].t)}`
 		}
-		return if (p.kind == "token" && this.place(p) != null) this.text(p.t) else null
+		// Of a type, whose statics any code may set, there is none.
+		const b = if (p.kind == "token") this.place(p) else null
+		return if (b != null && !b.isType && (b.type == null || !isTypeValue(b.type))) this.text(p.t) else null
 	}
 
 	/// The local member path p starts at, as a later block may declare another of its name; null at this.
@@ -6035,8 +6054,19 @@ class Checker {
 		if (s != null && s.generic == null && s.params != null && (describe || s != this.host)) {
 			throw this.error(name.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...].${k}\``)
 		}
-		const c = s ?? methodsOf(o) ?? o
-		const w = declarer(c, k, static != null) ?? c
+		const past = if (static == null) null else unclear(r!, k)
+		if (past != null) {
+			throw this.error(name.loc, `static \`${k}\` cannot be used through \`${show(s!)}\`, as what is mixed into \`${
+				show(past)}\` may have one of that name too`)
+		}
+		const c = (if (static != null) alone(r!) else s) ?? methodsOf(o) ?? o
+		const shared = if (s == null) sharing(c, k) else null
+		if (s == null && shared == null && choices(c).length > 1 && isGeneric(t)
+			&& holders(c, k, false).some(h => h.kind == "class")) {
+			throw this.error(name.loc, `generic method \`${k}\` cannot be called through \`${
+				show(o)}\`, as its types do not have it of one class`)
+		}
+		const w = declarer(c, k, static != null) ?? shared ?? c
 		const a = about(w, k, static != null)
 		const hidden = this.privateTo(r ?? c, k, static != null)
 		if (hidden != null) {
@@ -6057,8 +6087,8 @@ class Checker {
 		}
 		n.ref = new Access(a, if (s == null) promotion(o, k) else none, if (s == null) null else w)
 		const warned: (Warning | null)[] = [null]
-		for (const arm of arms(r ?? c)) {
-			this.usable(arm, k, s != null, name, assigned, own, warned)
+		for (const h of holders(r ?? c, k, s != null)) {
+			this.usable(h, k, s != null, name, assigned, own, warned)
 		}
 		if (a.c != "") {
 			this.c = a.c
@@ -6066,15 +6096,15 @@ class Checker {
 		return t
 	}
 
-	/// Checks that member k, or static member k, of o, one type a selection at name may be of, can be used, or if
-	/// assigned be set, and notes that it is; own says whether through `this`. Its warning is given unless in warned.
+	/// Checks that member k, or static member k, of o, one type that holds what a selection at name is of (holders), can
+	/// be used, or if assigned be set, and notes that it is; own says whether through `this`. Its warning is given unless
+	/// in warned.
 	private usable(o: Type, k: string, static: bool, name: Tok, assigned: bool, own: bool, warned: (Warning | null)[]) {
-		const w = declarer(o, k, static) ?? o
-		const a = about(w, k, static)
+		const a = about(o, k, static)
 		if (assigned && readonlyOf(o) != null) {
 			throw this.error(name.loc, `cannot assign to \`${k}\` of \`${show(o)}\`, which is readonly`)
 		}
-		if (assigned && readonlyMember(w, k, static) && !(own && this.fn?.builds == (w.generic ?? w))) {
+		if (assigned && readonlyMember(o, k, static) && !(own && this.fn?.builds == (o.generic ?? o))) {
 			throw this.error(name.loc, `cannot assign to \`${k}\`, which is \`readonly\``)
 		}
 		if (assigned && a.method) {
@@ -7496,6 +7526,11 @@ class Checker {
 		if (want.kind == "interface" && want.staticOnly()) {
 			throw this.error(start(at), `no value can be of type \`${show(want)}\`, which has only static members`)
 		}
+		const none = want.alternatives().filter(m => staticOf(m) != null)
+		if (none.length > 0 && v.fits(want) && !v.fits(Type.union(want.alternatives().filter(m => !none.includes(m))))) {
+			throw this.error(start(at), `no value can be of type \`${show(none[0])}\`, as its \`${
+				staticOf(none[0])!.name}\` is static`)
+		}
 		const held = this.valueIn(at, v, want)
 		if (held == null || !this.fits(held, want, start(at))) {
 			if (failed(want)) {
@@ -7775,32 +7810,68 @@ function within(c: Type, t: Type): bool {
 
 /// The nominal storage overwritten by an assignment, including through promotion.
 export function inlineType(o: Type, key: string): Type | null {
-	const each = arms(o).map(a => {
-		const f = fieldOf(declarer(a, key, false) ?? a, key)
+	const each = holders(o, key, false).map(h => {
+		const f = fieldOf(h, key)
 		return if (f != null && f.embedded) f.type else null
 	})
 	return if (each.length > 0 && each.every(t => t == each[0])) each[0] else null
 }
 
+/// Whether field key of o is one that what its object is at run time may embed, though its type does not tell: of an
+/// interface, object type or type param, and of a type an embedded field can have. Storing into one may be a copy.
+export function mayEmbed(o: Type, key: string): bool {
+	const f = o.member(key)
+	return f != null && holdsFields(f) && holders(o, key, false).some(h => ["object", "interface", "param"].includes(h.kind))
+}
+
 /// The types that have the members of t: those a value of it may be of, a union's or a type set's, and what a type
 /// param's constraint allows. What a selection may do has to hold for each.
-function arms(t: Type): Type[] {
+function arms(t: Type): Type[] { return choices(t).map(m => methodsOf(m) ?? m) }
+
+/// The types a value of t is one of, a union's or a type set's, and what a type param's constraint allows.
+export function choices(t: Type): Type[] {
 	const u = t.underlying() ?? t
 	if (u.kind != "union" || u.isString()) {
-		return [methodsOf(u) ?? u]
+		return [u]
 	}
 	const out: Type[] = []
 	for (const m of u.types ?? noTypes) {
-		out.append(arms(m))
+		out.append(choices(m))
 	}
 	return out
+}
+
+/// The types that hold member k, or static member k, of a value of t, of each it may be (arms): the one itself, or that
+/// of the mixins it is promoted through, a mixed-in type param's what its constraint allows.
+function holders(t: Type, k: string, static: bool): Type[] {
+	const out: Type[] = []
+	for (const a of arms(t)) {
+		const via = if (a.kind == "class" && (static || k != "constructor") || a.kind == "object") promoter(a, k, static)
+			else null
+		if (via == null) {
+			out.push(a)
+		} else {
+			out.append(holders(via.type, k, static))
+		}
+	}
+	return out
+}
+
+/// The class whose generic method k is that of each type a value of t may be, of several, and so called as the class's,
+/// as none is by name ([Generics]); else null.
+export function sharing(t: Type, k: string): Type | null {
+	const f = if (choices(t).length > 1) t.member(k) else null
+	if (f == null || !isGeneric(f)) {
+		return null
+	}
+	const hs = holders(t, k, false)
+	return if (hs[0].kind == "class" && hs.every(h => h == hs[0])) hs[0] else null
 }
 
 /// The class member k, or static member k, of t is private to, where code of class host cannot use it on every type t
 /// may be, else null.
 function privateTo(t: Type, k: string, static: bool, host: Type | null): Type | null {
-	for (const a of arms(t)) {
-		const w = declarer(a, k, static) ?? a
+	for (const w of holders(t, k, static)) {
 		const g = w.generic ?? w
 		if (about(w, k, static).hidden && g != host) {
 			return g
@@ -7835,6 +7906,33 @@ function shows(t: Type): bool {
 /// Whether a value of t can be one an embedded field holds: an instance or a `T[n]`.
 export function holdsFields(t: Type): bool {
 	return t.alternatives().some(a => ["class", "fixed", "object", "interface", "param"].includes(a.kind))
+}
+
+/// The members of the static view of t that can be stored in a copy (copiedFields), as the rest of an object pattern
+/// that names those of named: a mixin whole, but one with a member so named in its place what t promotes of it.
+function restFields(t: Type, named: Set[string]): Field[] {
+	const out: Field[] = []
+	for (const f of copiedFields(t).filter(f => !named.has(f.name))) {
+		let within = false
+		for (const k of named) {
+			within = within || f.mixin && f.type.member(k) != null
+		}
+		if (!within) {
+			out.push(f)
+			continue
+		}
+		const put: (gs: Field[]) => void = gs => {
+			for (const g of gs) {
+				if (promoter(constraint(t), g.name)?.name == f.name) {
+					out.push(g)
+				} else if (g.mixin) { // one before f has a mixin so named, but not all of this one's
+					put(copiedFields(g.type))
+				}
+			}
+		}
+		put(restFields(f.type, named))
+	}
+	return out
 }
 
 /// The members of the static view that can be stored in a structural copy.
@@ -7893,9 +7991,10 @@ function cWhole(t: Type): bool {
 		else cWhole(f.type)))
 }
 
-/// The class that declares member k, or static member k, of class c: c or one it embeds ([Classes and interfaces]),
-/// else null.
-export function declarer(c: Type, k: string, static: bool): Type | null {
+/// The class that declares member k, or static member k, of t, a class or the type param that is one: it or one it
+/// embeds ([Classes and interfaces]), else null.
+export function declarer(t: Type, k: string, static: bool): Type | null {
+	const c = alone(t)
 	const fs = if (c.kind == "class" || c.kind == "object") members(c) else []
 	if (!static && k == "constructor" || fs.some(f => f.name == k && f.static == static)) {
 		return c
@@ -7907,11 +8006,56 @@ export function declarer(c: Type, k: string, static: bool): Type | null {
 	return o
 }
 
-/// The embedded fields of class or object t that its member name is promoted through ([Classes and interfaces]),
-/// outermost first; none where t has it as its own.
-function promotion(t: Type, name: string): Field[] {
+/// A static member of interface t, or of one it embeds, for which no value fits it ([Classes and interfaces]); else null.
+function staticOf(t: Type): Field | null {
+	let r: Field | null = null
+	for (const f of if (t.kind == "interface") members(t) else none) {
+		r = r ?? (if (f.static) f else if (f.mixin) staticOf(f.type) else null)
+	}
+	return r
+}
+
+/// The class type param t is constrained to, which is the one type it admits ([Generics]); else t.
+export function alone(t: Type): Type {
+	const c = if (t.kind == "param") constraint(t) else t
+	return if (c.kind == "class") c else t
+}
+
+/// Whether member name of t, or static member name, is promoted past a mixed-in type param, whose type may turn out to
+/// have one so named too: it is then read through its promotion, not by its name of t's instantiation.
+export function shadowable(t: Type, name: string, static = false): bool {
+	return choices(t).some(o => {
+		const f = if (o.kind == "class" || o.kind == "object") promoter(o, name, static) else null
+		if (f == null) {
+			return false
+		}
+		for (const g of members(o)) {
+			if (g == f) {
+				break
+			} else if (g.mixin && g.type.kind == "param") {
+				return true
+			}
+		}
+		return shadowable(f.type, name, static)
+	})
+}
+
+/// The class of a type set for which static member name of t is not known to be the one checked, as it is shadowable in
+/// it: no code tells the types of a type set apart to reach their statics; else null.
+function unclear(t: Type, name: string): Type | null {
+	const as = choices(t)
+	if (as.length > 1) {
+		return as.find(a => shadowable(a, name, true))
+	}
+	const f = if (as.length == 1 && as[0].kind == "class") promoter(as[0], name, true) else null
+	return if (f == null) null else unclear(f.type, name)
+}
+
+/// The embedded fields of class or object t, or of the class type param t is, that its member name is promoted
+/// through ([Classes and interfaces]), outermost first; none where t has it as its own.
+export function promotion(t: Type, name: string): Field[] {
 	let path = none
-	let o = t
+	let o = alone(t)
 	while (true) {
 		const f = if (o.kind == "class" || o.kind == "object") promoter(o, name) else null
 		if (f == null) {
@@ -7921,7 +8065,7 @@ function promotion(t: Type, name: string): Field[] {
 			path = []
 		}
 		path.push(f)
-		o = f.type
+		o = alone(f.type)
 	}
 }
 

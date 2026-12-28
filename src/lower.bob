@@ -20,10 +20,11 @@ import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
-import { Access, Binding, Checked, Initialization, Iteration, Selection, after, arrowBody, bodyOf, check, child,
-	compared, copiedFields, deflation, element, functional, has, holds, holdsFields, inlineType, isDistinct, isLink,
-	isTok, isTypeValue, methodsOf, numeral, open, operandType, operands, optional, segment, selfOf, show as showType,
-	sourceOf, standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding, writes } from "./check"
+import { Access, Binding, Checked, Initialization, Iteration, Selection, after, alone, arrowBody, bodyOf, check, child,
+	choices, compared, copiedFields, deflation, element, functional, has, holds, holdsFields, inlineType, isDistinct,
+	isLink, isTok, isTypeValue, mayEmbed, methodsOf, numeral, open, operandType, operands, optional, promotion, segment,
+	selfOf, shadowable, sharing, show as showType, sourceOf, standsFor, supers, symbolOf, tags, thisBinding,
+	typeInfoBinding, writes } from "./check"
 import { CompileError, bug } from "./error"
 import { Tok } from "./lex"
 import { Lift, bundleName, hashed } from "./lift"
@@ -904,9 +905,6 @@ class Loop {
 	}
 }
 
-/// A value kept in a temp, and its type.
-type Value = { local: i32, type: i32 }
-
 /// Where an assignment's target is: the ops that load and store it with their immediates, and the type it holds.
 class Place {
 	load: Opcode
@@ -1224,8 +1222,14 @@ class Gen {
 	/// Pushes the value of p, of its type.
 	expr(p: Node) {
 		const pos = this.at(p)
-		this.cast(this.raw(p), this.ty(p.type!))
-		if (p.kind == "binary" && p.t.kind == "as") {
+		const [from, to] = [this.raw(p), this.ty(p.type!)]
+		const as = p.kind == "binary" && p.t.kind == "as"
+		if (as && p.parts![0].type!.fits(p.type!)) {
+			this.cast(from, to)
+		} else {
+			this.narrow(from, to)
+		}
+		if (as) {
 			this.mark(op.As, this.written(p.parts![1]))
 		}
 		const i = this.shown.indexOf(p)
@@ -1266,6 +1270,17 @@ class Gen {
 		if (a != to) {
 			this.op(op.Cast, to)
 		}
+	}
+
+	/// Converts the value on the stack from type a to one the checker knows it is of there, but not that a fits, as one
+	/// of the two has a type the other has not. Primitives do not count, as nothing is mixed into one.
+	private narrow(a: i32, to: i32) {
+		const as = this.prog.members(a).filter(m => !kind.isPrimitive(m))
+		const ts = this.prog.members(to).filter(m => !kind.isPrimitive(m))
+		if (ts.some(t => !as.includes(t)) || ts.length > 0 && as.some(m => !ts.includes(m))) {
+			this.op(op.Narrow)
+		}
+		this.cast(a, to)
 	}
 
 	/// Has the ops added next come from p, and returns where they came from before.
@@ -1586,11 +1601,14 @@ class Gen {
 		} else {
 			this.op(op.Local, s)
 			const t = compared(st, operandType(l)) ?? st
-			this.cast(this.ty(st), this.ty(t))
-			if (named == null || l.kind == "token" || l.kind == "member") {
+			const both = this.joined(t, st, l.type!)
+			this.cast(this.ty(st), both)
+			if (named != null && l.kind != "token" && l.kind != "member") {
+				this.typeOf(l, this.ty(named))
+			} else if (both == this.ty(t)) {
 				this.value(l, t)
 			} else {
-				this.typeOf(l, this.ty(named))
+				this.to(l, both)
 			}
 			this.op(op.Eq)
 		}
@@ -1872,7 +1890,7 @@ class Gen {
 		this.op(op.Catch, t, l)
 		this.op(op.Local, l)
 		this.expr(e)
-		this.compare("==", e.type!)
+		this.compare("==", e.type!, this.ty(e.type!))
 		this.op(op.Assert)
 		this.op(op.End)
 	}
@@ -1970,7 +1988,7 @@ class Gen {
 			} else {
 				const key = this.key(q.t)
 				const f = pt.member(key)!
-				this.read(pt, key, f)
+				this.memberOf(pt, key, f)
 				const d = after(q, "=")
 				if (d != null) {
 					this.orElse(f, () => this.value(d, f.nonNull()), f.nonNull())
@@ -2040,13 +2058,18 @@ class Gen {
 			if (!overlaps) {
 				return this.unpack(target, places, temps)
 			}
-			const vs = this.take(target, p.parts![1], places, temps)
+			const tuple = if (temps.length > 0) -1 else this.temp(this.ty(target.type!))
+			if (tuple >= 0) {
+				this.op(op.SetLocal, tuple)
+			}
+			const whole = () => this.op(op.Local, tuple)
+			const vs = this.take(target, p.parts![1], places, temps, whole, whole)
 			for (const i of 0 ... vs.length - 1) {
 				const at = places[i]
 				this.parts(at)
-				this.op(op.Local, vs[i].local)
+				const v = vs[i]()
 				if (at.embedded == null) {
-					this.cast(vs[i].type, at.type)
+					this.cast(v, at.type)
 				}
 				this.op(at.store, at.a, at.b)
 			}
@@ -2101,7 +2124,7 @@ class Gen {
 		const fs = fields(target)
 		for (const f of fs) {
 			this.op(op.Local, tmp)
-			const from = this.read(source, f.name, source.member(f.name) ?? f.type)
+			const from = this.memberOf(source, f.name, source.member(f.name) ?? f.type)
 			this.cast(from, this.ty(f.type))
 		}
 		this.op(op.Object, this.ty(target), fs.length, 0)
@@ -2161,37 +2184,56 @@ class Gen {
 		}
 	}
 
-	/// Stores the tuple on the stack, or the elements temps of literal v hold, into places, as unpack, but each value
-	/// first taken into a temp: as storing it makes it (op.Taken) where the place may embed what it holds and one before
-	/// it is a field or element, as storing into that can change what the value refers to. Of pattern p, whose places
-	/// start at k, takes only; returns the temps.
-	private take(p: Node, v: Node | null, places: Place[], temps: i32[], k = 0): Value[] {
+	/// What pushes the value of each of the places of array pattern p, which start at k, as unpack does where it gets to
+	/// it, and returns its type: a part of the tuple `late` pushes then, or of literal v what temps hold. But one is taken
+	/// into a temp now, a part of what `now` pushes, as storing it makes it (op.Taken), where the place may embed what it
+	/// holds and one before it is a field or element, as storing into that can change what the value refers to.
+	private take(p: Node, v: Node | null, places: Place[], temps: i32[], now: () => void, late: () => void,
+		k = 0): (() => i32)[] {
 		const t = p.type!
-		const tuple = if (temps.length > 0) -1 else this.temp(this.ty(t))
-		if (tuple >= 0) {
-			this.op(op.SetLocal, tuple)
-		}
-		const out: Value[] = []
+		const out: (() => i32)[] = []
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
-			this.op(op.Local, if (tuple >= 0) tuple else temps[i])
-			const e = if (tuple >= 0) this.read(t, `${i}`, element(t, i)!) else this.ty(element(t, i)!)
+			const part = (whole: () => void) => {
+				if (temps.length > 0) {
+					this.op(op.Local, temps[i])
+					return this.ty(element(t, i)!)
+				}
+				whole()
+				return this.read(t, `${i}`, element(t, i)!)
+			}
 			if (q.kind == "array") {
-				out.append(this.take(q, null, places, [], k + out.length))
+				let inner = -1 // the part, read once
+				out.append(this.take(q, null, places, [], () => {
+					part(now)
+				}, () => {
+					if (inner < 0) {
+						const e = part(late)
+						inner = this.temp(e)
+						this.op(op.SetLocal, inner)
+					}
+					this.op(op.Local, inner)
+				}, k + out.length))
 				continue
 			}
 			const at = places[k + out.length]
-			const taken = at.copies && !(tuple < 0 && unshared(v!.parts![i]))
+			const taken = at.copies && !(temps.length > 0 && unshared(v!.parts![i]))
 				&& places.slice(0, k + out.length).some(x => x.shared)
-			const held = if (!taken) e else if (at.embedded != null) this.ty(at.embedded!) else at.type
-			if (taken) {
-				this.parts(at)
-				this.op(op.Taken, at.name)
-				this.op(op.Cast, held)
+			if (!taken) {
+				out.push(() => part(late))
+				continue
 			}
+			const held = if (at.embedded != null) this.ty(at.embedded) else at.type
+			part(now)
+			this.parts(at)
+			this.op(op.Taken, at.name)
+			this.op(op.Cast, held)
 			const l = this.temp(held)
 			this.op(op.SetLocal, l)
-			out.push({ local: l, type: held })
+			out.push(() => {
+				this.op(op.Local, l)
+				return held
+			})
 		}
 		return out
 	}
@@ -2243,9 +2285,10 @@ class Gen {
 		const key = if (i == null) this.text(p.parts![1]) else this.fieldKey(i, r.type!)
 		const own = if (loc != null
 			&& (access(i ?? p.parts![1])?.path.length ?? 0) == 0
+			&& (key == null || !shadowable(r.type!, key))
 			&& this.code.locals[loc].type == this.ty(r.type!)) loc
 			else null
-		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), i ?? p.parts![1])
+		const o = if (own != null) r.type! else this.promote(this.receiver(p, -1), i ?? p.parts![1], key)
 		const at = if (key != null) this.slot(o, key) else new Place(op.Subscript, op.SetSubscript)
 		if (key != null) {
 			at.embedded = inlineType(o, key)
@@ -2253,7 +2296,7 @@ class Gen {
 		}
 		at.type = this.ty(p.type!)
 		at.copies = at.embedded != null
-			|| holdsFields(p.type!) && (if (key == null) !i!.type!.isInt() else o.alternatives().some(a => a.kind != "class"))
+			|| holdsFields(p.type!) && (if (key == null) !i!.type!.isInt() else mayEmbed(o, key))
 		if (key == null) {
 			this.subscript(p)
 		}
@@ -2264,7 +2307,8 @@ class Gen {
 				this.op(op.SetLocal, at.index)
 				this.mark(op.Kept)
 			}
-			at.obj = own ?? this.temp(this.ty(o))
+			// a Type, of whose static this is, is known where it is kept in a local never changed
+			at.obj = own ?? (if (isTypeValue(o)) this.code.local(0, this.ty(o), decl.Readonly) else this.temp(this.ty(o)))
 			if (own == null) {
 				this.op(op.SetLocal, at.obj)
 				this.mark(op.Kept)
@@ -2337,7 +2381,7 @@ class Gen {
 					return this.link(p, -1)
 				}
 				const level = this.open(op.Block, this.ty(t))
-				this.cast(this.link(p, level), this.ty(t))
+				this.narrow(this.link(p, level), this.ty(t))
 				this.op(op.End)
 			case "new": return this.construct(p)
 			case "array":
@@ -2728,7 +2772,7 @@ class Gen {
 					return this.loadDecl(d, p)
 				}
 				const name = this.text(p.parts![1])
-				const o = this.promote(this.receiver(p, chain), p.parts![1])
+				const o = this.promote(this.receiver(p, chain), p.parts![1], name)
 				if (isTypeValue(o)) {
 					return this.read(o, name, p.type!)
 				}
@@ -2755,7 +2799,7 @@ class Gen {
 					const d = this.global(a)
 					if (d == null && a.kind == "member") {
 						const name = this.text(a.parts![1])
-						const o = this.promote(this.receiver(a, chain), a.parts![1])
+						const o = this.promote(this.receiver(a, chain), a.parts![1], name)
 						const m = this.methodOf(a.parts![1])
 						if (m == null) {
 							const method = `\`${name}\` of \`${showType(o)}\``
@@ -2765,7 +2809,8 @@ class Gen {
 					}
 					return this.loadDecl(d, p)
 				}
-				const o = this.promote(this.receiver(p, chain), i)
+				const c = this.receiver(p, chain)
+				const o = this.promote(c, i, this.fieldKey(i, c))
 				const key = this.fieldKey(i, o)
 				if (key != null) {
 					return this.read(o, key, o.member(key) ?? p.type!)
@@ -2849,23 +2894,60 @@ class Gen {
 		return if (o.kind == "tuple" && i.type!.isInt()) i.type!.text else null
 	}
 
-	/// Pushes, of the object of type o on the stack, each embedded field down to the one member k names is promoted
-	/// from ([Classes and interfaces]), and returns the type that has it as its own.
-	private promote(o: Type, k: Node | null): Type {
+	/// Pushes, of the object of type o on the stack, each embedded field down to the one its member name, which k names,
+	/// is promoted from ([Classes and interfaces]), unless k names a static or no member, and returns the type that has it
+	/// as its own.
+	private promote(o: Type, k: Node | null, name: string | null): Type {
+		const a = access(k)
+		return if (a == null || a.owner != null || name == null) o else this.holder(o, name)
+	}
+
+	/// Pushes, of the value of type o on the stack, each embedded field down to the one its member name is promoted from,
+	/// and returns the type that has it as its own: of a union as of the type the value is of, if a type param mixed into
+	/// one may turn out to have such a member too, else by its name when that is known.
+	private holder(o: Type, name: string): Type {
 		let t = o
-		for (const f of access(k)?.path ?? []) {
+		for (const f of promotion(o, name)) {
 			this.read(t, f.name, f.type)
 			t = f.type
 		}
-		return t
+		const own = holding(t, name)
+		if (own == alone(t)) {
+			return own
+		}
+		// A class first, as it may fit an interface among them too.
+		const as = choices(t)
+		const arms = [...as.filter(a => a.kind == "class"), ...as.filter(a => a.kind != "class")]
+		const tmp = this.temp(this.ty(t))
+		this.op(op.SetLocal, tmp)
+		for (const i of 0 ... arms.length - 1) {
+			if (i + 1 < arms.length) {
+				this.op(op.Local, tmp)
+				this.op(op.Is, this.ty(arms[i]))
+				this.open(op.If, this.ty(own))
+			}
+			this.op(op.Local, tmp)
+			this.narrow(this.ty(t), this.ty(arms[i]))
+			this.cast(this.ty(this.holder(arms[i], name)), this.ty(own))
+			if (i + 1 < arms.length) {
+				this.op(op.Else)
+			}
+		}
+		for (const _ of 1 ... arms.length - 1) {
+			this.op(op.End)
+		}
+		return own
 	}
+
+	/// Pushes member name, of type t, of the value of type o on the stack, wherever o promotes it from.
+	private memberOf(o: Type, name: string, t: Type): i32 { return this.read(this.holder(o, name), name, t) }
 
 	/// Pushes the object of link p, branching out of the block at level chain where it is null after a ?., and returns
 	/// its type there.
 	private receiver(p: Node, chain: i32): Type {
 		const a = p.parts![0]
 		if (isLink(a) && chain >= 0) {
-			this.cast(this.link(a, chain), this.ty(a.type!))
+			this.narrow(this.link(a, chain), this.ty(a.type!))
 		} else {
 			this.expr(a)
 		}
@@ -2897,7 +2979,7 @@ class Gen {
 		}
 		if (d == null && l == null && named.kind == "member" && p.t.kind != "?.") {
 			const name = this.text(named.parts![1])
-			const o = caller.promote(caller.receiver(named, chain), named.parts![1])
+			const o = caller.promote(caller.receiver(named, chain), named.parts![1], name)
 			// xs.push(...ys) appends ys whole, or a string's bytes, else [...ys] of xs's element type.
 			if (o.kind == "array" && name == "push" && args[0].kind == "unary" && args[0].t.kind == "...") {
 				const ys = args[0].parts![0]
@@ -2931,10 +3013,12 @@ class Gen {
 		// A structural method can be a mutable callback. Select it before evaluating the
 		// arguments, and invoke it with the checked signature, including on a union or T.
 		const field = if (m != null) this.prog.decls[m].kind != decl.Function
-			else !isTypeValue(o) && o.member(name) != null
+			else o.member(name) != null && !isTypeValue(o) || isTypeValue(o) && caller != this
 		if (field) {
 			const from = caller.read(o, name, o.member(name) ?? f)
 			caller.cast(from, caller.ty(f))
+		} else if (m == null) {
+			this.op(op.Callee, this.prog.intern(name))
 		}
 		this.operand(caller, if (field) f else o)
 		this.args(f, args, caller)
@@ -2952,7 +3036,7 @@ class Gen {
 	/// Pushes the result of the call a for over an Iterator makes of method name of the value of type o on the stack, k
 	/// as Iteration records it.
 	private iterates(o: Type, name: string, k: Node) {
-		this.invoke(this.promote(o, k), name, k, k.type!, [], this.ty(k.type!.base!), k, this)
+		this.invoke(this.promote(o, k, name), name, k, k.type!, [], this.ty(k.type!.base!), k, this)
 	}
 
 	/// Pushes the function value q that call p calls, branching out of the block at level chain where it is null in
@@ -3038,6 +3122,7 @@ class Gen {
 				from.set(name, { local: l, embedded })
 			} else {
 				this.op(op.Local, obj)
+				this.holder(t, name)
 				this.op(op.Local, l)
 				this.cast(this.code.locals[l].type, this.ty(t.member(name)!))
 				this.op(op.SetField, this.prog.intern(name))
@@ -3069,7 +3154,7 @@ class Gen {
 			if (i > base && spread) {
 				for (const f of copiedFields(s)) {
 					this.op(op.Local, l)
-					this.read(s, f.name, f.type)
+					this.memberOf(s, f.name, f.type)
 					const v = this.temp(this.ty(f.type))
 					this.op(op.SetLocal, v)
 					put(f.name, v, i, f.embedded)
@@ -3568,15 +3653,30 @@ class Gen {
 		this.op(op.Cast, kind.String) // a string, which Add goes by; emit's callMethod gives any
 	}
 
-	/// Compares the two values of type t on the stack by operator how; in an assert, == and != of references by value
-	/// ([Tests and assertions]), except compile-time values, which compare by identity.
-	private compare(how: string, t: Type) {
+	/// What two values of types a and b that compare as type t are held as: t, with those of their types that may turn out
+	/// not to fit t, as one of the two names a type param (kind.Join).
+	private joined(t: Type, a: Type, b: Type): i32 {
+		const p = this.prog
+		const j = this.ty(t)
+		const named: i32[] = []
+		for (const m of [...p.members(this.ty(a)), ...p.members(this.ty(b))]) {
+			if (!(p.closed(m) && p.closed(j)) && p.composed(m) && p.kind(m) != kind.Param && !named.includes(m)
+				&& !p.members(j).includes(m)) {
+				named.push(m)
+			}
+		}
+		return if (named.length == 0) j else p.type(kind.Join, p.list(named), j)
+	}
+
+	/// Compares the two values of type t, held as one of held, on the stack by operator how; in an assert, == and != of
+	/// references by value ([Tests and assertions]), except compile-time values, which compare by identity.
+	private compare(how: string, t: Type, held: i32) {
 		const references = ["array", "fixed", "tuple", "object", "class", "interface", "union"]
 		if (!this.asserting || how != "==" && how != "!=" || !references.includes(t.kind)
-			|| holdsType(this.prog, this.ty(t))) {
+			|| holdsType(this.prog, held)) {
 			return this.op(opcode(how))
 		}
-		this.callBuiltin("equal", this.u.list([t], false, this))
+		this.callBuiltin("equal", this.prog.list([held]))
 		if (how == "!=") {
 			this.op(op.Not)
 		}
@@ -3603,7 +3703,7 @@ class Gen {
 			const l = xs[i]
 			const r = xs[i + 1]
 			const jt = compared(operandType(l), operandType(r)) ?? r.type!
-			const t = this.ty(jt)
+			const t = this.joined(jt, l.type!, r.type!)
 			if (prev < 0) {
 				this.to(l, t)
 			} else {
@@ -3622,7 +3722,7 @@ class Gen {
 			if (functional(jt) && l.type != Null && r.type != Null) {
 				this.prog.compares = true
 			}
-			this.compare(hows[i], jt)
+			this.compare(hows[i], jt, t)
 			if (i < hows.length - 1) {
 				this.open(op.If, kind.Bool)
 			}
@@ -3772,14 +3872,24 @@ function quiet(p: Node): bool {
 	}
 }
 
+/// The type that has member name of t as its own, as Gen.holder pushes the value it is read of.
+function holding(t: Type, name: string): Type {
+	const path = promotion(t, name)
+	const end = if (path.length == 0) t else path[path.length - 1].type
+	const as = choices(end)
+	return if (as.length == 1 || !as.some(a => shadowable(a, name)) && sharing(end, name) == null) alone(end)
+		else Type.union(as.map(a => holding(a, name)))
+}
+
 /// Whether array pattern p of an assignment lists the local of b.
 function lists(p: Node, b: Binding): bool {
 	return if (p.kind == "array") p.parts!.some(q => lists(q, b)) else p.kind == "token" && p.ref == b
 }
 
-/// Whether the value of p is new and refers to nothing older: of new, or a literal of such or of values held in place.
+/// Whether the value of p is new and refers to nothing older: a literal of such or of values held in place, not of new,
+/// as a constructor can keep its arguments, or what else it can get at.
 function unshared(p: Node): bool {
-	return p.kind == "new" || (p.kind == "object" || p.kind == "array") && p.parts!.every(q => {
+	return (p.kind == "object" || p.kind == "array") && p.parts!.every(q => {
 		const x = if (p.kind == "array") q else if (q.kind == "prop") after(q, ":") ?? q else null
 		return x != null && x.kind != "unary"
 			&& (unshared(x) || ["int", "float", "bool", "string", "null", "literal"].includes(x.type!.kind))

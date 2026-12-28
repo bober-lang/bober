@@ -8,6 +8,7 @@ import { Outlined } from "./bc/decl"
 import { I32 } from "./bc/kind"
 import { lower } from "./lower"
 import { mono } from "./mono"
+import { hiding, nullsHidden } from "./js.test"
 import { builtinPath } from "./root"
 import { endsWith, indexOf, sort, startsWith } from "../std/algo"
 import { appendFile, mkdirAll, open, readFile, writeFile } from "../std/fs"
@@ -1139,6 +1140,68 @@ test "cycle" {
 		`{"cycle":"${dir()}/cycle.bob:6:2: trap: assert failed: a == new L()\\n  a: {\\"next\\": [Circular]}\\n  new L(): {\\"next\\": null}\\n  at test cycle (${dir()}/cycle.bob:6:2)"}`)
 }
 
+test "a class used as an interface that what it mixes in hides a member of is an error where it is instantiated" {
+	const classes = `class In { u = 1; hi(): string { return "in" } }
+class Hides { z = 9; u = "str" }
+class Fine { z = 9 }
+class Two[T] { ...T; ...In }
+class Deep[T] { d = 0; ...Two[T] }
+interface Z { z: i32 }
+interface Hi { u: i32; hi(): string }
+function show(x: Hi): string { return \`\${x.u} \${x.hi()}\` }
+function pass[T extends Z](x: Deep[T]): string { return show(x) }
+`
+	assert run("unhidden", `${classes}function main() { print(pass[Fine](new Deep[Fine]())) }\n`) == "1 in\nexit 0\n"
+	assert run("hidden", `${classes}function main() { print(pass[Hides](new Deep[Hides]())) }
+`) throws new CompileError(`${dir()}/hidden.bob:9:61: \`Deep[Hides]\` does not fit \`Hi\`, as a type mixed into it has a member of the same name (in \`pass[Hides]\`, used at ${dir()}/hidden.bob:10:36 in \`main\`)`)
+}
+
+test "a class given for a type param is an error where what it mixes in hides a member the constraint asks for" {
+	const classes = `class In { u = 1; hi(): i32 { return 6 }; static m(): i32 { return 7 } }
+class Field { z = 9; u = "str" }
+class Method { z = 9; hi(): string { return "" } }
+class Static { z = 9; static m(): string { return "" } }
+class Private { z = 9; private u = 2; get(): i32 { return this.u } }
+class Generic { z = 9; hi[X](): i32 { return 5 } }
+class Fine { z = 9; hi(): i32 { return 8 } }
+class Two[T] { ...T; ...In }
+class Deep[T] { d = 0; ...Two[T] }
+interface Z { z: i32 }
+interface Has { u: i32; hi(): i32; static m(): i32 }
+interface Holds { ...Has; d: i32 }
+function get[U extends Has](x: U): i32 { return x.u + x.hi() + U.m() }
+class Box[U extends Holds] { v: U; constructor(v: U) { this.v = v }; get(): i32 { return get[U](this.v) } }
+`
+	const f = "function f[T extends Z](x: Deep[T]): i32 { return get[Deep[T]](x) }\n"
+	const g = "function f[T extends Z](x: Deep[T]): i32 { return new Box[Deep[T]](x).get() }\n"
+	const main = (t: string) => `function main() { print(f[${t}](new Deep[${t}]())) }\n`
+	assert run("met", classes + f + main("Fine")) == "16\nexit 0\n"
+	assert run("metbox", classes + g + main("Fine")) == "16\nexit 0\n"
+	// Of a type set, by another of its types, here by its fields.
+	const set = `interface Plain extends i32 | string | Has | { ...Plain } {}
+interface Whole extends i32 | Has {}
+function is[U extends Plain](x: U): i32 { return 1 }
+function isWhole[U extends Whole](x: U): i32 { return 2 }
+`
+	const h = "function f[T extends Z](x: Deep[T]): i32 { return is[Deep[T]](x) }\n"
+	assert run("metset", classes + set + h + main("Method")) == "1\nexit 0\n"
+	assert run("metwhole", classes + set + replace(h, "is[", "isWhole[") + main("Fine")) == "2\nexit 0\n"
+	try {
+		run("unmetset", classes + set + replace(h, "is[", "isWhole[") + main("Method"))
+		assert false
+	} catch (x: CompileError) {
+		assert indexOf(x.msg, "`Deep[Method]` does not satisfy `U extends Whole`") > 0
+	}
+	for (const t of ["Field", "Method", "Static", "Private", "Generic", "Deep[Method]"]) {
+		for (const [name, code, by] of [["unmet", f, "Has"], ["unmetbox", g, "Holds"]]) {
+			let e = ""
+			try { run(name, classes + code + main(t)) } catch (x: CompileError) { e = x.msg }
+			assert indexOf(e, `\`Deep[${t}]\` does not satisfy \`U extends ${
+				by}\`, as a type mixed into it has a member of the same name`) > 0 && indexOf(e, `/${name}.bob:15:`) > 0
+		}
+	}
+}
+
 test "more bytes than the heap's are out of memory, and a type held by value of 2 GiB or more an error" {
 	assert run("huge",
 		`import { alloc } from "../../builtin/mem"
@@ -1805,4 +1868,92 @@ function main() { print(call(5)) }
 	const attrs = lines.find(l => startsWith(l, `attributes #${group} =`))!
 	assert indexOf(attrs, "inlinehint") >= 0 && indexOf(attrs, "noinline") < 0
 	b.dispose()
+}
+
+test "whether classes that name each other fit interfaces that do is worked out once each" {
+	let src = `class In { z = 1; root(): C0 { return new C0() } }
+class Hides { q = 0; root(): D0 { return new D0() } }
+class Two[T] { ...T; ...In }
+interface R { root(): I0 }
+`
+	for (const i of 0 ... 11) {
+		let [c, d, t] = [`class C${i} { v = ${i};`, `class D${i} { v = ${i}; w = 1;`, `interface I${i} { v: i32;`]
+		for (const j of 0 ... 11) {
+			c += ` m${j}(): C${j} { return new C${j}() };`
+			d += ` m${j}(): D${j} { return new D${j}() };`
+			t += ` m${j}(): I${j};`
+		}
+		src += `${c} }\n${d} }\n${t} }\n`
+	}
+	src += `function f[T](x: Two[T]): i32 { const r: R = x; return r.root().m1().m11().v }
+function main() { print(f(new Two[Hides]())) }
+`
+	assert run("eachother", src) == "11\nexit 0\n"
+}
+
+test "what a type param hides is an error through whatever holds the class that mixes it in" {
+	const classes = `class In { u = 1 }
+class Hides { z = 9; u = "str" }
+class Fine { z = 9 }
+class Two[T] { ...T; ...In }
+class Three[T] { k = 0; ...Two[T] }
+class Factory[T] { x: Three[T]; constructor(x: Three[T]) { this.x = x }; mk(): Three[T] { return this.x }; later(): async Three[T] { return async this.mk() } }
+class Plant[T] { f: Factory[T]; constructor(f: Factory[T]) { this.f = f }; of(): Factory[T] { return this.f } }
+interface HU { u: i32 }
+interface HUs extends HU[] {}
+interface Makes { mk(): HU }
+interface Later { later(): async HU }
+interface Plants { of(): Makes }
+function get[U extends HU](x: U): i32 { return x.u }
+function first[U extends HUs](xs: U): i32 { return xs[0].u }
+function made[U extends Makes](f: U): i32 { return f.mk().u }
+function waited[U extends Later](f: U): i32 { return 1 }
+function grown[U extends Plants](f: U): i32 { return f.of().mk().u }
+`
+	const cases = [
+		["union", "function f[T](x: Two[T] | Three[T]): i32 { return get(x) }", "new Three[T]()",
+			"Hides]` does not satisfy `U extends HU`"],
+		["rest", "function f[T](x: Three[T]): i32 { const { k, ...r } = x; return get(r) + k }", "new Three[T]()",
+			"`{ ...Two[Hides] }` does not satisfy `U extends HU`"],
+		["elements", "function f[T](x: Three[T]): i32 { return first([x]) }", "new Three[T]()",
+			"`Three[Hides][]` does not satisfy `U extends HUs`"],
+		["result", "function f[T](x: Factory[T]): i32 { return made(x) }", "new Factory[T](new Three[T]())",
+			"`Factory[Hides]` does not satisfy `U extends Makes`"],
+		["future", "function f[T](x: Factory[T]): i32 { return waited(x) }", "new Factory[T](new Three[T]())",
+			"`Factory[Hides]` does not satisfy `U extends Later`"],
+		["deeper", "function f[T](x: Plant[T]): i32 { return grown(x) }", "new Plant[T](new Factory[T](new Three[T]()))",
+			"`Plant[Hides]` does not satisfy `U extends Plants`"],
+		["viewed", "function f[T](x: Plant[T]): i32 { const p: Plants = x; return p.of().mk().u }", "new Plant[T](new Factory[T](new Three[T]()))",
+			"`Plant[Hides]` does not fit `Plants`"],
+		["restas", "function f[T](x: Three[T]): i32 { const { k, ...r } = x; const h: HU = r; return h.u + k }", "new Three[T]()",
+			"`{ ...Two[Hides] }` does not fit `HU`"],
+		["function", "function f[T](x: Three[T]): i32 { const h = () => x; const g: () => HU = h; return g().u }", "new Three[T]()",
+			"does not fit `() => HU`"],
+		["param", "function f[T](x: Three[T]): i32 { const g = (h: HU) => h.u; const k: (x: Three[T]) => i32 = g; return k(x) }",
+			"new Three[T]()", "`(HU) => i32` does not fit `(Three[Hides]) => i32`"],
+		["spread", "function f[T](x: Three[T]): i32 { const xs = [x]; const hs: HU[] = [...xs, new In()]; return hs[0].u }",
+			"new Three[T]()", "`Three[Hides]` does not fit `HU`"],
+		["pushed", "function f[T](x: Three[T]): i32 { const xs = [x]; const hs: HU[] = []; hs.push(...xs); return hs[0].u }",
+			"new Three[T]()", "`Three[Hides]` does not fit `HU`"],
+		["given", "function f[T](x: Three[T]): i32 { const xs = [x]; const g = (...hs: HU[]) => hs[0].u; return g(...xs) }",
+			"new Three[T]()", "`Three[Hides]` does not fit `HU`"],
+		["makers", "function f[T](x: Factory[T]): i32 { const xs = [x]; const ms: Makes[] = [...xs]; return ms[0].mk().u }",
+			"new Factory[T](new Three[T]())", "`Factory[Hides]` does not fit `Makes`"],
+		["either", "function f[T](x: Two[T] | Three[T]): i32 { const h: HU | null = x; return h!.u }", "new Three[T]()",
+			"Hides]` does not fit `null | HU`"]
+	]
+	for (const [name, f, x, e] of cases) {
+		const main = (t: string) => `${classes}${f}\nfunction main() { print(f[${t}](${replace(x, "[T]", `[${t}]`)})) }\n`
+		assert run(name, main("Fine")) == "1\nexit 0\n"
+		let got = ""
+		try { run(`${name}hidden`, main("Hides")) } catch (x: CompileError) { got = x.msg }
+		assert indexOf(got, `${e}, as a type mixed into it has a member of the same name`) > 0 && indexOf(got, ".bob:18:") > 0
+	}
+}
+
+test "a function gives no null for a value that is none of what it is to give, at each depth" {
+	for (const [name, body] of nullsHidden) {
+		assert run(name, hiding(body, "null")) == "null\nexit 0\n"
+		assert indexOf(run(`${name}Hidden`, hiding(body, "new Deep[Hides]()")), "trap: value is not of the type it is cast to") >= 0
+	}
 }
