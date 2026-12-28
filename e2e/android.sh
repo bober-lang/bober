@@ -35,6 +35,66 @@ lib=$("$bober" build -release -shared -target arm64-android app.bob 2> err) || c
 built "$lib"
 unset ANDROID_NDK
 [ "$("$bober" build -release -target arm64-android -sysroot "$root" app.bob)" = "$exe" ] && echo "the same"
+echo "with a C++ library CMake builds, whose C++ runtime is linked in, as no device has one; not on arm64 Linux, for which the NDK
+has no compilers"
+if command -v cmake > /dev/null && command -v ninja > /dev/null; then
+	mkdir -p cpp/words
+	cat > cpp/bober.pkg <<'E'
+{
+	"name": "@example.com/cpp",
+	"c": {
+		"words": {
+			"src": "words",
+			"cmake": { "version": 6, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+			"link": ["words::words"],
+			"include": ["."]
+		}
+	}
+}
+E
+	cat > cpp/words/CMakeLists.txt <<'E'
+cmake_minimum_required(VERSION 3.20)
+project(words CXX)
+add_library(words words.cpp)
+install(TARGETS words EXPORT words)
+install(EXPORT words NAMESPACE words:: FILE wordsConfig.cmake DESTINATION lib/cmake/words)
+E
+	cat > cpp/words/words.cpp <<'E'
+#include <iostream>
+#include <sstream>
+#include <string>
+extern "C" int words(const char *s) {
+	std::istringstream in(s);
+	std::string w;
+	int n = 0;
+	try {
+		while (in >> w) if (++n > 3) throw n;
+	} catch (int m) {
+		std::cerr << m << std::endl;
+	}
+	return n;
+}
+E
+	echo '#ifdef __cplusplus
+extern "C"
+#endif
+int words(const char *s);' > cpp/words/words.h
+	cat > cpp/main.bob <<'E'
+import { words } from "./words/words.h"
+
+function main() { print(`${words("one two three")} ${words("one two three four five")}`) }
+E
+	(cd cpp && ANDROID_NDK_HOME="$ndk" "$bober" build -release -target arm64-android main.bob) > log 2>&1 || true
+	if [ "$(uname -sm)" = "Linux aarch64" ]; then
+		grep -q "CMake libraries cannot be built for Android on arm64 Linux" log && echo main || cat log
+	else
+		cpp=$(tail -1 log)
+		built "$cpp" || cat log
+		if grep -qa "libc++_shared" "$cpp"; then echo "it loads libc++_shared.so"; fi
+	fi
+else
+	echo main
+fi
 echo "of a relative path, below the package's root"
 ln -s "$ndk" ndk
 mkdir src
