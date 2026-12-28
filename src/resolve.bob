@@ -44,6 +44,9 @@ export class Known {
 	items: Known[] | null
 	/// A record's field names.
 	names: string[]
+	/// For a reflected member, its declaring type and declaration. The owner can promote it.
+	declaring = -1
+	member = -1
 
 	constructor(o: Op | null, t: i32 = -1, items: Known[] | null = null, names: string[] = []) {
 		this.op = o
@@ -137,6 +140,7 @@ export class Instances {
 	/// Per member, as its owner and its decl and env or index, its record, and per Type and member of it holding records
 	/// or Types, its array: reflection gives each one object, as `==` compares them by identity ([Reflection]).
 	private reflected = new HashMap[string, Known]()
+	private descriptors = new HashMap[i32, Known]()
 
 	constructor(p: Program, whole = false) {
 		this.p = p
@@ -734,6 +738,8 @@ export class Instances {
 								reflectedSignature(p, x.exact) else p.rawType(m)
 							const tags = this.tags(m, env)
 							r = this.keep(key, record(x.name, p.subst(sig, env), readonly, x.doc, tags, of, memberKind))
+							r.declaring = t
+							r.member = m
 						}
 						fs.push(r)
 					}
@@ -741,6 +747,68 @@ export class Instances {
 			default: {}
 		}
 		return fs
+	}
+
+	/// A named function used where a descriptor is expected. Its signature alone cannot
+	/// distinguish declarations with different tags. A static method shares its list entry.
+	functionField(d: i32, args: i32[], name: i32): Known throws CompileError {
+		const p = this.p
+		let owner = -1
+		if (name != 0) {
+			// A static is selected on d, but an interface can inherit it from a
+			// different instantiation. Only its declaring type binds its signature and tags.
+			this.took(d)
+			const n = p.identity(d).length
+			owner = p.type(kind.Named, d, p.list(args.slice(0, n)))
+			if (n == args.length) {
+				const f = this.members(owner, "statics").find(r => r.items![0].op!.a == name)
+				if (f == null) { throw this.error("this static method cannot be reflected") }
+				return f
+			}
+			const method = statically(p, owner, name, true)
+			if (method == null) { throw this.error("this static method cannot be reflected") }
+			d = method[0]
+			args = [...p.lists[p.b(method[1])], ...args.slice(n, args.length)]
+		}
+		const x = p.decls[d]
+		this.took(d)
+		const env = this.env(d, args)
+		const key = `function ${owner} ${d} ${env}`
+		const found = this.reflected.get(key)
+		if (found != null) { return found }
+		const sig = p.subst(reflectedSignature(p, x.exact), env)
+		const f = record(x.name, sig, true, x.doc, this.tags(d, env), if (owner < 0) sig else owner,
+			this.str(if (owner < 0) "function" else "static"))
+		f.member = d
+		f.declaring = p.type(kind.Tuple, env)
+		return this.keep(key, f)
+	}
+
+	/// Identify an existing declaration with ordinary types and literals. Never key a
+	/// specialization by the contents of a record, its tags, or a compiler object address.
+	descriptorKey(f: Known): i32 throws CompileError {
+		const p = this.p
+		const owner = f.get("owner").t
+		const what = f.get("kind").op!.a
+		const name = f.get("name").op!.a
+		const literal = (s: i32) => p.type(kind.Literal, kind.String, s)
+		const from = if (f.declaring < 0 || f.declaring == owner) kind.Null else f.declaring
+		const scope = if (p.strings[what] == "function") literal(p.intern(p.modules[p.decls[f.member].module].path))
+			else owner
+		const key = p.type(kind.Tuple, p.list([scope, from, literal(what), literal(name)]))
+		this.descriptors.set(key, f)
+		return key
+	}
+
+	/// Record dependencies again in each callee, even if another instance discovered the member.
+	descriptor(key: i32): Known {
+		const f = this.descriptors.get(key)!
+		if (f.member >= 0) {
+			this.took(f.member)
+			const d = this.p.decls[f.member].owner
+			if (d >= 0) { this.took(d) }
+		}
+		return f
 	}
 
 	/// Keeps v as the one object reflection gives for key, which names what makes it, and returns it. A member kept is
@@ -1235,16 +1303,16 @@ function instanceMember(p: Program, t: i32, name: i32): i32 {
 
 /// Static member name of class t, which shadows t's reflection, and the class that declares it: t, or the first mixin
 /// that has it, as an instance member is promoted; null if none.
-function statically(p: Program, t: i32, name: i32): [i32, i32] | null {
+function statically(p: Program, t: i32, name: i32, descriptor = false): [i32, i32] | null {
 	if (p.kind(t) != kind.Named) {
 		return null
 	}
 	const d = p.member(p.a(t), name)
 	if (d >= 0 && (p.decls[d].mods & decl.Static) != 0) {
-		return if (p.decls[d].params.length == 0) [d, t] else null
+		return if (descriptor || p.decls[d].params.length == 0) [d, t] else null
 	}
-	for (const m of mixins(p, t)) {
-		const s = statically(p, m, name)
+	for (const m of if (descriptor) bases(p, t) else mixins(p, t)) {
+		const s = statically(p, m, name, descriptor)
 		if (s != null) {
 			return s
 		}
@@ -1408,6 +1476,8 @@ class Copy {
 	private writes: i32[][] = []
 	/// Per local of src, whether its type depends on what locals hold, so that it has a local of dst per type it takes.
 	private vary: bool[] = []
+	/// With descriptor slots erased, runtime parameters must still occupy the first locals.
+	private parameters: i32[] = []
 	/// Per pair(local of src, type), its local of dst.
 	private variants: HashMap[i64, i32] | null = null
 	/// The types depending on what locals hold resolved, while those keep their values.
@@ -1420,7 +1490,7 @@ class Copy {
 		const d = source(p, k)
 		this.src = p.decls[d].code()!
 		this.values = this.src.locals.map(_ => null)
-		// Slots retain their indices. A reflected local has no run-time value, and a
+		// Slots other than parameters retain their indices. A reflected local has no run-time value, and a
 		// local whose type varies gets a separate slot per type during unrolling.
 		for (const x of this.src.locals) {
 			const fixed = p.simpleAsserts && (x.mods & decl.Watched) != 0
@@ -1428,6 +1498,28 @@ class Copy {
 			const varies = !fixed && p.reflected(x.type)
 			this.vary.push(varies)
 			this.dst.local(x.name, if (fixed || varies) kind.None else this.type(x.type), x.mods)
+		}
+		if (p.decls[d].descriptors()) {
+			const args = p.lists[this.env]
+			const ts = p.items(p.rawType(d))
+			let at = args.length - ts.filter(t => p.holdsType(t)).length
+			let next = 0
+			if (p.method(d)) { this.parameters.push(next); next++ }
+			for (const t of ts) {
+				const l = this.parameters.length
+				if (p.holdsType(t)) {
+					this.values[l] = ins.descriptor(args[at])
+					at++
+					this.parameters.push(-1)
+				} else {
+					this.dst.locals[next] = this.dst.locals[l]
+					this.parameters.push(next)
+					next++
+				}
+			}
+			for (const l of next ... this.parameters.length - 1) {
+				this.dst.locals[l] = { name: 0, type: kind.None, mods: 0 }
+			}
 		}
 		this.dst.captures = this.src.captures
 	}
@@ -1704,6 +1796,7 @@ class Copy {
 				const t = this.pop().t
 				this.emit(o, a)
 				this.push(p.union(p.members(t).filter(m => m != kind.Null)))
+			case op.Descriptor: this.known(ins.functionField(a, this.types(b), s.c(i)))
 			case op.Call: this.callOf(a, this.types(b))
 			case op.Spawn: this.call(a, this.ins.env(a, this.types(b)), true)
 			case op.Callee: this.callee(a)
@@ -2022,6 +2115,19 @@ class Copy {
 			this.cast(args[0])
 			return
 		}
+		if (this.p.decls[d].descriptors()) {
+			const ts = this.p.items(this.p.rawType(d))
+			let at = this.stack.length - ts.length
+			for (const t of ts) {
+				if (this.p.holdsType(t)) {
+					const s = this.stack[at]
+					this.stack.remove(at)
+					args.push(this.ins.descriptorKey(this.taken(s)))
+				} else {
+					at++
+				}
+			}
+		}
 		this.call(d, this.ins.env(d, args))
 	}
 
@@ -2037,7 +2143,8 @@ class Copy {
 		}
 		const k = this.ins.instance(d, env)
 		const r = p.b(p.rawType(k))
-		this.plain(if (spawning) op.Spawn else op.Call, n, if (spawning) p.type(kind.Func, 0, r) else r, k)
+		const count = if (p.decls[d].descriptors()) n - p.items(f).filter(t => p.holdsType(t)).length else n
+		this.plain(if (spawning) op.Spawn else op.Call, count, if (spawning) p.type(kind.Func, 0, r) else r, k)
 	}
 
 	private closure(d: i32, env: i32, ls: i32[]) throws CompileError {
@@ -2681,6 +2788,7 @@ class Copy {
 
 	/// The local of dst for local l of src.
 	private local(l: i32): i32 throws CompileError {
+		if (l < this.parameters.length) { return this.parameters[l] }
 		if (!this.vary[l]) {
 			return l
 		}

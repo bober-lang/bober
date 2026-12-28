@@ -278,10 +278,9 @@ function about(t: Type, name: string, static = false): Member {
 function inherit(t: Type, st: Type) {
 	t.fields ??= []
 	t.fields.push(...members(st))
-	if (tellsNames) {
-		for (const f of members(st)) {
-			about(t, f.name, f.static).declared = about(st, f.name, f.static).declared
-		}
+	for (const f of members(st)) {
+		if (f.static && f.method) { about(t, f.name, true).method = true }
+		if (tellsNames) { about(t, f.name, f.static).declared = about(st, f.name, f.static).declared }
 	}
 }
 
@@ -1173,6 +1172,7 @@ class Linked {
 		const x = this.p.decls[d]
 		const ids: i32[] = []
 		for (const i of 0 ... x.params.length - 1) {
+			if (x.params[i].name == 0) { break } // hidden descriptor arguments
 			ids.push(this.p.type(kind.Param, d, i))
 		}
 		if (ids.length > 0 && !this.types.has(ids[0])) {
@@ -1343,6 +1343,8 @@ export class Binding implements Ref {
 	kindOf: Binding | null = null
 	/// The descriptor whose type this binding introduces, or whose name it holds.
 	reflected: Binding | null = null
+	/// A member or list of members from reflection, including through immutable aliases.
+	reflectedSource = false
 	failed = false
 	/// Whether a function it is captured by assigns it, so that it is not narrowed.
 	shared = false
@@ -2579,6 +2581,7 @@ class Checker {
 		}
 		if (init != null && b != null && n.t.kind == "const" && this.locals.level > 0) {
 			b.static = this.isStatic(init)
+			b.reflectedSource = b.static && reflectedSource(init)
 			b.kindOf = this.kindOf(init)
 			if (t.isString()) {
 				b.reflected = this.memberOfBinding(init)
@@ -2839,7 +2842,17 @@ class Checker {
 			p.type = pt
 			types.push(pt)
 			if (typed) {
-				this.bind(name, pt, true)
+				const field = ps != null && fieldParameter(pt)
+				this.bind(name, pt, !field)
+				if (field) {
+					if (name.kind != "token" || after(p, "=") != null || rest) {
+						this.report(start(p), "a descriptor parameter must be a required name")
+					} else {
+						const b = name.ref as Binding
+						b.static = true
+						b.reflectedSource = true
+					}
+				}
 			} else {
 				this.failNames(name)
 			}
@@ -3228,7 +3241,18 @@ class Checker {
 	/// Types the tags of declaration or member n.
 	private tagged(n: Node) {
 		const written = tags(n)
-		n.tags = written.map(tag => this.typeExpr(tag))
+		// A function's tags see the same type parameters as its signature.
+		if (written.length > 0 && (n.kind == "function" || n.kind == "method") && child(n, "typeParams") != null) {
+			this.locals.enter()
+			try {
+				this.typeParams(n, this.paramsOf(n), false)
+				n.tags = written.map(tag => this.typeExpr(tag))
+			} finally {
+				this.locals.leave()
+			}
+		} else {
+			n.tags = written.map(tag => this.typeExpr(tag))
+		}
 		const cold = tagTypes.get("Cold")
 		const coldAt = if (cold == null) -1 else n.tags!.indexOf(cold)
 		if (coldAt >= 0 && n.kind != "function" && n.kind != "method") {
@@ -4136,7 +4160,7 @@ class Checker {
 
 	/// Reports p, checked, where it holds a Type but is not static ([Reflection]).
 	private checkStatic(p: Node) {
-		if (!holding(p)) { return }
+		if (!holding(p) || descriptorFunction(p.type!)) { return }
 		// A type value can become a type argument through any unrolled list.
 		const of = standsFor(p.type!)
 		if (of != null && holdsType(of)) {
@@ -4159,6 +4183,7 @@ class Checker {
 		}
 		const b = this.locals.get(this.text(pattern.t))!
 		b.static = static
+		b.reflectedSource = static && reflectedSource(p)
 		if (!static) {
 			return
 		}
@@ -4203,9 +4228,13 @@ class Checker {
 		return d
 	}
 
-	/// Only ordinary values cross a call boundary. Types bound in the body cannot escape it.
+	/// A direct call can supply a reflected declaration as a hidden type argument. No other
+	/// metadata crosses a call boundary, and types bound in the body cannot escape it.
 	private checkLocalTypes(n: Node, signature: Type, first: i32) {
-		if (holdsType(signature)) {
+		const declared = n.kind == "function" && this.locals.level == 0
+			|| n.kind == "method" && this.text(n.t) != "constructor"
+		if (holdsType(signature) && (!declared || bodyOf(n) == null || signature.base == null || holdsType(signature.base)
+			|| (signature.types ?? noTypes).some(t => holdsType(t) && !fieldParameter(t)))) {
 			this.report(start(n), "function parameters and results cannot hold a `Type`; use a generic type parameter")
 		}
 		if (first == this.localTypes.length) {
@@ -4719,6 +4748,9 @@ class Checker {
 	/// params that leaves open by their defaults; one with a type param left without either is called or instantiated,
 	/// not otherwise a value.
 	private concrete(p: Node, t: Type, want: Type | null = null): Type {
+		if (descriptorFunction(t)) {
+			throw this.error(start(p), "a function taking a descriptor must be called directly")
+		}
 		if (isGeneric(t) && p.kind == "paren") {
 			p.type = this.concrete(p.parts![0], t, want)
 			return p.type
@@ -6056,7 +6088,7 @@ class Checker {
 		}
 		if (describe) {
 			if (assigned) { throw this.error(name.loc, "cannot assign to a member descriptor") }
-			const generic = isGeneric(t)
+			const generic = isGeneric(t) || descriptorFunction(t)
 			if (c.kind != "object" && (a.method && a.hidden || generic)) {
 				throw this.error(name.loc,
 					`\`${k}\` is a ${if (generic) "generic" else "private"} method of \`${
@@ -6251,6 +6283,14 @@ class Checker {
 		if (f.kind != "function") {
 			throw this.error(at.loc, this.uncallable(f, callee))
 		}
+		if (descriptorFunction(f)) {
+			const name = if (callee.kind == "index") callee.parts![0] else callee
+			const ref = if (name.kind == "member") name.parts![1].ref else null
+			if (call == this.deferred || call.t.kind == "?." || !this.topFunction(callee)
+				&& !(ref instanceof Access && ref.member.method)) {
+				throw this.error(at.loc, "a function taking a descriptor must be called directly")
+			}
+		}
 		if (this.appends(callee, args)) {
 			const xs = callee.parts![0].type!
 			this.fit(elementOf(this.expr(args[0], xs))!, elementOf(xs)!, args[0]) // each copied, as into a rest param
@@ -6369,6 +6409,19 @@ class Checker {
 				}
 			} else if (p == null && k == null) {
 				this.value(a)
+			} else if (p != null && fieldParameter(p)) {
+				const actual = k ?? this.expr(a, p)
+				const arg = unparen(a)
+				const name = if (arg.kind == "index" && actual.kind == "function") arg.parts![0] else arg
+				const ref = if (name.kind == "member") name.parts![1].ref else null
+				if (actual.kind == "function" && !descriptorFunction(actual) && (this.topFunction(arg)
+					|| ref instanceof Access && ref.owner != null && ref.member.method && !ref.member.hidden)) {
+					continue
+				}
+				if (!reflectedSource(a)) {
+					throw this.error(start(a), "expected a reflected member or a named function")
+				}
+				this.fit(actual, p, a)
 			} else if (p != null) {
 				this.fit(k ?? this.expr(a, p), p, a)
 			}
@@ -8123,6 +8176,27 @@ export function selfOf(t: Type): Type {
 /// The type of t used as a value ([Reflection]), and of a namespace import's generic, its params.
 function meta(t: Type, ps: Type[] = []): Type { return Type.literal("", Meta, [t, ...ps]) }
 
+/// Only the complete builtin Field shape is a descriptor parameter. A matching record
+/// built by hand still lacks a declaration to specialize on.
+export function fieldParameter(t: Type): bool {
+	return t.kind == "object" && holdsType(t) && t == elementOf(Meta.member("fields")!)
+}
+
+function descriptorFunction(t: Type): bool {
+	return t.kind == "function" && (t.types ?? noTypes).some(fieldParameter)
+}
+
+function reflectedSource(p: Node): bool {
+	const q = unparen(p)
+	if (q.ref instanceof Binding) { return q.ref.reflectedSource }
+	if (q.kind != "member" && q.kind != "index") { return false }
+	const r = q.parts!.at(1)?.ref
+	if (r instanceof Selection) {
+		return r.member != null || ["_.fields", "_.declaredFields", "_.methods", "_.statics"].includes(r.key)
+	}
+	return q.kind == "index" && q.parts![0].type?.kind == "array" && reflectedSource(q.parts![0])
+}
+
 /// The member collection described by a record with an exact owner and kind ([Reflection]).
 function descriptor(t: Type): { owner: Type, collection: string, type: Type } | null {
 	if (t.kind != "object") {
@@ -8546,7 +8620,7 @@ function simpleRead(p: Node): bool {
 	}
 }
 
-function unparen(p: Node): Node {
+export function unparen(p: Node): Node {
 	let n = p
 	while (n.kind == "paren") {
 		n = n.parts![0]
