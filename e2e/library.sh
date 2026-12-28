@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	int recovers = !strcmp(argv[1], "recover");
 	signal(SIGSEGV, recovers ? again : reporter), signal(SIGBUS, recovers ? again : reporter), signal(SIGALRM, tick);
+	signal(SIGPIPE, SIG_DFL); // which who runs the test may ignore
 	if (bober_init(argc, argv)) return 1;
 	struct sigaction a;
 	sigaction(SIGPIPE, 0, &a);
