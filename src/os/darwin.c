@@ -58,6 +58,16 @@ bober_at bober_os_at(void *c) {
 
 bool bober_os_denied(int sig, const siginfo_t *info) { return sig == SIGBUS; }
 
+long bober_os_write(int fd, const void *buf, unsigned long n) {
+  // SIGPIPE comes to the process, on any thread, so masking it here does not do. A socket has this from the start.
+  bool set = !fcntl(fd, F_GETNOSIGPIPE) && !fcntl(fd, F_SETNOSIGPIPE, 1);
+  long r = write(fd, buf, n);
+  int e = errno;
+  if (set) fcntl(fd, F_SETNOSIGPIPE, 0);
+  errno = e;
+  return r;
+}
+
 int64_t bober_os_memory(void) { return physical(); }
 
 void bober_os_undumped(void *p, size_t size) {}  // it dumps no core by default

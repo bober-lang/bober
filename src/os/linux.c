@@ -94,6 +94,19 @@ bool bober_os_clone(int fd, const char *path) {
   return cloned;
 }
 
+long bober_os_write(int fd, const void *buf, unsigned long n) {
+  sigset_t broken, was, now;
+  sigemptyset(&broken), sigaddset(&broken, SIGPIPE), sigpending(&now);
+  bool mine = !sigismember(&now, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &broken, &was);
+  long r = write(fd, buf, n);
+  int e = errno, got;
+  // It comes to the thread that wrote, but not where the app ignores it.
+  if (r < 0 && e == EPIPE && mine && !sigpending(&now) && sigismember(&now, SIGPIPE)) sigwait(&broken, &got);
+  pthread_sigmask(SIG_SETMASK, &was, 0), errno = e;
+  return r;
+}
+
 const char *bober_os_exe(void) { return "/proc/self/exe"; }
 
 int bober_os_threads(void) {

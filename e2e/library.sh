@@ -1,0 +1,86 @@
+# A library leaves its app's process to the app: faults of the app's own code go to the app's handler, those of code Bober
+# called are told of and then go there; an app's SIGPIPE stays as it was, though writes to what the peer closed fail; and a
+# trap, its place told, aborts.
+if [ "$(uname)" = Darwin ]; then
+	so=dylib libc=
+else
+	so=so libc="-sysroot /"
+	[ -n "$(find /usr/lib /lib -name Scrt1.o 2> /dev/null)" ] || exit 77
+fi
+command -v cc > /dev/null || exit 77
+ulimit -c 0
+echo '{ "name": "@example.com/library", "c": { "bad": { "src": ".", "include": ["."] } } }' > bober.pkg
+echo 'int bad(int at) { return *(volatile int *)(long)at; }' > bad.c
+cat > lib.bob <<'X'
+import { dial, listen } from "std/net"
+import { bad } from "./bad.c"
+
+function trap(i: i32): i32 @C["lib_trap"] {
+	const values = [41]
+	return values[i]
+}
+
+function deep(a: i32[]): i32 {
+	a.push(1)
+	const n = deep(a)
+	return n + a.length
+}
+
+function overflow(): i32 @C["lib_overflow"] { return deep([]) }
+
+function fault(): i32 @C["lib_fault"] { return bad(16) }
+
+/// How often a write to a connection the peer closed fails, of 10.
+function broken(): i32 @C["lib_broken"] {
+	const l = listen("127.0.0.1:0")
+	const c = dial(`${l.addr}`)
+	l.accept().reset()
+	let failed = 0
+	for (const i of 1 ... 10) {
+		try {
+			c.write("x")
+		} catch (e: IoError) {
+			failed++
+		}
+	}
+	return failed
+}
+X
+cat > app.c <<'X'
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int bober_init(int argc, char **argv);
+int lib_trap(int i), lib_overflow(void), lib_fault(void), lib_broken(void);
+static void reporter(int sig) {
+	const char *s = "the app's handler\n";
+	write(1, s, strlen(s)), _exit(3);
+}
+int main(int argc, char **argv) {
+	setvbuf(stdout, 0, _IONBF, 0);
+	signal(SIGSEGV, reporter), signal(SIGBUS, reporter);
+	if (bober_init(argc, argv)) return 1;
+	struct sigaction a;
+	sigaction(SIGPIPE, 0, &a);
+	const char *what = argv[1];
+	if (!strcmp(what, "pipe")) printf("%d %d\n", a.sa_handler == SIG_DFL, lib_broken() > 8);
+	if (!strcmp(what, "app")) return *(volatile int *)16;
+	if (!strcmp(what, "called")) return lib_fault();
+	if (!strcmp(what, "trap")) return lib_trap(1);
+	if (!strcmp(what, "overflow")) return lib_overflow();
+}
+X
+lib=$("$bober" build -release -shared $libc lib.bob 2> first) || { cat first; exit 1; }
+cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")"
+for what in pipe app called trap overflow; do
+	echo "$what:"
+	status=0
+	./app $what > out 2>&1 || status=$?
+	# ld64 leaves DWARF in the objects, so that a trace has addresses there; neither has those of a fault the same.
+	grep -v '^  \|^Abort' out | # and the shell tells of the abort
+		sed 's/^lib.bob:6:15: //; s/ at address .*//; s/^crash: SIGBUS/crash: SIGSEGV/'
+	[ "$what" != trap ] || [ -z "$libc" ] || grep -q '^lib.bob:6:15: ' out || cat out
+	echo "exit $status"
+done 2> /dev/null

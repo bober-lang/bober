@@ -174,7 +174,7 @@ static void stats(void) {
 static void begin(uint32_t id, void **at) {
   h_ = (Heap){.id = id, .last = bober_mono(), .pace = {1, 1}, .last_pace = {1, 1},
               .bottom = at, .lets = calloc(1, lets_size + 1)};
-  if (!h_.lets) fputs("out of memory\n", stderr), exit(1);
+  if (!h_.lets) fputs("out of memory\n", stderr), bober_end();
 }
 
 /// Where a call from outside Bober begins (src/emit.bob's cExport, bober_host_step): with no Bober frames on the
@@ -193,6 +193,8 @@ void **bober_call_in(void) {
 void bober_call_out(void **was) {
   if (!was) h_.bottom = 0;
 }
+
+bool bober_running(void) { return h_.bottom; }
 
 void bober_gc_isolate(void **at) {
   pthread_mutex_lock(&page_mu);
@@ -224,7 +226,7 @@ void bober_gc_start(void **at) {
   if (n % PAGE || n > (int64_t)PAGES * PAGE)
     fputs("gc: bober_heap_size is not a multiple of the page size, or over 64 GiB\n", stderr), abort();
   cards = bober_os_reserve(CARDS + n + n / 64 + n / 128);
-  if (!cards) fputs("out of memory\n", stderr), exit(1);
+  if (!cards) fputs("out of memory\n", stderr), bober_end();
   heap = (char *)cards + CARDS;
   // Above 4 GiB, so that a number below 2^32 a packed union holds in its refs' word is no ref ([Unions]).
   if ((uintptr_t)heap >> 32 == 0) fputs("gc: the system placed the heap below 4 GiB\n", stderr), abort();
@@ -283,7 +285,7 @@ static uint32_t take(int n, int kind) {
       break;
     }
   if (n == 1) hint = p + 1;
-  if ((int64_t)(p + n) * PAGE > bober_heap_size) fputs("out of memory\n", stderr), exit(1);
+  if ((int64_t)(p + n) * PAGE > bober_heap_size) fputs("out of memory\n", stderr), bober_end();
   if (p + n > top) __atomic_store_n(&top, p + n, __ATOMIC_RELEASE);
   int64_t held = 0;
   for (int i = 0; i < n; i++) held += pages[p + i].used;
@@ -405,7 +407,7 @@ static char *slot(char *h, int c) {
     Id *old = h_.ids;
     uint64_t m = h_.idMask;
     h_.idMask = old ? 2 * m + 1 : 63;
-    if (!(h_.ids = calloc(h_.idMask + 1, sizeof *h_.ids))) fputs("out of memory\n", stderr), exit(1);
+    if (!(h_.ids = calloc(h_.idMask + 1, sizeof *h_.ids))) fputs("out of memory\n", stderr), bober_end();
     for (uint64_t i = 0; old && i <= m; i++)
       if (old[i].young) *entry(old[i].young) = old[i];
     free(old);
@@ -567,7 +569,7 @@ static void records(void) {
       uint64_t sets = m->sets ? m->calls + (uint64_t)m->sets * m->width : (uint64_t)m->calls * m->width;
       w += (offsetof(Map, ret) + 2 * m->calls + sets + 3) / 4;
     }
-    if (!pass && !(fns = malloc(nfns * sizeof *fns + 1))) fputs("out of memory\n", stderr), exit(1);
+    if (!pass && !(fns = malloc(nfns * sizeof *fns + 1))) fputs("out of memory\n", stderr), bober_end();
   }
   qsort(fns, nfns, sizeof *fns, earlier);
 }
@@ -825,7 +827,7 @@ static bool full(void) {
 /// What bober_alloc does but bump: collects, and takes a page or a big object's pages, new. A size over the heap's, as
 /// one that overflowed, is out of memory here, before take counts its pages in an int.
 __attribute__((noinline, cold)) static void *slow(int64_t n, int64_t size, int c, const bober_layout *l) {
-  if ((uint64_t)size > (uint64_t)bober_heap_size) fputs("out of memory\n", stderr), exit(1);
+  if ((uint64_t)size > (uint64_t)bober_heap_size) fputs("out of memory\n", stderr), bober_end();
   if ((h_.young += size) > h_.reserved && full()) collect(AUTOMATIC);
   char *h;
   if (size > SMALL) {

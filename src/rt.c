@@ -65,6 +65,8 @@ const char *bober_taint_reason(int why);
 /// Reserves the heap (src/gc.c), before any code runs that may store to it; at is the frame pointer of the program's
 /// entry, whose frames the collector walks up to.
 void bober_gc_start(void **at);
+/// Whether a call into Bober runs on this thread, one with a heap (src/gc.c).
+bool bober_running(void);
 void bober_fibers_init(void);
 /// Drops every fiber but the first (src/fiber.c), as once a trap jumped back to it.
 void bober_fibers_reset(void);
@@ -114,7 +116,7 @@ void bober_set_lets_init(LetInit fn) {
 void *bober_malloc(uint64_t n) { return bober_realloc(0, n); }
 
 void *bober_realloc(void *p, uint64_t n) {
-  if (!(p = realloc(p, n ? n : 1))) fputs("out of memory\n", stderr), exit(1);
+  if (!(p = realloc(p, n ? n : 1))) fputs("out of memory\n", stderr), bober_end();
   return p;
 }
 
@@ -130,7 +132,7 @@ static bool put(int fd, const char *p, int64_t n) {
 static _Noreturn void finish_trap(void) {
   if (trap_jmp) siglongjmp(*trap_jmp, 1);
   put(saved[1], msg, strlen(msg)), put(saved[1], "\n", 1);
-  exit(1);
+  bober_end();
 }
 
 static _Noreturn void trap_at(const char *what, void *pc) {
@@ -150,14 +152,27 @@ _Noreturn void bober_trap_errno(const char *what) {
 
 _Noreturn static void failed(const char *what) { bober_trap_errno(what); }
 
-/// Gives fault a stack of its own, as the faulting one is full, anew in a forked child, which macOS gives none.
+/// Gives fault a stack of its own, as the faulting one is full, anew in a forked child, which macOS gives none; but
+/// where an app gave the thread one, that.
 static void altStack(void) {
   static char alt[1 << 16];
+  stack_t was;
+  if (!sigaltstack(0, &was) && !(was.ss_flags & SS_DISABLE)) return;
   sigaltstack(&(stack_t){.ss_sp = alt, .ss_size = sizeof alt}, 0);
 }
 
 static volatile sig_atomic_t crashed;  // the signal crash tells of
 static pthread_t crasher;              // the thread that crash runs on, once one does
+static struct sigaction before[2];     // what SIGSEGV and SIGBUS did before bober_start: in an app, maybe its reporter's
+static pthread_key_t ours;             // set on a thread with a heap; read on any without allocating, as _Thread_local may
+
+/// Has a fault do what it did before bober_start, by default ending the process once the handler returned.
+static void pass(int sig, siginfo_t *info, void *c) {
+  struct sigaction *to = &before[sig == SIGBUS];
+  if (to->sa_flags & SA_SIGINFO) to->sa_sigaction(sig, info, c);
+  else if (to->sa_handler != SIG_DFL && to->sa_handler != SIG_IGN) to->sa_handler(sig);
+  else signal(sig, SIG_DFL), raise(sig);
+}
 
 /// Ends the process as the crash would have, once telling of it takes too long: on whichever thread the alarm came to.
 static void crash_late(int sig) {
@@ -203,13 +218,18 @@ static void crash(int sig, siginfo_t *info, void *c) {
     format_trace(trace, 0, name, msg, sizeof msg - 1);
     if (strchr(msg, '\n')) strcat(msg, "\n"), tell(msg, strlen(msg));
   }
+  alarm(0);
   pthread_sigmask(SIG_SETMASK, &old, 0);  // sig again waits for fault to return, so that a core dump is of the fault
 }
 
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
 /// of its stack, onto the guard below, which may be in the C library holding its state; any other fault ends it as it
-/// would have without, once crash told of it.
+/// would have without, once crash told of it. One of an app's own code, not called from Bober, is the app's alone.
 static void fault(int sig, siginfo_t *info, void *c) {
+  if (bober_library && (!pthread_getspecific(ours) || !bober_running())) {
+    pass(sig, info, c);
+    return;
+  }
   pthread_t by = __atomic_load_n(&crasher, __ATOMIC_ACQUIRE);
   if (by && !pthread_equal(by, pthread_self()))
     for (;;) pause();
@@ -224,13 +244,13 @@ static void fault(int sig, siginfo_t *info, void *c) {
     size_t n = strlen(what);
     memcpy(msg, what, n + 1);
     if (trap_jmp) siglongjmp(*trap_jmp, 1);
-    put(saved[1], what, n), put(saved[1], "\n", 1), _exit(1);
+    put(saved[1], what, n), put(saved[1], "\n", 1), bober_library ? abort() : _exit(1);
   }
-  if (overflow) put(saved[1], "trap: stack overflow\n", 21), _exit(1);
+  if (overflow) put(saved[1], "trap: stack overflow\n", 21), bober_library ? abort() : _exit(1);
   if (!__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     for (;;) pause();
   crash(sig, info, c);
-  signal(sig, SIG_DFL), raise(sig);
+  pass(sig, info, c);
 }
 
 /// String s as text, in buf; s is boxed, laid out as builtin/string.bob says.
@@ -482,10 +502,11 @@ void bober_start(int argc, char **argv, int32_t tested) {
     // Not for the programs tests run.
     unsetenv("BOBER_TMP"), unsetenv("BOBER_JOBS"), unsetenv("BOBER_TEST_PLAN"), unsetenv("BOBER_TTY");
   } else bober_os_entropy(&seed, sizeof seed);
-  signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
+  if (!bober_library) signal(SIGPIPE, SIG_IGN);  // a write to a socket the peer closed fails with EPIPE instead
+  pthread_key_create(&ours, 0), pthread_setspecific(ours, &ours);
   altStack();
   struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-  sigaction(SIGSEGV, &a, 0), sigaction(SIGBUS, &a, 0);
+  sigaction(SIGSEGV, &a, &before[0]), sigaction(SIGBUS, &a, &before[1]);
 }
 
 const char *bober_arg(int32_t i) { return i < argc_ ? argv_[i] : 0; }
@@ -1008,6 +1029,7 @@ static void *isolate_main(void *arg) {
   Spawn *s = arg;
   char *alt = bober_malloc(1 << 16);
   sigaltstack(&(stack_t){.ss_sp = alt, .ss_size = 1 << 16}, 0);
+  pthread_setspecific(ours, &ours);
   bober_gc_isolate(__builtin_frame_address(0));
   bober_fibers_init();
   bober_io_spawned(s->level);

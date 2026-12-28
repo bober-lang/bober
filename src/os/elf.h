@@ -15,9 +15,6 @@
 /// What a C name starts with in its symbol.
 #define SYM(s) #s
 
-/// The image's first byte (Format.image, src/link), or 0 where lld links.
-extern const char bober_image[] __attribute__((weak));
-
 /// A USDT probe bober:name of an int64_t, which perf and bpftrace can attach to: a nop until they do. Its ELF note says
 /// where the nop is and in which register the value. perf finds the nop's file offset by that of .stapsdt.base, so
 /// this is kept in the code's segment: PROBES is it, once in a file that has probes. Each note is a section linked to

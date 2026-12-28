@@ -261,11 +261,17 @@ static bool drain_wake(void) {
 
 #include "ring.h"
 
+bool bober_library;
+_Noreturn void bober_end(void) {
+  if (bober_library) abort();
+  exit(1);
+}
+
 /// Dispatches what the kernel finds ready within ms, -1 for no limit.
 static void kernel_events(long ms) {
   bober_event e[256];
   int n = bober_os_wait(io.q, e, 256, ms);
-  if (n < 0) perror("cannot wait for I/O"), exit(1);
+  if (n < 0) perror("cannot wait for I/O"), bober_end();
   for (int i = 0; i < n; i++) {
     int id = e[i].id;
     if (e[i].what == ENDED) check_children(id);
@@ -406,7 +412,7 @@ void bober_io_forked(void) {
   io.wake[0] = io.wake[1] = -1, io.q = bober_os_queue();
   for (long i = 0; i < io.nfds; i++)
     if (io.fds[i].watched) watch(i, ADD);
-  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("cannot create a pipe"), exit(1);
+  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("cannot create a pipe"), bober_end();
   if (io.jobs) {
     for (Job *j = io.jobs; j; j = j->next)
       if (!j->done) j->result = -ECANCELED, j->done = true;
@@ -418,7 +424,7 @@ void bober_io_forked(void) {
 static void *fit(void *p, long *n, long i, size_t size) {
   long m = i < 32 ? 64 : 2 * i;
   if (i < *n) return p;
-  if (!(p = realloc(p, m * size))) fputs("out of memory\n", stderr), exit(1);
+  if (!(p = realloc(p, m * size))) fputs("out of memory\n", stderr), bober_end();
   return memset((char *)p + *n * size, 0, (m - *n) * size), *n = m, p;
 }
 
@@ -789,7 +795,7 @@ static void expire(void) {
 /// fiber, which leaves fewer than before waiting, unless a spawn ended since it looked: 0 if it was stalled with no
 /// fiber ready.
 static int idle(long until, long before) {
-  if (bober_io_wake_fd() < 0) perror("cannot create a pipe"), exit(1);
+  if (bober_io_wake_fd() < 0) perror("cannot create a pipe"), bober_end();
   pthread_mutex_lock(&test_mu);
   if ((io.idle = !drain_wake())) {
     io.until = until, io.next = idlers, idlers = &io;
@@ -1107,7 +1113,7 @@ long bober_io_map(int fd, void *at, unsigned long n) {
 }
 long bober_io_write(int fd, const void *buf, unsigned long n) {
   if (n && (unsigned)fd < io.nfds && io.fds[fd].regular) return file_job(fd, FILE_WRITE, buf, n, 0);
-  return NET(fd) ? bober_net.write(fd, buf, n) : result_on(fd, 1, write(fd, buf, n));
+  return NET(fd) ? bober_net.write(fd, buf, n) : result_on(fd, 1, bober_library ? bober_os_write(fd, buf, n) : write(fd, buf, n));
 }
 long bober_io_write_at(int fd, const void *buf, unsigned long n, unsigned long at) {
   if (at > INT64_MAX) return -EINVAL;
@@ -1269,6 +1275,9 @@ static long unblocked(long fd) {
   if (fd < 0) return -errno;
   fcntl(fd, F_SETFD, FD_CLOEXEC), fcntl(fd, F_SETFL, O_NONBLOCK);
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+#ifdef SO_NOSIGPIPE  // macOS's, which it takes only before the peer closes; what a listener accepts inherits it
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
   return fd;
 }
 

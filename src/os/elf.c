@@ -2,8 +2,27 @@
 
 #include "os.h"
 #include <elf.h>
+#include <link.h>
 
-const char *bober_os_debug_path(void) { return bober_os_exe(); }
+/// What the loader loaded this from.
+typedef struct Loaded { uintptr_t bias; const char *name; } Loaded;
+
+static int loaded_here(struct dl_phdr_info *info, size_t size, void *to) {
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+    if (p->p_type != PT_LOAD || (uintptr_t)loaded_here - info->dlpi_addr - p->p_vaddr >= p->p_memsz) continue;
+    *(Loaded *)to = (Loaded){info->dlpi_addr, info->dlpi_name};
+    return 1;
+  }
+  return 0;
+}
+
+/// The program's own name is "", or what it was started as.
+const char *bober_os_debug_path(void) {
+  Loaded at = {0};
+  dl_iterate_phdr(loaded_here, &at);
+  return bober_library && at.name && *at.name ? at.name : bober_os_exe();
+}
 
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};
@@ -13,7 +32,9 @@ bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   const Elf64_Shdr *sections = (const Elf64_Shdr *)bober_slice(image, header->e_shoff,
       header->e_shnum * sizeof *sections).bytes;
   if (!sections) return debug;
-  debug.slide = (uintptr_t)bober_image;
+  Loaded at = {0};
+  dl_iterate_phdr(loaded_here, &at);
+  debug.slide = at.bias;
   const Elf64_Shdr *names = &sections[header->e_shstrndx];
   bober_data titles = bober_slice(image, names->sh_offset, names->sh_size);
   for (unsigned index = 0; index < header->e_shnum; index++) {
