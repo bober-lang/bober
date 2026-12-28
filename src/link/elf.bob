@@ -7,8 +7,8 @@ import { get, put } from "../../std/encoding/binary"
 import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
 import { CompileError, bug } from "../error"
-import { le, relr, str, u, zeros } from "./bytes"
-import { Format, Image, Segment, described, stretch } from "./link"
+import { le, relr, str, u, unrelr, zeros } from "./bytes"
+import { Format, Image, Library, Segment, described, stretch } from "./link"
 import { Abs64, Call, Code, Const, Data, Debug, Desc, Fixup, Global, Image32, Image64, Init, Local, Object, Page,
 	PageOff, Rel32, Rel64, Section, Sink, SlotPage, SlotPageOff, SlotRel32, Symbol, Thread, Thread32, Unwind, Weak,
 	Zero, isMaps, own } from "./object"
@@ -146,6 +146,18 @@ const DT_INIT_ARRAYSZ: u64 = 27
 const DT_RELRSZ: u64 = 35
 const DT_RELR: u64 = 36
 const DT_RELRENT: u64 = 37
+const DT_SONAME: u64 = 14
+const DT_VERSYM: u64 = 0x6ffffff0
+const DT_VERNEED: u64 = 0x6ffffffe
+const DT_VERNEEDNUM: u64 = 0x6fffffff
+/// Versions of a library's symbols: the sections of those it defines and of each symbol's, the flag of that of the
+/// library itself, and from which a symbol's is not its default.
+const SHT_VERDEF: u64 = 0x6ffffffd
+const SHT_VERSYM: u64 = 0x6fffffff
+const VER_FLG_BASE: u64 = 1
+const VERSYM_HIDDEN: u64 = 0x8000
+/// The version glibc takes RELR in an image only with; one without knows none, and leaves its words as they are.
+const relrVersion = "GLIBC_ABI_DT_RELR"
 
 /// The relocatable object bytes, read from the file name, as an Object of its loaded sections and its `.debug_*` ones;
 /// the others, as symbol tables, notes and comments, and the relocations of them are dropped. A fixup of a Debug
@@ -399,27 +411,83 @@ function debugFixup(arch: Arch, rt: u64): i32 {
 		else -1
 }
 
-/// The names of the symbols the shared library bytes, read from the file name, defines, by its dynamic symbol table.
-function exports(name: string, bytes: string): string[] throws CompileError {
+/// The names the ELF object bytes, read from the file name, defines for other objects, which an archive's index lists.
+export function defines(name: string, bytes: string): string[] throws CompileError {
+	const names: string[] = []
+	const shoff = if (bytes.length < 64) 0 else u(bytes, 40, 8) as i32
+	const count = if (bytes.length < 64) 0 else u(bytes, 60, 2) as i32
+	if (count == 0 || shoff + 64 * count > bytes.length) {
+		throw new CompileError(`${described(name)}: truncated`)
+	}
+	const sh = (i: u64, field: i32, n: i32) => u(bytes, shoff + 64 * (i as i32) + field, n)
+	for (const i of 0 ... count - 1) {
+		if (sh(i as u64, 4, 4) != SHT_SYMTAB) {
+			continue
+		}
+		const at = sh(i as u64, 24, 8) as i32
+		const strings = sh(sh(i as u64, 40, 4), 24, 8) as i32
+		for (const e of 0 ... ((sh(i as u64, 32, 8) / 24) as i32) - 1) {
+			const p = at + 24 * e
+			if ((bytes[p + 4] as u64) >> 4 != STB_LOCAL && u(bytes, p + 6, 2) != SHN_UNDEF) {
+				names.push(str(bytes, strings + (u(bytes, p, 4) as i32)))
+			}
+		}
+	}
+	return names
+}
+
+/// The name the shared library bytes, read from the file name, gives itself, the symbols it defines, by its dynamic symbol
+/// table, and their versions. A name's default version is the one meant, the others being for programs linked before.
+function exports(name: string, bytes: string): Library throws CompileError {
 	if (bytes.length < 64 || bytes.slice(0, 7) != ident || u(bytes, 16, 2) != ET_DYN) {
 		throw new CompileError(`${name}: not a 64-bit ELF shared library`)
 	}
 	const shoff = u(bytes, 40, 8) as i32
 	const sh = (i: u64, field: i32, n: i32) => u(bytes, shoff + 64 * (i as i32) + field, n)
-	const names: string[] = []
-	for (const i of 0 ... (u(bytes, 60, 2) as i32) - 1) {
-		const k = i as u64
-		if (sh(k, 4, 4) == SHT_DYNSYM) {
-			const at = sh(k, 24, 8) as i32
-			const strings = sh(sh(k, 40, 4), 24, 8) as i32
-			for (const e of 1 ... ((sh(k, 32, 8) / 24) as i32) - 1) {
-				if (u(bytes, at + 24 * e + 6, 2) != SHN_UNDEF) {
-					names.push(str(bytes, strings + (u(bytes, at + 24 * e, 4) as i32)))
-				}
+	const out: Library = { name: "", symbols: [], of: [], versions: [] }
+	const titles = new HashMap[u64, string]() // of each version by its index
+	let marks = 0 // where each symbol's version is, 0 if none
+	const count = u(bytes, 60, 2)
+	const tables = (sht: u64, f: (at: i32, size: i32, strings: i32) => void) => {
+		for (const k of (0 as u64) ... count - 1) {
+			if (sh(k, 4, 4) == sht) {
+				f(sh(k, 24, 8) as i32, sh(k, 32, 8) as i32, sh(sh(k, 40, 4), 24, 8) as i32)
 			}
 		}
 	}
-	return names
+	tables(SHT_DYNAMIC, (at, size, strings) => {
+		for (const i of 0 ... size / 16 - 1) {
+			if (u(bytes, at + 16 * i, 8) == DT_SONAME) {
+				out.name = str(bytes, strings + (u(bytes, at + 16 * i + 8, 8) as i32))
+			}
+		}
+	})
+	tables(SHT_VERDEF, (from, _, strings) => {
+		let at = from
+		let next = 1
+		while (next > 0) {
+			const v = str(bytes, strings + (u(bytes, at + (u(bytes, at + 12, 4) as i32), 4) as i32))
+			if ((u(bytes, at + 2, 2) & VER_FLG_BASE) == 0) { // that of the library itself, whose symbols have none
+				titles.set(u(bytes, at + 4, 2), v)
+				out.versions.push(v)
+			}
+			next = u(bytes, at + 16, 4) as i32
+			at += next
+		}
+	})
+	tables(SHT_VERSYM, (at, _size, _strings) => {
+		marks = at
+	})
+	tables(SHT_DYNSYM, (at, size, strings) => {
+		for (const e of 1 ... size / 24 - 1) {
+			const mark = if (marks == 0) 1 as u64 else u(bytes, marks + 2 * e, 2)
+			if (u(bytes, at + 24 * e + 6, 2) != SHN_UNDEF && mark != 0 && mark < VERSYM_HIDDEN) {
+				out.symbols.push(str(bytes, strings + (u(bytes, at + 24 * e, 4) as i32)))
+				out.of.push(titles.get(mark) ?? "")
+			}
+		}
+	})
+	return out
 }
 
 /// The image as an ELF shared library. A PT_LOAD maps each segment, the first also the headers before it, and one
@@ -501,17 +569,60 @@ function write(image: Image) throws CompileError {
 			strs.length as u64)
 		strs += s.name + "\x00"
 	}
+	// The version each symbol is of, 1 for none, and per library those needed of it, glibc's loader taking a name without
+	// for its oldest.
+	const by = image.libraries.find(l => (image.offers.get(l) ?? []).includes(relrVersion))
+	const relrs = by != null || image.offers.size == 0
+	const numbers = new HashMap[string, u64]()
+	const wanted = new HashMap[string, string[]]() // of each library
+	const number = (library: string, version: string) => {
+		const id = `${library} ${version}`
+		if (!numbers.has(id)) {
+			numbers.set(id, (numbers.size + 2) as u64)
+			const of = wanted.get(library) ?? []
+			of.push(version)
+			wanted.set(library, of)
+		}
+		return numbers.get(id)!
+	}
+	const marks: u64[] = dynamic.map(_ => 1)
+	for (const b of image.binds) {
+		const v = image.versions.get(b.name)
+		if (v != null && b.library >= 0) {
+			marks[imported.get(b.name)! - 1] = number(image.libraries[b.library], v)
+		}
+	}
+	if (by != null) {
+		number(by, relrVersion)
+	}
+	let needs = ""
+	const libs = image.libraries.filter(l => wanted.has(l))
+	for (const i of 0 ... libs.length - 1) {
+		const of = wanted.get(libs[i])!
+		needs += le(1, 2) + le(of.length as u64, 2) + le(needed[image.libraries.indexOf(libs[i])] as u64, 4) + le(16, 4)
+			+ le(if (i + 1 < libs.length) (16 + 16 * of.length) as u64 else 0, 4)
+		for (const j of 0 ... of.length - 1) {
+			needs += le(hashOf(of[j]) as u64, 4) + le(0, 2) + le(number(libs[i], of[j]), 2) + le(strs.length as u64, 4)
+				+ le(if (j + 1 < of.length) 16 else 0, 4)
+			strs += of[j] + "\x00"
+		}
+	}
 	const symAt = place(String.fromBytes(dynsym))
 	const strAt = place(strs)
 	const hashAt = place(String.fromBytes(hash(dynamic)))
-	// The rebases of words as RELR, which a kept image holds where it is mapped.
+	const markAt = if (needs == "") 0 else place(le(0, 2) + marks.map(m => le(m, 2)).join(""))
+	const needAt = if (needs == "") 0 else place(needs)
+	// The rebases of words as RELR, which a kept image holds where it is mapped; as RELA if the loader knows none.
 	const held = image.relr[1] > image.relr[0]
-	const words = if (held) "" else relr(image.rebases.filter(at => at % 8 == 0))
+	const words = if (held || !relrs) "" else relr(image.rebases.filter(at => at % 8 == 0))
 	const relrAt = if (held) image.relr[0] else place(words)
 	const relrSize = if (held) image.relr[1] - image.relr[0] else words.length as u64
 	// The other rebases, the binds and the descs as RELA.
 	const x64 = image.arch == "x86_64"
-	const rebases = image.rebases.filter(at => at % 8 != 0)
+	const rebases = image.rebases.filter(at => !relrs || at % 8 != 0)
+	if (held && !relrs) {
+		rebases.push(...unrelr(image.bytes.slice(image.relr[0], image.relr[1])))
+	}
 	const rela = new u8[](24 * (rebases.length + image.binds.length + image.descs.length))
 	for (const i of 0 ... rebases.length - 1) {
 		const at = rebases[i]
@@ -549,10 +660,10 @@ function write(image: Image) throws CompileError {
 		[DT_RELA, relaAt],
 		[DT_RELASZ, rela.length as u64],
 		[DT_RELAENT, 24],
-		[DT_RELR, relrAt],
-		[DT_RELRSZ, relrSize],
-		[DT_RELRENT, 8]
-	]) {
+		...(if (relrs) [[DT_RELR, relrAt], [DT_RELRSZ, relrSize], [DT_RELRENT, 8]] else []) as [u64, u64][],
+		...(if (needs == "") [] else [[DT_VERSYM, markAt], [DT_VERNEED, needAt],
+			[DT_VERNEEDNUM, libs.length as u64]]) as [u64, u64][]
+	] as [u64, u64][]) {
 		dyn += le(tag, 8) + le(v, 8)
 	}
 	if (image.inits[1] > image.inits[0]) {
@@ -659,16 +770,21 @@ function hash(syms: Symbol[]): u8[] {
 	put(b, 0, n as u64, 4)
 	put(b, 4, n as u64, 4)
 	for (const i of 1 ... n - 1) {
-		let h: u32 = 0
-		for (const j of 0 ... syms[i - 1].name.length - 1) {
-			h = (h << 4) + syms[i - 1].name[j]
-			h = (h ^ (h >> 24 & 0xf0)) & 0x0fffffff
-		}
-		const bucket = 8 + 4 * ((h % (n as u32)) as i32)
+		const bucket = 8 + 4 * ((hashOf(syms[i - 1].name) % (n as u32)) as i32)
 		put(b, 8 + 4 * (n + i), get(b, bucket, 4), 4)
 		put(b, bucket, i as u64, 4)
 	}
 	return b
+}
+
+/// The hash of a name in a SysV hash table, and of a version.
+function hashOf(name: string): u32 {
+	let h: u32 = 0
+	for (const c of name) {
+		h = (h << 4) + c
+		h = (h ^ (h >> 24 & 0xf0)) & 0x0fffffff
+	}
+	return h
 }
 
 /// The eh_frame_hdr, at address at, of the call frame information of image, from and to where its unwinds say: where

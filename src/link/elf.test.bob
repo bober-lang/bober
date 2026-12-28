@@ -1,15 +1,16 @@
 //! Tests of src/link/elf: a written shared library read back.
 
 import { endsWith, sort, startsWith } from "../../std/algo"
+import { HashMap } from "../../std/collections/hashmap"
 import { makeTempDir, open, removeAll } from "../../std/fs"
 import { parseInt, split } from "../../std/string"
 import { CompileError } from "../error"
 import { Tpde } from "../backend/tpde"
 import { arm64 } from "./arm64"
 import { Bytes, le, mapped, store, zeros } from "./bytes"
-import { elf } from "./elf"
+import { defines, elf } from "./elf"
 import { Linker } from "./link"
-import { Call, Code, Fixup, Global, Local, Object, Rel32, Section, Sink, Symbol, Unwind, Weak } from "./object"
+import { Abs64, Call, Code, Data, Fixup, Global, Local, Object, Rel32, Section, Sink, Symbol, Unwind, Weak } from "./object"
 
 /// What the tests' objects have their sections' bytes in, which their linkers share.
 let data = new Sink()
@@ -365,4 +366,88 @@ test "a kept image's unwinder's table, continued without the first function, is 
 	const entries = d.get(d.get(ph + 16, 8) + 8, 4)
 	const found = image.exports.every(e => unwinder(d, e[1]) != 0)
 	assert entries == 18 && found
+}
+
+/// The values of d's dynamic section, by their tags.
+function dynamic(d: Bytes): HashMap[u64, u64] {
+	const out = new HashMap[u64, u64]()
+	const phoff = d.get(32, 8)
+	for (const i of (0 as u64) ... d.get(56, 2) - 1) {
+		if (d.get(phoff + 56 * i, 4) != 2) { // PT_DYNAMIC
+			continue
+		}
+		let at = d.get(phoff + 56 * i + 8, 8)
+		while (d.get(at, 8) != 0) {
+			out.set(d.get(at, 8), d.get(at + 8, 8))
+			at += 16
+		}
+	}
+	return out
+}
+
+/// Where d's file has what is loaded at address at.
+function placed(d: Bytes, at: u64): u64 {
+	const phoff = d.get(32, 8)
+	for (const i of (0 as u64) ... d.get(56, 2) - 1) {
+		const from = d.get(phoff + 56 * i + 16, 8)
+		if (d.get(phoff + 56 * i, 4) == 1 && at >= from && at < from + d.get(phoff + 56 * i + 32, 8)) {
+			return at - from + d.get(phoff + 56 * i + 8, 8)
+		}
+	}
+	return 0
+}
+
+test "an image names the version of each name a library has, and packs its rebases only for a loader that takes them so" {
+	const [relr, rela, verneed] = [36 as u64, 8 as u64, 0x6ffffffe as u64]
+	const linked = (has: string[]) => {
+		const o = text("f")
+		const s = new Section("data", Data)
+		s.align = 8
+		data.put(s, zeros(16))
+		s.size = 16
+		s.fixups = [new Fixup(0, Abs64, 0, 0), new Fixup(8, Abs64, 1, 0)]
+		o.sections.push(s)
+		o.symbols.push(new Symbol("puts", Global, -1))
+		const l = new Linker(arm64, elf, new Bytes(), data)
+		l.library("libc.so.6", ["puts"], if (has.length > 0) ["GLIBC_2.17"] else [], has)
+		l.add(o)
+		return file(l)
+	}
+	/// The versions d needs of its one library.
+	const needed = (d: Bytes) => {
+		const tags = dynamic(d)
+		const at = if (tags.has(verneed)) placed(d, tags.get(verneed)!) else null
+		const names: string[] = []
+		for (const i of (1 as u64) ... (if (at == null) 0 else d.get(at + 2, 2))) {
+			const name = placed(d, tags.get(5)! + d.get(at! + 16 * i + 8, 4))
+			let end = name
+			while (d.get(end, 1) != 0) {
+				end++
+			}
+			names.push(d.slice(name, end))
+		}
+		return names.join(" ")
+	}
+	const said = (has: string[]) => {
+		const d = linked(has)
+		const tags = dynamic(d)
+		return `${needed(d)}; ${if (tags.has(relr)) "packed" else "not"}, ${tags.get(rela)! / 24} apart`
+	}
+	assert said([]) == "; packed, 1 apart"
+	assert said(["GLIBC_2.17"]) == "GLIBC_2.17; not, 2 apart"
+	assert said(["GLIBC_2.17", "GLIBC_ABI_DT_RELR"]) == "GLIBC_2.17 GLIBC_ABI_DT_RELR; packed, 1 apart"
+}
+
+test "an object's names are those it defines for others" {
+	// A symbol table of a local, an undefined and a defined symbol, and its strings.
+	const entry = (name: u64, bind: u64, section: u64) => le(name, 4) + le(bind << 4, 1) + le(0, 1) + le(section, 2)
+		+ zeros(16)
+	const table = zeros(24) + entry(1, 0, 1) + entry(3, 1, 0) + entry(5, 1, 1) + entry(7, 2, 1)
+	const strings = "\x00a\x00b\x00c\x00d\x00"
+	const header = (sht: u64, at: i32, size: i32, link: u64) => zeros(4) + le(sht, 4) + zeros(16) + le(at as u64, 8)
+		+ le(size as u64, 8) + le(link, 4) + zeros(20)
+	const headers = 64 + table.length + strings.length
+	const o = zeros(40) + le(headers as u64, 8) + zeros(12) + le(2, 2) + zeros(2) + table + strings
+		+ header(2, 64, table.length, 1) + header(3, 64 + table.length, strings.length, 0)
+	assert defines("o", o).join(" ") == "c d"
 }

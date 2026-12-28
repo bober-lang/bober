@@ -2,9 +2,10 @@
 //! args...` loads the image and returns what its entry returns, called as C's main with the args, the entry's name, and
 //! version if given, first, by which the program knows the code it runs (src/lift.bob's compilerId). Linux runs the
 //! distributed launcher as `<sysroot>/usr/lib/libc.so launch ...` to keep it relocatable. For dbg a local launcher
-//! names that loader in PT_INTERP. macOS uses the system loader. An image named `*.run` is a run's own link to it,
-//! removed once loaded. The image is locked shared while it runs, as a build writes one in place only if none has it
-//! (src/bober.bob). On Linux its malloc, mimalloc, is the images' and the C library's, as it exports it.
+//! names that loader in PT_INTERP, as each does for a given sysroot. macOS uses the system loader. An image named
+//! `*.run` is a run's own link to it, removed once loaded. The image is locked shared while it runs, as a build writes
+//! one in place only if none has it (src/bober.bob). With bober's own C library its malloc, mimalloc, is the images' and
+//! the C library's, as it exports it.
 //! On macOS a load over half a second is most likely the system's scan for malware, which each new image has unless the
 //! terminal is a developer tool: the launcher then says once a build directory how to turn that off.
 
@@ -23,6 +24,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #else
+#include <sys/auxv.h>
 #include <sys/personality.h>
 #endif
 
@@ -45,9 +47,12 @@ static void fixed(int argc, char **argv) {
 #else
 	int p = personality(0xffffffff);
 	if (p == -1 || p & ADDR_NO_RANDOMIZE || personality(p | ADDR_NO_RANDOMIZE) == -1) return;
-	char **v = malloc((argc + 2) * sizeof *v); // the loader's, which runs this one, then this one's
-	v[0] = "ld.so", memcpy(v + 1, argv, (argc + 1) * sizeof *v);
-	execve("/proc/self/exe", v, environ);
+	if (!getauxval(AT_BASE)) { // no loader's: the program is the loader, which runs this one
+		char **v = malloc((argc + 2) * sizeof *v); // its args, then this one's
+		v[0] = "ld.so", memcpy(v + 1, argv, (argc + 1) * sizeof *v);
+		argv = v;
+	}
+	execve("/proc/self/exe", argv, environ);
 #endif
 }
 

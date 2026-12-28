@@ -3,10 +3,10 @@
 
 import { endsWith, indexOf, startsWith } from "../std/algo"
 import { Rest, Unknown, decode, quoted } from "../std/encoding/json"
-import { exists, glob, readFile } from "../std/fs"
+import { exists, glob, mapFile, readFile } from "../std/fs"
 import { base, dir as parent, isAbs, isLocal, join, rel } from "../std/fs/path"
 import { stderr } from "../std/io"
-import { split } from "../std/string"
+import { replace, split } from "../std/string"
 import { ParseError } from "../std/types"
 import { CompileError } from "./error"
 import { sysroot, target } from "./target"
@@ -170,9 +170,13 @@ export function words(s: string): string[] {
 	return out
 }
 
+/// Whether the file at path is a shared library of ELF, by its name.
+function isShared(path: string): bool { return endsWith(path, ".so") || indexOf(base(path), ".so.") >= 0 }
+
 /// flags, as a compiler takes them to link library name, for the linker itself, in their order: files, relative ones in
 /// dir, and what -Wl, and -Xlinker pass on. A -l is the static library of dir's -L's, then of dirs, or one of an
-/// SDK or of the sysroot given, but for the target's C library and unwinder, which every program links. A flag only a compiler knows is an error.
+/// SDK or of the sysroot given, but for the target's C library and unwinder, which every program links. A flag only a
+/// compiler knows is an error.
 export function linkerArgs(flags: string[], dir: string, dirs: string[],
 	name: string): string[] throws CompileError | IoError {
 	const under = (p: string) => if (isAbs(p)) join(p) else join(dir, p)
@@ -214,20 +218,25 @@ export function linkerArgs(flags: string[], dir: string, dirs: string[],
 			if (target.own.includes(file)) {
 				continue
 			}
-			const d = looked.find(d => exists(join(d, file)))
-			const shared = if (startsWith(l, ":")) file else `lib${l}.so`
+			// Shared, if a sysroot is given and there is one so.
+			const files = if (target.libs.length == 0 || startsWith(l, ":")) [file] else [`lib${l}.so`, file]
+			const d = looked.find(d => files.some(f => exists(join(d, f))))
 			if ((d == null || !own.includes(d))
-				&& target.libs.some(t => [shared, file].some(f => exists(`${sysroot}/${t}/${f}`)))) {
-				out.push(x) // of the sysroot given, shared if it has it so
+				&& target.libs.some(t => files.some(f => exists(`${sysroot}/${t}/${f}`)))) {
+				out.push(x) // of the sysroot given
 			} else if (d != null) {
-				out.push(join(d, file))
+				out.push(join(d, files.find(f => exists(join(d, f)))!))
 			} else if (target.format == "macho" && exists(`${sysroot}/usr/lib/lib${l}.tbd`)) {
 				out.push(x)
 			} else {
-				throw new CompileError(`${name}: no ${file} to link for ${target.name} is in ${looked.join(", ")}`)
+				const where = if (looked.length > 0) ` is in ${looked.join(", ")}`
+					else if (target.format == "elf" && target.libs.length == 0) "; one the system has links with `-sysroot /`"
+					else ""
+				throw new CompileError(`${name}: no ${file} to link for ${target.name}${where}`)
 			}
-		} else if (target.libs.length == 0 && !startsWith(x, "-") && (endsWith(x, ".so") || indexOf(base(x), ".so.") >= 0)) {
-			throw new CompileError(`${name}: ${x} is a shared library; bober links static ones`)
+		} else if (target.libs.length == 0 && !startsWith(x, "-") && isShared(x)) {
+			throw new CompileError(
+				`${name}: ${x} is a shared library; bober links static ones, or shared ones with \`-sysroot\``)
 		} else {
 			out.push(x)
 		}
@@ -235,14 +244,61 @@ export function linkerArgs(flags: string[], dir: string, dirs: string[],
 	return out
 }
 
-/// Of args, linkerArgs' of all libraries, the files an image links, each once, and the SDK's stubs of the shared
-/// libraries it loads; an argument only a release build's linker knows is an error.
-export function imageArgs(args: string[]): [string[], string[]] throws CompileError {
+/// Whether the loader of the sysroot given looks for libraries in the directory d.
+export function searched(d: string): bool { return target.libs.some(l => d == `${sysroot}/${l}`) }
+
+/// What the file of a library f is to who links it: itself, or if it is a linker script, as libc.so is with glibc, the
+/// files it names.
+function named(f: string): string[] throws IoError {
+	const bytes = mapFile(f)
+	if (startsWith(bytes, "\x7fELF") || startsWith(bytes, "!<arch>")) {
+		return [f]
+	}
+	const files: string[] = []
+	for (const w of split(replace(replace(replace(bytes, "(", " "), ")", " "), "\n", " "), " ")) {
+		if (startsWith(w, "/") && !startsWith(w, "/*")) {
+			files.push(...named(sysroot + w))
+		} else if (startsWith(w, "-l")) {
+			files.push(...found(w.slice(2, w.length)))
+		}
+	}
+	return files
+}
+
+/// The files of the library -l names l of the sysroot given, the shared one first.
+function found(l: string): string[] throws IoError {
+	for (const d of target.libs) {
+		for (const f of if (startsWith(l, ":")) [l.slice(1, l.length)] else [`lib${l}.so`, `lib${l}.a`]) {
+			if (exists(`${sysroot}/${d}/${f}`)) {
+				return named(`${sysroot}/${d}/${f}`)
+			}
+		}
+	}
+	return []
+}
+
+/// Of args, linkerArgs' of all libraries, the files an image links, each once, and the shared libraries it loads, or an
+/// SDK's stubs of them; an argument only a release build's linker knows is an error, but where the loader is to look,
+/// as an image has the paths of what it does not find itself.
+export function imageArgs(args: string[]): [string[], string[]] throws CompileError | IoError {
 	const files: string[] = []
 	const stubs: string[] = []
 	let i = 0
 	while (i < args.length) {
 		const a = args[i]
+		if (target.libs.length > 0 && (startsWith(a, "-l") || !startsWith(a, "-") && isShared(a))) {
+			for (const f of if (startsWith(a, "-l")) found(a.slice(2, a.length)) else named(a)) {
+				const to = if (isShared(f)) stubs else files
+				if (!to.includes(f)) {
+					to.push(f)
+				}
+			}
+			i++
+			continue
+		} else if (a == "-rpath" || startsWith(a, "-rpath=")) {
+			i += if (a == "-rpath") 2 else 1
+			continue
+		}
 		const framework = a == "-framework" || a == "-weak_framework"
 		const to = if (framework || startsWith(a, "-l") || endsWith(a, ".tbd")) stubs else files
 		let f = a

@@ -5,6 +5,7 @@
 
 import { indexOf, lastIndexOf, merge, partitionPoint, sort, sortBy, stableSort, startsWith } from "../../std/algo"
 import { HashMap } from "../../std/collections/hashmap"
+import { Set } from "../../std/collections/set"
 import { bytes as random } from "../../std/crypto/random"
 import { Reader, Writer, get, put } from "../../std/encoding/binary"
 import { hash } from "../../std/hash"
@@ -36,6 +37,9 @@ export class Image {
 	/// The names who loads the image finds, and their addresses.
 	exports: [string, u64][] = []
 	libraries: string[] = []
+	/// Per name a library defines, its version if it has one, and per library all it has, where it has them.
+	versions = new HashMap[string, string]()
+	offers = new HashMap[string, string[]]()
 	binds: Bind[] = []
 	/// The addresses of the pointers the loader adds the image's address to, ascending; of a kept image whose format has
 	/// its tables, but those of words, which are as RELR from and to where relr says.
@@ -113,9 +117,13 @@ export type Format = {
 	tables: bool,
 	image: string,
 	read: (name: string, bytes: string, sink: Sink) => Object throws CompileError,
-	exports: (name: string, bytes: string) => string[] throws CompileError,
+	exports: (name: string, bytes: string) => Library throws CompileError,
 	write: (image: Image) => void throws CompileError
 }
+
+/// What a shared library's file says: the name the loader finds it by, "" if it says none, and the names it defines; and
+/// if it has versions of them, that of each name, "" for none, and all it has.
+export type Library = { name: string, symbols: string[], of: string[], versions: string[] }
 
 /// Given the names wanted and the units gone, adds units (Linker.supply).
 type Supplier = (names: string[], gone: string[]) => void throws CompileError | Unkept | IoError
@@ -301,6 +309,9 @@ export class Linker {
 	private libraries: string[] = []
 	/// Per name a library defines, the first that does.
 	private imports = new HashMap[string, i32]()
+	/// As the image has them.
+	private versions = new HashMap[string, string]()
+	private offers = new HashMap[string, string[]]()
 	private exported: string[] = []
 	/// The names: the shared ones, then the local ones a slot needs (unshared), from shared on; of a continued image,
 	/// null until read of their entries (entry). Until plan, shared is how many the continued image has. Those not null,
@@ -407,6 +418,12 @@ export class Linker {
 		}
 		this.state = s
 		this.libraries = s.libraries.slice(0, s.libraries.length)
+		for (const [n, v] of s.versions) {
+			this.versions.set(n, v)
+		}
+		for (const [library, all] of s.offers) {
+			this.offers.set(library, all)
+		}
 		this.trackRedone = s.rebases.length > 0 || s.binds.length > 0 || s.descs.length > 0
 		this.bytes = kept!
 		this.loaded = s.units[2] as i32
@@ -732,16 +749,24 @@ export class Linker {
 		})
 	}
 
-	/// A shared library the image is loaded with, and the symbols it defines, besides those of the image it continues.
-	library(name: string, symbols: string[]) {
+	/// A shared library the image is loaded with, and the symbols it defines, besides those of the image it continues;
+	/// with the versions of these and all it has, as Library has them.
+	library(name: string, symbols: string[], of: string[] = [], versions: string[] = []) {
 		let at = this.libraries.indexOf(name)
 		if (at < 0) {
 			at = this.libraries.length
 			this.libraries.push(name)
 		}
-		for (const s of symbols) {
+		if (versions.length > 0) {
+			this.offers.set(name, versions)
+		}
+		for (const i of 0 ... symbols.length - 1) {
+			const s = symbols[i]
 			if (!this.imports.has(s)) {
 				this.imports.set(s, at)
+				if (i < of.length && of[i] != "") {
+					this.versions.set(s, of[i])
+				}
 			}
 		}
 	}
@@ -830,6 +855,8 @@ export class Linker {
 		const image = new Image(this.machine.arch, this.machine.page)
 		image.gone = this.gone
 		image.libraries = this.libraries
+		image.versions = this.versions
+		image.offers = this.offers
 		image.inits = this.state.inits
 		image.thread = this.state.thread
 		this.layout(this.format.headers + (if (this.keep) 32 else 0), image)
@@ -2410,6 +2437,16 @@ export class Linker {
 		}
 		s.names = [this.at, this.cap, this.shared as u64]
 		s.libraries = this.libraries
+		s.versions = []
+		const bound = new Set[string]()
+		for (const [_, __, n] of s.binds) {
+			const v = this.versions.get(n)
+			if (v != null && !bound.has(n)) {
+				bound.add(n)
+				s.versions.push([n, v])
+			}
+		}
+		s.offers = this.libraries.map(l => [l, this.offers.get(l) ?? []] as [string, string[]]).filter(o => o[1].length > 0)
 		s.seed = this.seed
 		s.exports = exports
 		s.inits = image.inits
