@@ -13,7 +13,7 @@ ulimit -c 0
 echo '{ "name": "@example.com/library", "c": { "bad": { "src": ".", "include": ["."] } } }' > bober.pkg
 echo 'int bad(int at) { return *(volatile int *)(long)at; }' > bad.c
 cat > lib.bob <<'X'
-import { dial, listen } from "std/net"
+import { Conn, dial, listen } from "std/net"
 import { bad } from "./bad.c"
 
 function trap(i: i32): i32 @C["lib_trap"] {
@@ -31,18 +31,22 @@ function overflow(): i32 @C["lib_overflow"] { return deep([]) }
 
 function fault(): i32 @C["lib_fault"] { return bad(16) }
 
-/// How often a write to a connection the peer closed fails, of 10.
+function fails(c: Conn): bool {
+	try {
+		c.write("x")
+	} catch (e: IoError) { return true }
+	return false
+}
+
+/// How often a write to a connection the peer closed fails, of 10, once it is known here: macOS may take some first.
 function broken(): i32 @C["lib_broken"] {
 	const l = listen("127.0.0.1:0")
 	const c = dial(`${l.addr}`)
 	l.accept().reset()
+	while (!fails(c)) {}
 	let failed = 0
 	for (const i of 1 ... 10) {
-		try {
-			c.write("x")
-		} catch (e: IoError) {
-			failed++
-		}
+		if (fails(c)) { failed++ }
 	}
 	return failed
 }
@@ -74,7 +78,7 @@ int main(int argc, char **argv) {
 	struct sigaction a;
 	sigaction(SIGPIPE, 0, &a);
 	const char *what = argv[1];
-	if (!strcmp(what, "pipe")) printf("%d %d\n", a.sa_handler == SIG_DFL, lib_broken() > 8);
+	if (!strcmp(what, "pipe")) printf("%d %d\n", a.sa_handler == SIG_DFL, lib_broken() == 10);
 	if (!strcmp(what, "app")) return *(volatile int *)16;
 	if (!strcmp(what, "called")) return lib_fault();
 	if (recovers) {
@@ -94,8 +98,9 @@ for what in pipe app called recover trap overflow; do
 	echo "$(basename "$lib" .$so) $what:"
 	status=0
 	./app $what > out 2>&1 || status=$?
-	# ld64 leaves DWARF in the objects, so that a trace has addresses there; neither has those of a fault the same.
-	grep -v '^  \|^Abort' out | # and the shell tells of the abort
+	# ld64 leaves DWARF in the objects, so that a trace has addresses there; neither has those of a fault the same, nor
+	# Linux the line above them, which it leaves out without any.
+	grep -v '^  \|^Abort\|^trap: SIG' out | # and the shell tells of the abort
 		sed 's/^lib.bob:6:15: //; s/ at address .*//; s/^crash: SIGBUS/crash: SIGSEGV/'
 	[ "$what" != trap ] || [ -z "$libc" ] || grep -q '^lib.bob:6:15: ' out || cat out
 	echo "exit $status"

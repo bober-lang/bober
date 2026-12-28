@@ -70,7 +70,7 @@ int one_add(int a, int b);
 int main(int argc, char **argv) { return bober_init(argc, argv) || printf("%d\n", one_add(20, 2)) < 0; }
 X
 one=$("$bober" build -release -shared $libc one.bob 2> first) || { cat first; exit 1; }
-basename "$one"
+basename "$one" .$so
 "$bober" build -release -shared $libc -o libtwo.$so two.bob
 nm ${libc:+-D} -g "$one" | awk '$2 == "T" { sub(/^_/, "", $3); print $3 }' | sort
 nm ${libc:+-D} -g "$one" | awk 'NF == 3 && $2 != "T"'
