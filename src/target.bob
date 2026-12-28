@@ -4,7 +4,7 @@
 
 import { Arch, arch as hostArch, os as hostOs } from "../std/os"
 import { startsWith } from "../std/algo"
-import { exists, lstat, readLink } from "../std/fs"
+import { exists, lstat, readDir, readLink } from "../std/fs"
 import { base, dir as parent, isAbs, join } from "../std/fs/path"
 import { hash } from "../std/hash"
 import * as process from "../std/process"
@@ -20,8 +20,13 @@ import { foreign, root } from "./root"
 /// to drop those nothing names;
 /// clang's macros for it, as defines; the names availability attributes know it by, none if its headers have none;
 /// whether long double is a double, and whether its arm64 convention is the standard AAPCS64;
-/// the sysroot of its C library, given bober's root and the target if not its own, and what else to say where it is not
-/// there;
+/// the sysroot of its C library, given bober's root and the target if not its own, "" if it has none until one is given,
+/// and what else to say where it is not there; the one to take where none is given, as of a kit that the environment names,
+/// or "";
+/// the directories of its headers in the sysroot, for the CPU as triples name it, those of the CPU alone first;
+/// the files a sysroot given has, none if that differs (installed), and what they are of;
+/// whether what bober brings in C, the run time and its unwinder, is compiled with each sysroot given, as its C libraries
+/// differ;
 /// the lines of a CMake toolchain file that name sysroot, and what CMake calls the OS;
 /// lld's arguments that link args into out, those a program of bober's needs besides, and those of one to run here
 /// though its C library is not where the system has its own; the file that names all a shared library exports, functions, and lld's arguments for it and the name the library gives itself;
@@ -47,6 +52,11 @@ export type Platform = {
 	aapcs: bool,
 	sysroot: (root: string, target: string) => string,
 	hint: string,
+	kit: (given: (path: string) => string) => string,
+	headers: (cpu: string) => string[],
+	files: string[],
+	filesOf: string,
+	varies: bool,
 	cmake: (sysroot: string) => string,
 	system: string,
 	link: (sysroot: string, args: string[], out: string, kind: LinkKind) => string[] throws IoError,
@@ -97,6 +107,11 @@ const linux: Platform = {
 	aapcs: true,
 	sysroot: (root, target) => join(root, "build", target, "musl"),
 	hint: "",
+	kit: _ => "",
+	headers: cpu => [`usr/include/${cpu}-linux-gnu`, "usr/include"], // the first where Debian has those of each CPU apart
+	files: [],
+	filesOf: "",
+	varies: true,
 	cmake: sysroot => `set(CMAKE_SYSROOT "${sysroot}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")`,
 	system: "Linux",
@@ -153,7 +168,7 @@ function installed(sysroot: string, cpu: string): Platform | string throws IoErr
 		return `it has no Scrt1.o, which programs start with; ${packages}`
 	}
 	// The run time reads headers of the kernel's too, which musl's package leaves to another.
-	const dirs = headers(sysroot, cpu)
+	const dirs = linux.headers(cpu).map(d => `${sysroot}/${d}`)
 	if (!dirs.some(d => exists(`${d}/stdio.h`))) {
 		return `it has no stdio.h in ${dirs[1]}; ${packages}`
 	} else if (!dirs.some(d => exists(`${d}/linux/fs.h`))) {
@@ -203,6 +218,69 @@ function installed(sysroot: string, cpu: string): Platform | string throws IoErr
 		loader: "",
 		launcher: []
 	}
+}
+
+/// The least API level of Android programs run on, that of Android 11. The run time needs 29, whose loader is the first to
+/// know ELF's thread-locals.
+const api = "30"
+
+/// Where the NDK's sysroot has the objects programs start with and the libraries of a version, then those of any.
+const ndkLibs = [`usr/lib/aarch64-linux-android/${api}`, "usr/lib/aarch64-linux-android"]
+
+/// Android's Linux on 64-bit ARM, with its C library, bionic, whose headers and libraries the NDK has: a program or a
+/// library loads those of the device.
+const android: Platform = {
+	...linux,
+	name: "Android",
+	minimum: api,
+	triple: `unknown-linux-android${api}`,
+	arches: ["arm64"],
+	macros: `${linux.macros}#define __ANDROID__ 1
+#define __ANDROID_API__ ${api}
+#define __ANDROID_MIN_SDK_VERSION__ ${api}
+#define BIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD 1
+`,
+	available: ["android"],
+	sysroot: (_, __) => "",
+	hint: "; set ANDROID_NDK_HOME to the directory of Android's NDK",
+	kit: ndk,
+	headers: cpu => [`usr/include/${cpu}-linux-android`, "usr/include"],
+	files: [`${ndkLibs[0]}/crtbegin_so.o`, "usr/include/android/api-level.h"],
+	filesOf: "the sysroot in Android's NDK, toolchains/llvm/prebuilt/<host>/sysroot,",
+	// CMake finds the NDK's compilers itself, given its directory, which its sysroot is five below.
+	cmake: sysroot => `set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_SYSTEM_VERSION ${api})
+set(CMAKE_ANDROID_ARCH_ABI arm64-v8a)
+set(CMAKE_ANDROID_NDK "${parent(parent(parent(parent(parent(sysroot)))))}")`,
+	system: "Android",
+	// A page is of 16 KiB on some devices. The loader binds all as it loads, so what it binds is then made read-only.
+	link: (sysroot, args, out, kind) => {
+		const crt = `${sysroot}/${ndkLibs[0]}`
+		const start = if (kind == "shared") ["-shared", `${crt}/crtbegin_so.o`]
+			else ["-pie", "--dynamic-linker", "/system/bin/linker64", `${crt}/crtbegin_dynamic.o`]
+		return ["ld.lld", `--sysroot=${sysroot}`, ...start, "--eh-frame-hdr", "--exclude-libs=libunwind.a", "-z",
+			"max-page-size=16384", "-z", "now", "-o", out, ...args, ...ndkLibs.map(d => `-L${sysroot}/${d}`),
+			"--as-needed", "-lc", "-lm", "-ldl", `${crt}/${if (kind == "shared") "crtend_so.o" else "crtend_android.o"}`]
+	},
+	statics: [],
+	shared: [],
+	libs: ndkLibs,
+	loader: "",
+	launcher: []
+}
+
+/// The sysroot of the NDK whose directory the environment names, by the first of the names build tools and CI know it by
+/// that is set; that directory if it has none, or "" if none is set. given is where a path given to bober is.
+function ndk(given: (path: string) => string): string {
+	const names = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"]
+	const named = names.map(v => process.env(v) ?? "").find(d => d != "") ?? ""
+	if (named == "") {
+		return ""
+	}
+	const at = given(named)
+	const hosts = join(at, "toolchains/llvm/prebuilt") // of which an NDK has the one it runs on
+	const all = if (exists(hosts)) readDir(hosts).map(e => join(hosts, e.name, "sysroot")) else []
+	return all.find(d => exists(d)) ?? at
 }
 
 /// Where the file path of sysroot is: there, or if a link on the way is absolute, which is of sysroot's files, where that
@@ -270,12 +348,6 @@ export function library(sysroot: string, libs: string[], l: string): string | nu
 	return null
 }
 
-/// The directories of the C library's headers in sysroot, for the CPU of: Debian has those of each CPU apart, in the first,
-/// which others lack. Whether it exists is not asked, as boot binds the headers of the functions that ask it by these.
-export function headers(sysroot: string, of = cpu(arch)): string[] {
-	return [`${sysroot}/usr/include/${of}-linux-gnu`, `${sysroot}/usr/include`]
-}
-
 /// What an Apple OS is besides: its version macro's name, its platform's for ld64 and in the triple, and more macros.
 type Apple = { env: string, ld: string, os: string, system: string, suffix: string, macros: string }
 
@@ -311,6 +383,11 @@ ${a.macros}`,
 		aapcs: false,
 		sysroot: (_root, _target) => sysroot,
 		hint: hint,
+		kit: _ => "",
+		headers: _ => ["usr/include"],
+		files: ["usr/lib/libSystem.B.tbd"],
+		filesOf: "Apple's SDK",
+		varies: false,
 		cmake: sysroot => `set(CMAKE_OSX_SYSROOT "${sysroot}")`,
 		system: a.system,
 		link: (sysroot, args, out, kind) => ["ld64.lld", if (kind == "shared") "-dylib" else "-execute", "-arch", arch,
@@ -353,7 +430,8 @@ function ios(sdk: string, ld: string, suffix: string, macros: string): Platform 
 }
 
 /// Each platform by its name in a target; wasm's C is only the front end's, which types it as Linux's.
-const platforms: [string, Platform][] = [["linux", linux], ["macos", macos], ["ios", ios("iPhoneOS", "ios", "", "")],
+const platforms: [string, Platform][] = [["linux", linux], ["android", android], ["macos", macos],
+	["ios", ios("iPhoneOS", "ios", "", "")],
 	["ios-simulator", ios("iPhoneSimulator", "ios-simulator", "-simulator", "#define __APPLE_EMBEDDED_SIMULATOR__ 1\n")],
 	["wasm", linux]]
 
@@ -376,8 +454,11 @@ export function platformOf(target: string): Platform | null {
 
 /// The platform p of target with the C library of the directory given, rooted, or what that lacks for it.
 export function platformAt(p: Platform, target: string, given: string): Platform | string throws IoError {
-	return if (p.minimum == "") installed(under(given), cpu(split(target, "-")[0]))
-		else if (exists(`${given}/usr/lib/libSystem.B.tbd`)) p else "it has no usr/lib/libSystem.B.tbd, as Apple's SDKs have"
+	if (p.files.length == 0) {
+		return installed(under(given), cpu(split(target, "-")[0]))
+	}
+	const lacking = p.files.find(f => !exists(join(given, f)))
+	return if (lacking == null) p else `it has no ${lacking}, as ${p.filesOf} has`
 }
 
 /// The CPU arch as triples name it.
@@ -402,6 +483,13 @@ export const target: Platform = (() => {
 	const at = if (chosen == "") p else platformAt(p, targetName, chosen)
 	return if (at instanceof string) p else at // which main tells of
 })()
+
+/// The directories of the C library's headers in sysroot. Whether they exist is not asked, as boot binds the headers of the
+/// functions that ask it by these.
+export function headers(sysroot: string): string[] {
+	return target.headers(cpu(arch)).map(d => `${sysroot}/${d}`)
+}
+
 /// The target's OS, as std/os names it: iOS's simulator is iOS.
 export const os = split(targetName, "-")[1]
 /// Its triple, as LLVM takes it.
