@@ -454,6 +454,10 @@ export class Instances {
 		return if (m < 0 || this.p.decls[m].params.length > 0) -1 else m
 	}
 
+	/// The type of what a method name of a value of t is bound to: an array or string itself, else the class it is of,
+	/// which t may mix in.
+	bindable(t: i32, name: i32): i32 { return if (methodsOf(this.p, t) >= 0) t else this.owner(t, name) }
+
 	/// Whether the member declared on owner is a method and has no writable storage.
 	isMethod(owner: i32, name: i32): bool {
 		const d = this.member(owner, name)
@@ -1191,9 +1195,30 @@ export function embedded(p: Program, d: i32): bool { return (p.decls[d].mods & d
 /// Whether member d is a `...T`, whose members it has as its own.
 export function mixin(p: Program, d: i32): bool { return (p.decls[d].mods & decl.Mixin) != 0 }
 
+/// The class of builtin/ whose methods a value of string, `T[]` or `T[n]` t has, as its this, else -1.
+function methodsOf(p: Program, t: i32): i32 {
+	const k = p.kind(t)
+	const name = if (k == kind.Array) "Array" else if (k == kind.FixedArray) "FixedArray"
+		else if (t == kind.String || t == kind.String16 || t == kind.String32) "String"
+		else ""
+	if (name == "") {
+		return if (k == kind.Literal) methodsOf(p, p.a(t)) else if (k == kind.Alias) methodsOf(p, p.baseOf(t)) else -1
+	}
+	const m = p.module(builtinPath(if (name == "String") "string" else "array"))
+	const d = if (m < 0) -1 else p.find(m, -1, name)
+	const args = if (name == "String") [] else if (k == kind.Array) [p.a(t)]
+		else [p.a(t), p.type(kind.Literal, kind.U32, p.int(p.b(t) as i64))]
+	return if (d < 0) -1 else p.type(kind.Named, d, p.list(args))
+}
+
 /// Lookup through substituted mixins uses the same declaration order for a method
 /// binding, a storage check and an implicit conversion.
-function memberOwner(p: Program, t: i32, name: i32, path: i32[] | null = null): i32 {
+export function memberOwner(p: Program, t: i32, name: i32, path: i32[] | null = null): i32 {
+	const c = methodsOf(p, t)
+	if (c >= 0) {
+		// Its `length` is read from the value itself.
+		return if (p.strings[name] != "length" && instanceMember(p, c, name) >= 0) c else t
+	}
 	if (if (p.kind(t) == kind.Object) p.field(t, name) >= 0
 		else p.kind(t) != kind.Named || p.decls[p.a(t)].kind != decl.Class || instanceMember(p, t, name) >= 0) {
 		return t
@@ -1432,7 +1457,7 @@ function isNumber(p: Program, t: i32): bool {
 	return kind.isInt(b) || kind.isFloat(b)
 }
 
-/// What names a method of a class of builtin/ or a generic one taken as a value, the closure lower makes of it.
+/// What names a generic method taken as a value, the closure lower makes of it.
 export const boundSuffix = ".bound"
 
 /// What closure decl d is told by from others if it is such a method taken as a value, wherever that is: its name, and
@@ -1842,6 +1867,16 @@ class Copy {
 				if (p.kind(f.t) != kind.Func || p.items(f.t).length != n) {
 					throw ins.error(`cannot call \`${showType(p, f.t)}\` with ${n} arguments`)
 				}
+				if (f.at >= 0 && this.dst.ops[f.at] == op.Member) {
+					const d = this.dst.a(f.at)
+					const from = source(p, d)
+					if (p.decls[d].kind == decl.Function && p.decls[p.decls[from].owner].kind == decl.Class) {
+						// A method read only to be called: its args follow the receiver, which nothing has to hold.
+						this.dead[f.at] = true
+						this.call(from, p.decls[d].env)
+						return
+					}
+				}
 				this.plain(o, n + 1, p.b(f.t), n)
 				if (f.at >= 0 && this.dst.ops[f.at] == op.Field && this.info[f.at] >= 0) {
 					this.info[this.info.length - 1] = f.at
@@ -2141,6 +2176,9 @@ class Copy {
 		if (lib && d == this.p.lang("zero")) {
 			return this.zero(args[0])
 		}
+		if (lib && this.p.strings[this.p.decls[d].name] == "blank" && d == this.p.lang("blank")) {
+			return this.call(this.p.lang("zero"), this.p.list(args)) // the intrinsic itself, making no elements
+		}
 		if (lib && d == this.p.lang("zeroed")) {
 			this.known(truth(!fresh(this.p, args[0])))
 			return
@@ -2286,15 +2324,18 @@ class Copy {
 	/// Reads field name, a Str, of the value on top.
 	private field(name: i32) throws CompileError {
 		const r = this.top()
-		if (r.v == null) {
-			const d = if (this.ins.nominal(r.t) == decl.Class) this.ins.memberOf(this.ins.owner(r.t, name), name)
-				else -1
+		if ((r.v?.t ?? -1) < 0) {
+			// A method, of a known array or string too.
+			const o = this.ins.owner(r.t, name)
+			const d = if (this.ins.nominal(o) == decl.Class) this.ins.memberOf(o, name) else -1
 			if (d >= 0 && this.p.decls[d].kind == decl.Function) {
-				this.uses(this.ins.owner(r.t, name))
-				this.emit(op.Member, d)
-			} else {
-				this.note(this.emit(op.Field, name), r.t)
+				this.uses(this.ins.bindable(r.t, name))
+				this.plain(op.Member, 1, this.p.rawType(d), d)
+				return
 			}
+		}
+		if (r.v == null) {
+			this.note(this.emit(op.Field, name), r.t)
 			this.pop()
 			const t = this.ins.fieldType(r.t, name)
 			this.push(t, null, if (this.p.kind(t) == kind.Func) this.dst.ops.length - 1 else -1)
