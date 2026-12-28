@@ -82,6 +82,8 @@ export class Mono {
 	private thrown: i32[] = []
 	private caught: i32[] = []
 	private reached = new HashMap[i64, [i32, i32]]()
+	/// The types of the values run time makes an embedded class or array of, and that (Whole).
+	private wholes = new HashMap[i64, [i32, i32]]()
 	/// Per instance, what its code contributes (scan), and as lowered, the interfaces and object types held as unions
 	/// that its lowering lowered (low), as Type facts.
 	private facts = new HashMap[i32, i32[]]()
@@ -236,6 +238,9 @@ export class Mono {
 			for (const [t, name] of this.calls) {
 				this.access(t, name)
 			}
+			for (const [s, e] of this.wholes.values().toArray()) {
+				this.reads(s, e)
+			}
 			// The types the unions of those the code names hold, which lowering it lowers; a class of a module kept, or
 			// lowered of part of its world, of code not lowered again, is made by none of the code copied.
 			let i = 0
@@ -267,6 +272,7 @@ export class Mono {
 		this.thrown = []
 		this.caught = []
 		this.reached.clear()
+		this.wholes.clear()
 		this.converted.clear()
 		this.abstracts = []
 		this.sources.clear()
@@ -723,8 +729,8 @@ export class Mono {
 	}
 
 	/// What the code of instance k, of its info (Copy.info), contributes to the unions, as (op, a, b) triples: a Field of
-	/// type a's member named b reached, a Cast of a into b, a New of literal a, a Throw of
-	/// a, a Catch of a, the Init of a generic class instance's type; of casts and catches, those into an interface or
+	/// type a's member named b reached, a Cast of a into b, a New of literal a, a Throw of a, a Catch of a, a Whole b
+	/// made of an a, the Init of a generic class instance's type; of casts and catches, those into an interface or
 	/// object type. Its Type facts follow as it is lowered (typeFacts).
 	private scan(k: i32, info: i32[]): i32[] {
 		const p = this.p
@@ -735,6 +741,11 @@ export class Mono {
 			const o = c!.ops[j]
 			if ((o == op.CallMethod || o == op.Field || o == op.SetField) && info[j] >= 0) {
 				out.append([op.Field, if (o == op.SetField) p.lists[info[j]][0] else info[j], c!.a(j)])
+			}
+			if (o == op.Taken && info[j] >= 0) {
+				out.append([op.Field, info[j], c!.a(j)]) // as the store after it
+			} else if (o == op.Whole && info[j] >= 0) {
+				out.append([op.Whole, info[j], c!.a(j)])
 			}
 			if ((o == op.Cast || o == op.Is) && this.into(c!.a(j))) {
 				out.append([op.Cast, info[j], c!.a(j)])
@@ -772,6 +783,8 @@ export class Mono {
 			const b = fs[3 * j + 2]
 			if (o == op.Field) {
 				this.reached.set(pair(a, b), [a, b])
+			} else if (o == op.Whole) {
+				this.wholes.set(pair(a, b), [a, b])
 			} else if (o == op.Cast) {
 				this.convert(a, b)
 			} else if (o == op.New) {
@@ -798,6 +811,9 @@ export class Mono {
 			changed = false
 			for (const [t, name] of this.reached.values().toArray()) {
 				this.dispatched(t, name)
+			}
+			for (const [s, e] of this.wholes.values().toArray()) {
+				this.converts(s, e)
 			}
 			for (const x of this.abstracts.filter(x => p.kind(x) == kind.Object)) {
 				const having = (s: i32) => p.union(this.ins.flat(s).filter(c => fits(p, c, x)))
@@ -1688,13 +1704,20 @@ export class Mono {
 				}
 			} else if (o == op.Taken) {
 				// Of a receiver of which no type embeds the field, only the receiver is dropped.
-				const [t, v] = p.lists[info[j]]
+				const t = info[j]
 				const fn = if (this.ins.flat(t).some(x => embeddedType(p, this.ins.owner(x, c.a(j)), c.a(j)) >= 0))
-					this.taking(m, t, c.a(j), v) else -1
+					this.taking(m, t, c.a(j)) else -1
 				if (to != null) {
 					to.add(if (fn < 0) op.Drop else op.Call, if (fn < 0) 0 else fn)
 				} else if (fn < 0) {
 					c.set(j, op.Drop)
+				} else {
+					c.set(j, op.Call, fn)
+				}
+			} else if (o == op.Whole) {
+				const fn = this.copying(m, info[j], c.a(j))
+				if (to != null) {
+					to.add(op.Call, fn)
 				} else {
 					c.set(j, op.Call, fn)
 				}
@@ -2000,28 +2023,20 @@ export class Mono {
 		})
 	}
 
-	/// The function of module m that Taken calls: of a value of type s and a receiver of type t, the value, or a copy of
-	/// it where t's type embeds field name.
-	private taking(m: i32, t: i32, name: i32, s: i32): i32 throws CompileError {
+	/// The function of module m that Taken calls: of a value of the type of field name of t, and a receiver of type t, the
+	/// value, or where that embeds the field, what storing it there makes of it, new.
+	private taking(m: i32, t: i32, name: i32): i32 throws CompileError {
 		const p = this.p
-		const ins = this.ins
-		const copy = this.valued(m, s, s, "...", [s], s, (c, v) => {
+		const s = this.ins.fieldType(t, name)
+		return this.valued(m, t, s, `.${p.strings[name]}...`, [s, t], s, (c, r) => {
+			const e = embeddedType(p, this.ins.owner(r, name), name)
 			c.add(op.Local, 0)
-			const o: op.Opcode = if (p.kind(v) == kind.FixedArray) op.Array else op.Object
-			if (o == op.Array || ins.nominal(v) == decl.Class || p.kind(v) == kind.Object) {
-				if (this.low(s) != this.conc(v)) {
-					c.add(op.Cast, this.conc(v))
-				}
-				c.add(o, this.conc(v), 1, c.list([0]))
-				if (this.low(s) != this.conc(v)) {
+			if (e >= 0) {
+				c.add(op.Call, this.copying(m, s, e))
+				c.add(if (p.kind(e) == kind.FixedArray) op.Array else op.Object, this.conc(e), 1, c.list([0]))
+				if (this.low(s) != this.conc(e)) {
 					c.add(op.Cast, this.low(s))
 				}
-			}
-		})
-		return this.valued(m, t, s, `.${p.strings[name]}...`, [s, t], s, (c, r) => {
-			c.add(op.Local, 0)
-			if (embeddedType(p, ins.owner(r, name), name) >= 0) {
-				c.add(op.Call, copy)
 			}
 		})
 	}

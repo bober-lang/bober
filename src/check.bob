@@ -1414,13 +1414,16 @@ export class Binding implements Ref {
 /// `x instanceof T` narrows as in [Binary operators]; comparing a discriminating field ([Unions]) with a literal,
 /// `x.kind == "a"`, or testing a bool one, `x.ok`, narrows to the members with that literal; `&&`, `||`, `!` and
 /// `if`/`else` combine as expected, and `x ?? d` and `x?.` remove `null`. A `switch` on `x` with type or literal
-/// labels, or on `x.kind` with literal labels, narrows in each case. An assignment to `x` narrows it to the assigned
-/// value's type, and where branches meet, `x` has the union of their types. A loop or `try` loses the narrowing of the
-/// variables it assigns, and of the member paths if it calls. Narrowing applies to a local, and to a member path from a
-/// local or `this`, as `a.b.c`, until a part of the path is assigned (including through a possible alias) or a call or
-/// an `await` is made. A nested function narrows a captured variable afresh, until an `await`, and not at all once it
-/// or another assigns it. In `x == v` and a case label, an integer constant v stands for the literal of its value in
-/// x's type.
+/// labels, or on `x.kind` with literal labels, narrows in each case. An assignment to `x` narrows it to the members of
+/// its type that hold the assigned value, of the value's own type where it is stored unconverted; a function is held as
+/// the member it converts to. A field of an interface, an object type or a type param may be embedded in the class that
+/// has it, which copies the value ([Classes and interfaces]), so it narrows only to members of its own type. Where
+/// branches meet, `x` has the union of their types. A loop or `try` loses the narrowing of the variables it assigns, and
+/// of the member paths if it calls. Narrowing applies to a local, and to a member path from a local or `this`, as
+/// `a.b.c`, until a part of the path is assigned (including through a possible alias, and by a copy into a field that is
+/// or may be embedded) or a call or an `await` is made. A nested function narrows a captured variable afresh, until an
+/// `await`, and not at all once it or another assigns it. In `x == v` and a case label, an integer constant v stands
+/// for the literal of its value in x's type.
 ///
 /// ```
 /// function label(s: Shape | null): string {
@@ -2703,6 +2706,7 @@ class Checker {
 	/// Rest and spread see the same members. A constructor and a method still needing type
 	/// arguments are declarations, with no function value to copy.
 	private rest(t: Type, p: Node): Type {
+		this.spreads(p, t)
 		const fs: Field[] = []
 		for (const f of copiedFields(t)) {
 			let named = false
@@ -2714,6 +2718,22 @@ class Checker {
 			}
 		}
 		return Type.object(fs)
+	}
+
+	/// Fails if t, the type of p, spread into an object, or of what object pattern p takes the rest of, has no fields to
+	/// copy: one that is no object, or a union, which would lose those not all of its members have.
+	private spreads(p: Node, t: Type) {
+		const what = if (p.kind == "object") "take the rest of" else "spread"
+		if (t == Empty) {
+			throw this.error(start(p), `cannot ${what} \`${show(t)}\``)
+		}
+		const ms = (t.underlying() ?? t).alternatives()
+		if (ms.length > 1) {
+			throw this.error(start(p),
+				`cannot ${what} \`${show(t)}\`, as its fields depend on which of these it is; narrow it first`)
+		} else if (!["class", "object", "interface", "param"].includes(ms[0].kind)) {
+			throw this.error(start(p), `cannot ${what} \`${show(t)}\`, which is not an object`)
+		}
 	}
 
 	/// Binds a pattern's part, whose default, if any, replaces null.
@@ -3428,13 +3448,15 @@ class Checker {
 
 	/// Reports field or method f, declared at, where it is a `toString` that no template can call, so that a value of any
 	/// type, also one known only once a generic is instantiated or an interface dispatched, converts ([String
-	/// conversion]).
+	/// conversion]). A member of a C struct is not one, but data as any of it.
 	private checkShown(at: Loc, f: Field) {
-		if (f.name != "toString") {
+		if (f.name != "toString" || this.ofC) {
 			return
 		}
 		if (f.hidden) {
 			this.report(at, "`toString` cannot be private, as converting a value to a string calls it")
+		} else if (f.type.kind == "function" && f.type.params != null) {
+			this.report(at, "`toString` cannot have type parameters, as converting a value to a string calls it without any")
 		} else if (!shows(f.type)) {
 			this.report(at, `\`toString\` converts a value to a string, so it must be a \`() => string\`, not \`${
 				show(f.type)}\``)
@@ -4498,7 +4520,7 @@ class Checker {
 		if (inline != null) {
 			return
 		}
-		const narrowed = if (op == "=") this.heldAs(value!.type!, t) else r
+		const narrowed = if (op == "=") this.heldAs(value!.type!, t, this.mayEmbed(target)) else r
 		for (const b of this.places(target, t)) {
 			const d = b.type!
 			const narrows = target.kind != "array" && (d.kind == "union" || d.kind == "object" || d.kind == "interface")
@@ -4506,14 +4528,23 @@ class Checker {
 		}
 	}
 
-	/// The type a value of v is held as in t: v, or the number member of a union it widens to
-	/// ([Numbers and constants]).
-	private heldAs(v: Type, t: Type): Type {
+	/// The type a value of v is held as in t: v, or the number member of a union it widens to ([Numbers and constants]),
+	/// or the function member it is called as, those if several ([Function types]); if t may be embedded, any member of t
+	/// that can be, as it then is a copy of the class embedded, not of v's.
+	private heldAs(v: Type, t: Type, copied: bool): Type {
 		if (v.kind == "union") {
-			return Type.union((v.types ?? noTypes).map(m => this.heldAs(m, t)))
+			return Type.union((v.types ?? noTypes).map(m => this.heldAs(m, t, copied)))
 		}
 		const ms = t.alternatives()
-		return if (t.kind != "union" || !v.isNumber() || ms.some(m => m == v)) v else ms.find(m => v.fits(m)) ?? v
+		if (copied && holdsFields(v)) {
+			return Type.union(ms.filter(holdsFields))
+		} else if (t.kind != "union" || ms.some(m => m == v)) {
+			return v
+		} else if (v.kind == "function") {
+			const fs = ms.filter(m => m.kind == "function" && v.fits(m))
+			return if (fs.length == 0) v else Type.union(fs)
+		}
+		return if (v.isNumber()) ms.find(m => v.fits(m)) ?? v else v
 	}
 
 	/// The elements of array literal value that pattern p stores in embedded fields, each with its field's type, and the
@@ -4543,6 +4574,20 @@ class Checker {
 
 	/// Replacing an embedded object overwrites the fields seen by references into its storage.
 	private inlineType(p: Node): Type | null {
+		const at = this.selected(p)
+		return if (at == null) null else inlineType(at[0], at[1])
+	}
+
+	/// Whether p is a field that what its object is at run time may embed, though its type does not tell: of an interface,
+	/// object type or type param, and of a type an embedded field can have. Storing into one may be a copy.
+	private mayEmbed(p: Node): bool {
+		const at = this.selected(p)
+		const f = at?.[0].member(at![1])
+		return f != null && holdsFields(f) && arms(at![0]).some(a => ["object", "interface", "param"].includes(a.kind))
+	}
+
+	/// The type of the object of member p, or index of a constant string, and the name; null if of no type yet.
+	private selected(p: Node): [Type, string] | null {
 		if (p.kind != "member" && p.kind != "index") {
 			return null
 		}
@@ -4551,7 +4596,7 @@ class Checker {
 			else if (isTok(i, "ident") && i.type?.kind == "literal" && i.type!.base == String) unquoted(i.type!.text)
 			else null
 		const t = obj.type ?? (if (isTok(obj, "this")) this.self else this.place(obj)?.type)
-		return if (key == null || t == null) null else inlineType(t, key)
+		return if (key == null || t == null) null else [t, key]
 	}
 
 	/// A write to x.f may also change y.f or y.child.f, even when x is an expression we cannot track.
@@ -4565,7 +4610,8 @@ class Checker {
 		}
 		// In-place copies and computed field names can affect paths with any spelling.
 		const elem = p.kind == "index" && ["array", "fixed"].includes(p.parts![0].type?.kind ?? "")
-		if (p.kind == "member" && (p.parts![0].type == null || this.inlineType(p) != null) || p.kind == "index" && !elem) {
+		if (p.kind == "member" && (p.parts![0].type == null || this.inlineType(p) != null || this.mayEmbed(p))
+			|| p.kind == "index" && !elem) {
 			this.calls()
 			return
 		}
@@ -4652,9 +4698,9 @@ class Checker {
 	/// Operands are evaluated left to right in source order, each exactly once, before the operation that uses them: a
 	/// spread takes the elements or fields as they are when it is reached, and an assignment evaluates the objects and
 	/// indices of its targets, a pattern's all, before its value, then assigns in order, a pattern's embedded fields
-	/// what their values held before any was assigned. `&&`, `||`, `??`, `?.`, `if`
-	/// and `switch` evaluate only what their rules state. A value has one static type, and where it is used decides the
-	/// conversion it undergoes ([Assignability]).
+	/// what their values, and the objects these refer to for embedded fields within, held before any was assigned.
+	/// `&&`, `||`, `??`, `?.`, `if` and `switch` evaluate only what their rules state. A value has one static type, and
+	/// where it is used decides the conversion it undergoes ([Assignability]).
 	///
 	/// ```
 	/// const all = [...xs, xs.pop()]         // the last element twice
@@ -6568,7 +6614,8 @@ class Checker {
 	}
 
 	/// An object literal's type: the class a spread of one gives it, whose other parts shall be its fields ([Classes]),
-	/// else the object of its parts, a spread's being those of its type, or a type param's constraint's; a spread's field
+	/// else the object of its parts, a spread's being those of its type, or a type param's constraint's, which shall be
+	/// one object type: not a union, nullable, number, string, array, tuple or function. A spread's field
 	/// replaces one of its name before it, its type too, and another part naming a field one before gave sets that field,
 	/// of its type. A part is typed by the member it names of the object type or interface wanted, else of the class wanted, which the literal then does not fit but by a spread.
 	private object(n: Node, want: Type | null): Type {
@@ -6577,9 +6624,7 @@ class Checker {
 		for (const q of n.parts!) {
 			if (q.kind == "unary") {
 				const t = this.own(q.parts![0], this.expr(q.parts![0], null))
-				if (t == Empty) {
-					throw this.error(start(q.parts![0]), `cannot spread \`${show(t)}\``)
-				}
+				this.spreads(q.parts![0], t)
 				if (t.kind == "class") {
 					if (cls != null && cls != t) {
 						throw this.error(start(q),
@@ -7785,6 +7830,11 @@ function embedding(t: Type, nested = false): Type {
 /// Whether a template can call a member of type t for the string to show: without arguments, or a type argument.
 function shows(t: Type): bool {
 	return t.kind == "function" && t.params == null && t.n == 0 && t.base?.fits(String) == true
+}
+
+/// Whether a value of t can be one an embedded field holds: an instance or a `T[n]`.
+export function holdsFields(t: Type): bool {
+	return t.alternatives().some(a => ["class", "fixed", "object", "interface", "param"].includes(a.kind))
 }
 
 /// The members of the static view that can be stored in a structural copy.

@@ -1120,7 +1120,8 @@ class Copy {
 	dst = new Code()
 	/// Per op, the type of the operand that decides how it is written out: what a Cast converts or a Throw throws, and
 	/// the union, interface or object a Field or CallMethod works on. For a dynamic SetField
-	/// the list of receiver and stored value types, since an inline store can take a projection; for a Taken, too.
+	/// the list of receiver and stored value types, since an inline store can take a projection; for a Taken, the
+	/// receiver's; for a Whole, the value's.
 	/// For a CallRef consuming a dynamic Field directly, the index of that read. Otherwise -1.
 	info: i32[] = []
 	/// Whether it has an op src/mono.bob's scan may make a fact of.
@@ -1767,7 +1768,28 @@ class Copy {
 		if (s != null) {
 			// A static called through a type param: the type, known, leaves the stack; the args stay.
 			this.stack.remove(this.stack.length - 1 - n)
-			this.call(s[0], p.b(s[1]))
+			const env = p.b(s[1])
+			if (p.decls[s[0]].kind != decl.Function) {
+				const xs: i32[] = []
+				for (const i of 0 ... n - 1) {
+					const x = this.top().t
+					xs.push(this.dst.local(0, x))
+					this.plain(op.SetLocal, 1, kind.None, xs[i])
+				}
+				const f = this.ins.instance(s[0], env)
+				const ps = p.items(p.rawType(f))
+				this.plain(op.Global, 0, p.rawType(f), f)
+				for (const i of 0 ... n - 1) {
+					const x = xs[n - 1 - i]
+					this.plain(op.Local, 0, this.dst.locals[x].type, x)
+					this.cast(ps[i])
+				}
+				this.omitted(ps, n)
+				this.plain(op.CallRef, ps.length + 1, p.b(p.rawType(f)), ps.length)
+				return
+			}
+			this.omitted(p.items(p.subst(p.rawType(s[0]), env)), n)
+			this.call(s[0], env)
 			return
 		}
 		const f = this.ins.methodType(slot.t, name)
@@ -1782,10 +1804,7 @@ class Copy {
 		// Only the selected implementation knows the type of an omitted argument.
 		// Dispatch carries just the supplied arguments and pads each arm separately.
 		if (d >= 0 && p.decls[d].kind == decl.Function) {
-			const ps = p.items(f)
-			for (const t of ps.slice(n, ps.length)) {
-				this.missing(t)
-			}
+			this.omitted(p.items(f), n)
 			this.call(d, p.b(slot.t))
 		} else {
 			this.drop(n + 1)
@@ -1872,19 +1891,54 @@ class Copy {
 	private forStorage(dst: i32) throws CompileError {
 		const p = this.p
 		const src = this.top().t
+		if (!this.tells(src, dst)) {
+			return this.whole(dst)
+		}
 		const t = projection(p, src, dst)
 		if (this.gives(dst, t)) {
 			this.plain(op.Object, p.items(t).length, t, t, p.items(t).length)
 		}
 	}
 
-	/// Replaces the object on the stack by a new dst of its fields, if a class, as a param's argument need not be.
+	/// Whether type src of a value says what storing it into an embedded dst copies: not a union, nor an interface or
+	/// object type without a member for a field of dst, or for one private here, as a value of it may still be a whole
+	/// dst, or have them all.
+	private tells(src: i32, dst: i32): bool {
+		const p = this.p
+		if (p.kind(src) == kind.Union) {
+			return false
+		}
+		const t = if (this.ins.abstract(src)) projection(p, src, dst) else -1
+		if (t < 0) {
+			return true
+		}
+		const inside = this.inside(p.a(dst))
+		for (const i of 0 ... p.items(t).length - 1) {
+			const name = p.names[p.b(t)][2 * i]
+			if (fieldOf(p, src, name) == 0 || !inside && hidden(p, dst, name)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	/// Replaces the object on the stack by a new dst of its fields, if a class, as a param's argument need not be; where
+	/// its type does not say what it is, mono does, by a call that traps for a value that is no dst (Whole).
 	private whole(dst: i32) throws CompileError {
 		const p = this.p
+		const src = this.top().t
+		if (src != dst && !this.tells(src, dst) && (this.ins.nominal(dst) == decl.Class || p.kind(dst) == kind.FixedArray)) {
+			this.ins.reach(dst)
+			if (this.ins.nominal(dst) == decl.Class) {
+				this.ins.construct(dst)
+			}
+			this.drop(1)
+			this.info[this.emit(op.Whole, dst)] = src
+			return this.push(dst)
+		}
 		if (this.ins.nominal(dst) != decl.Class) {
 			return this.cast(dst)
 		}
-		const src = this.top().t
 		const t = projection(p, src, dst)
 		if (this.gives(dst, t)) {
 			const n = p.items(t).length
@@ -1920,8 +1974,14 @@ class Copy {
 				throw this.ins.error(`cannot set private field \`${p.strings[name]}\` of \`${showType(p, dst)}\`; only a whole one can be copied`)
 			}
 			this.field(name)
-			// A generic destination may have had no known fields at checking time.
+			// A field embedded in dst too is filled as dst is, whichever class or view its value is of.
 			const from = this.top().t
+			if ((p.names[p.b(t)][2 * i + 1] & decl.Embed) != 0 && from != ts[i]
+				&& (!this.tells(from, ts[i]) || this.ins.nominal(ts[i]) == decl.Class && this.fielded(from))) {
+				this.whole(ts[i])
+				continue
+			}
+			// A generic destination may have had no known fields at checking time.
 			if (!fits(p, from, ts[i])) {
 				throw this.ins.error(`cannot store \`${showType(p, from)}\` in field \`${p.strings[name]}\` of type \`${showType(p, ts[i])}\``)
 			}
@@ -1930,8 +1990,12 @@ class Copy {
 		return true
 	}
 
-	/// Replaces v, before a receiver and, unless name is given, the name of a field of it on the stack, by a copy where
-	/// that field embeds what it holds. Where only mono can tell, leaves the op, its info the receiver's type and v's.
+	/// Whether t is a class, interface or object type.
+	private fielded(t: i32): bool { return this.ins.nominal(t) >= 0 || this.p.kind(t) == kind.Object }
+
+	/// Replaces v, before a receiver and, unless name is given, the name of a field of it on the stack, by what storing
+	/// it there makes of it, new, where that field embeds what it holds. Where only mono can tell, leaves the op, its
+	/// info the receiver's type.
 	private snapshot(name: i32) throws CompileError {
 		const p = this.p
 		const k = if (name != 0) name else if (this.top().v?.op?.op == op.Str) this.name(this.take()) else 0
@@ -1940,19 +2004,28 @@ class Copy {
 			return this.unused()
 		}
 		const r = this.top().t
-		const v = this.stack[this.stack.length - 2].t
-		const open = this.ins.abstract(r) || p.kind(r) == kind.Union
-		if (!open && embeddedType(p, this.ins.owner(r, k), k) < 0) {
-			return this.unused()
+		const dst = embeddedType(p, this.ins.owner(r, k), k)
+		if (dst < 0 && (this.ins.abstract(r) || p.kind(r) == kind.Union)) {
+			const t = this.ins.fieldType(r, k)
+			const l = this.dst.local(0, r)
+			this.plain(op.SetLocal, 1, kind.None, l)
+			this.cast(t)
+			this.plain(op.Local, 0, r, l)
+			this.drop(1)
+			this.info[this.emit(op.Taken, k)] = r
+			return
 		}
-		const o: Opcode = if (p.kind(v) == kind.FixedArray) op.Array else op.Object
-		if (!open && (o == op.Array || this.ins.nominal(v) == decl.Class)) {
-			this.unused()
-			return this.plain(o, 1, v, v, 1, this.dst.list([0]))
+		this.unused()
+		if (dst < 0) {
+			return
 		}
-		const at = this.emit(op.Taken, k)
-		this.info[at] = p.list([r, v])
-		this.drop(1)
+		const fixed = p.kind(dst) == kind.FixedArray
+		const v = this.top().t
+		const made = !fixed && v != dst && this.tells(v, dst)
+		this.whole(dst)
+		if (!made) { // but one of dst itself is kept as it is
+			this.plain(if (fixed) op.Array else op.Object, 1, dst, dst, 1, this.dst.list([0]))
+		}
 	}
 
 	/// Whether the code copied may use the private members of class c: its own, or a test's.
@@ -2357,6 +2430,13 @@ class Copy {
 		}
 	}
 
+	/// The args a call of n leaves out of params ps, each defaulted or optional.
+	private omitted(ps: i32[], n: i32) throws CompileError {
+		for (const t of ps.slice(n, ps.length)) {
+			this.missing(t)
+		}
+	}
+
 	private missing(t: i32) throws CompileError {
 		this.plain(op.Missing, 0, t, t)
 	}
@@ -2389,7 +2469,8 @@ class Copy {
 
 	private emit(o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0): i32 throws CompileError {
 		if (o == op.CallMethod || o == op.Field || o == op.SetField || o == op.Cast || o == op.Is || o == op.Array
-			|| o == op.Object || o == op.New || o == op.Const || o == op.Throw || o == op.Catch) {
+			|| o == op.Object || o == op.New || o == op.Const || o == op.Throw || o == op.Catch || o == op.Whole
+			|| o == op.Taken) {
 			this.facts = true
 		}
 		this.dead.push(false)
