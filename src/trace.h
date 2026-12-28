@@ -200,7 +200,7 @@ static void trace_location(TraceFrame *frame, TraceRow row, bober_data paths, bo
     const char *path = bober_text(strings, trace_read(&entry, 4));
     if (!path || !name || !*name) return;
     frame->file = name;
-    frame->dir = path;
+    frame->dir = strcmp(path, ".") ? path : "";  // as src/backend/llvm.bob says of one relative
     frame->line = row.line;
     frame->column = row.column;
   }
