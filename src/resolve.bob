@@ -10,6 +10,7 @@ import { min } from "../std/math"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
+import * as number from "./bc/number"
 import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Decl, Program, pair } from "./bc/program"
@@ -867,6 +868,30 @@ function functional(p: Program, t: i32): bool {
 	}
 }
 
+/// Whether == of x and y, as unions, may meet two integers or two floats of different types, distinct ones aside, which
+/// it compares by value ([Binary operators]).
+function mixed(p: Program, x: Slot, y: Slot): bool {
+	if (p.kind(counted(p, x.t)) != kind.Union && p.kind(counted(p, y.t)) != kind.Union) {
+		return false // of one number type, which both are held as
+	}
+	const of = (s: Slot) => p.members(s.from).map(m => counted(p, m))
+	const [xs, ys] = [of(x), of(y)]
+	const meet = (f: (n: i32) => bool) => xs.some(m => f(m) && ys.some(n => f(n) && m != n))
+	return meet(kind.isInt) || meet(kind.isFloat)
+}
+
+/// t, a number literal's type as its base, as every back end holds a value of it, in a union too.
+function counted(p: Program, t: i32): i32 {
+	return if (p.kind(t) == kind.Union) p.union(p.members(t).map(m => counted(p, m)))
+		else if (p.kind(t) == kind.Literal && isNumber(p, p.a(t))) p.a(t) else t
+}
+
+/// Whether t is a number type, or a distinct type of one.
+function isNumber(p: Program, t: i32): bool {
+	const b = if (p.kind(t) == kind.Alias) p.baseOf(t) else t
+	return kind.isInt(b) || kind.isFloat(b)
+}
+
 /// What names a method of a class of builtin/ or a generic one taken as a value, the closure lower makes of it.
 export const boundSuffix = ".bound"
 
@@ -893,8 +918,8 @@ function literals(p: Program, t: i32): bool {
 }
 
 /// A value on the operand stack: its type, its value if known, and the index of the op that pushed it if a later op
-/// may leave that out, folding or fusing it, else -1.
-type Slot = { t: i32, v: Known | null, at: i32 }
+/// may leave that out, folding or fusing it, else -1, and the type it was last cast from, else its own.
+type Slot = { t: i32, v: Known | null, at: i32, from: i32 }
 
 /// A known store to a mutable boolean, at an op of dst, inside depth run-time loops.
 type Flag = { local: i32, at: i32, depth: i32, value: Known }
@@ -1223,15 +1248,14 @@ class Copy {
 						this.emit(op.Global, d)
 						this.emit(op.Drop)
 					}
-					this.known(new Known(this.untyped(d, t)))
+					this.constant(this.untyped(d), t)
 				} else if (o == op.Global) {
 					this.plain(o, 0, t, d)
 				} else {
 					this.plain(o, 1, kind.None, d)
 				}
 			case op.False, op.True, op.Null: this.known(new Known(new Op(o)))
-			case op.Int: this.known(new Known(new Op(o, this.type(a), b)))
-			case op.Float: this.known(new Known(float(p, this.type(a), b, s.c(i))))
+			case op.Int, op.Float: this.constant(new Op(o, kind.None, b, s.c(i)), this.type(a))
 			case op.Str: this.known(new Known(new Op(o, a)))
 			case op.Const:
 				p.walkConst(a, new HashMap[i32, bool](), id => ins.reach(p.consts[id].type))
@@ -1310,7 +1334,7 @@ class Copy {
 				if (p.kind(t) == kind.Literal && (literals(p, v) || p.members(v).includes(t))) {
 					// A literal is held as its base, so a test of one compares values.
 					this.known(ins.valueOf(t))
-					this.eq(op.Eq)
+					this.eq(op.Eq, true)
 				} else if (p.kind(v) != kind.Union && ![v, ...p.members(t)].some(m => ins.abstract(m))) {
 					// A value of one concrete type, a literal also of its base, is known to be a t or not, so that a
 					// branch it rules out, which may cast it to t, is dropped.
@@ -1364,29 +1388,38 @@ class Copy {
 				}
 			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr:
 				this.plain(o, 2, this.stack[this.stack.length - 2].t)
-			case op.Neg: this.plain(o, 1, this.top().t)
+			case op.Neg:
+				const x = this.top().v?.op
+				if (x == null || x.op != op.Int && x.op != op.Float || !kind.untyped(x.a)) {
+					this.plain(o, 1, this.top().t)
+				} else {
+					this.take()
+					this.known(new Known(this.negated(x)))
+				}
 			default: trap(`op ${o} is one resolve makes, not reads`)
 		}
 	}
 
-	/// The number of type t that untyped or numeral const d stands for: its initializer is a literal or such a const,
+	/// The number that untyped or numeral const d stands for, as if untyped: its initializer is a literal or such a const,
 	/// negated as many times as it says ([Numbers and constants]).
-	private untyped(d: i32, t: i32): Op throws CompileError | ParseError {
+	private untyped(d: i32): Op throws CompileError | ParseError {
 		const c = this.p.decls[d].code()!
 		this.ins.took(d)
-		const x = if (c.ops[0] == op.Global) this.untyped(c.a(0), t) else new Op(c.ops[0], t, c.b(0), c.c(0))
-		if (x.op != op.Int && x.op != op.Float) {
+		const int = c.ops[0] == op.Int
+		// a typed one's, as an i64 holds it
+		const n = if (int && !kind.untyped(c.a(0)) && held(this.p, c.a(0)) != kind.U64) this.p.ints[c.b(0)] else 0
+		let v = if (c.ops[0] == op.Global) this.untyped(c.a(0))
+			else if (n < 0) new Op(op.Int, kind.Int, this.p.int(-n), 1)
+			else new Op(c.ops[0], if (int) kind.Int else kind.Float, c.b(0), c.c(0))
+		if (v.op != op.Int && v.op != op.Float) {
 			throw bug("an untyped const that is not a literal")
 		}
-		let v = this.p.ints[x.b]
-		let written = x.c
 		let i = 1
 		while (c.ops[i] == op.Neg) {
-			v = if (x.op == op.Int) -v else bits(-fromBits[f64](v as u64)) as i64
-			written = if (written == 0) 0 else this.p.intern(negatedLiteral(this.p.strings[written]))
+			v = this.negated(v)
 			i++
 		}
-		return if (x.op == op.Int) new Op(x.op, t, this.p.int(v)) else float(this.p, t, this.p.int(v), written)
+		return v
 	}
 
 	/// Stores the value on top in local l: one known, if l is Readonly, also as what l holds, and only that if no op
@@ -1467,6 +1500,9 @@ class Copy {
 		if (lib && this.p.strings[this.p.decls[d].name] == "typeHash" && d == this.p.lang("typeHash")) {
 			this.known(new Known(new Op(op.Int, kind.U64, this.p.int(this.p.hash(args[0]) as i64))))
 			return
+		}
+		if (lib && d == this.p.lang("atMost")) {
+			return this.call(d, this.ins.env(d, args.map(t => counted(this.p, t))))
 		}
 		if (lib && d == this.p.lang("zero")) {
 			return this.zero(args[0])
@@ -1640,6 +1676,72 @@ class Copy {
 		}
 	}
 
+	/// Untyped number constant x, negated: an integer by its sign, c, as its size may need all of a u64.
+	private negated(x: Op): Op {
+		return if (x.op == op.Int) new Op(x.op, x.a, x.b, if (x.c == 1 || this.p.ints[x.b] == 0) 0 else 1)
+			else new Op(x.op, x.a, this.p.int(bits(-fromBits[f64](this.p.ints[x.b] as u64)) as i64),
+				if (x.c == 0) 0 else this.p.intern(negatedLiteral(this.p.strings[x.c])))
+	}
+
+	/// Pushes number constant c, untyped or lower's of a type that is now t, as a value of t: where t is a union, as a type
+	/// param's arg may be, as the member of the lowest rank (src/bc/number.bob), as taken in src/check.bob finds that of a
+	/// union written out, converted; where t has no number, as that arg may too, untyped, which what it is compared as
+	/// (operandType there) gives a type.
+	private constant(c: Op, t: i32) throws CompileError {
+		const p = this.p
+		const int = c.op == op.Int
+		const raw = new Op(c.op, if (int) kind.Int else kind.Float, c.b, c.c)
+		const v = if (int && c.c == 1) -p.ints[c.b] else p.ints[c.b]
+		if (kind.untyped(t)) {
+			return this.known(new Known(raw))
+		}
+		if (p.kind(t) != kind.Union) {
+			const b = held(p, counted(p, t))
+			if (!int && kind.isFloat(b)) {
+				return this.known(new Known(float(p, t, c.b, c.c)))
+			}
+			if (!int || !kind.isInt(b)) {
+				return this.known(new Known(raw))
+			}
+			const n = p.int(wrap(b, v))
+			// not of literal type t where of another value, to compare with one
+			return this.known(new Known(new Op(op.Int, if (p.kind(t) == kind.Literal && p.b(t) != n) b else t, n)))
+		}
+		const size: number.Integer | null = if (int) integer(c.c == 1, p.ints[c.b] as u64) else null
+		const ms = p.members(t)
+		const rs = ms.map(m => number.rank(this.numberOf(m), !int, size))
+		let at = 0
+		for (const i of 1 ... ms.length - 1) {
+			if (rs[i] < rs[at] || rs[i] == rs[at] && ms[i] < ms[at]) {
+				at = i
+			}
+		}
+		if (number.misses(rs[at])) {
+			throw bug("an integer constant that does not fit")
+		}
+		if (rs[at] == number.None) {
+			return this.known(new Known(raw))
+		}
+		const m = counted(p, ms[at])
+		this.known(new Known(if (int) new Op(op.Int, m, p.int(v)) else float(p, m, c.b, c.c)))
+		this.cast(counted(p, t))
+	}
+
+	/// Type m as a member of a union that a constant may be of, null for no number.
+	private numberOf(m: i32): number.Number | null {
+		const p = this.p
+		const l = p.kind(m) == kind.Literal
+		const t = if (l) p.a(m) else m
+		const b = held(p, t)
+		if (!isNumber(p, b)) {
+			return null
+		}
+		const v = if (l) p.ints[p.b(m)] else 0
+		const negative = l && v < 0 && b != kind.U64
+		return { float: kind.isFloat(b), bits: kind.width(b), signed: kind.isInt(b) && kind.isSigned(b),
+			distinct: b != t, value: if (l) integer(negative, (if (negative) -v else v) as u64) else null }
+	}
+
 	/// Converts the value on top of the stack to t; to a Rest, spreads it.
 	private cast(t: i32) throws CompileError {
 		if (this.p.kind(t) == kind.Rest) {
@@ -1653,9 +1755,9 @@ class Copy {
 		const c = v?.op
 		if (c != null && (c.op == op.Int || c.op == op.Float) && kind.untyped(c.a)) {
 			this.take()
-			const n = this.p.numberIn(t, if (c.op == op.Float) kind.Float else kind.Int)
-			this.known(new Known(if (c.op == op.Float) float(this.p, n, c.b, c.c) else new Op(c.op, n, c.b)))
-		} else if (c?.op == op.Int && c!.a == kind.I64 && this.p.kind(t) == kind.Literal && this.p.b(t) == c!.b) {
+			return this.constant(c, t)
+		}
+		if (c?.op == op.Int && c!.a == kind.I64 && this.p.kind(t) == kind.Literal && this.p.b(t) == c!.b) {
 			// Literal t's value, an i64 as reflection gives it, held as its base.
 			this.take()
 			this.known(this.ins.valueOf(t))
@@ -1676,8 +1778,10 @@ class Copy {
 			|| p.members(t).includes(m))
 		const to = if (spelled && !known && !this.literal(this.top())) kind.String else t
 		if (this.top().t != to) {
-			this.info[this.emit(op.Cast, to)] = this.pop().t
+			const from = this.pop().t
+			this.info[this.emit(op.Cast, to)] = from
 			this.push(to)
+			this.top().from = from
 		}
 	}
 
@@ -1701,17 +1805,21 @@ class Copy {
 		}
 	}
 
-	/// An Eq or Ne of the two values on top: of functions, or what holds them, a call of builtin/'s same; of two
-	/// string literals a Same, as equal ones are one value ([Literal types]).
-	private eq(o: Opcode) throws CompileError {
+	/// An Eq or Ne of the two values on top: of functions, or what holds them, or a union of several number types, but
+	/// where exact, as an Is tests, a call of builtin/'s same; of two string literals a Same, as equal ones are one value
+	/// ([Literal types]).
+	private eq(o: Opcode, exact = false) throws CompileError {
 		const p = this.p
-		const [x, y] = [this.stack[this.stack.length - 2].t, this.top().t]
-		if (x != kind.Null && y != kind.Null && (functional(p, x) || functional(p, y))) {
-			if (!p.compares) {
+		const [a, b] = [this.stack[this.stack.length - 2], this.top()]
+		const [x, y] = [a.t, b.t]
+		const fs = functional(p, x) || functional(p, y)
+		if (x != kind.Null && y != kind.Null && (fs || !exact && mixed(p, a, b))) {
+			if (fs && !p.compares) {
 				p.compares = true
 				throw this.ins.error("functions compared")
 			}
-			this.call(p.lang("same"), p.list([if (p.kind(y) == kind.Union) y else x]))
+			const t = if (p.kind(y) == kind.Union) y else x
+			this.call(p.lang("same"), p.list([counted(p, t)]))
 			if (o == op.Ne) {
 				this.plain(op.Not, 1, kind.Bool)
 			}
@@ -1961,7 +2069,7 @@ class Copy {
 		return this.dst.add(o, a, b, c)
 	}
 
-	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at }) }
+	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at, from: t }) }
 
 	/// Pushes a known value: a Type as Type, a constant by its op, kept unless a fold takes it, a record or array as t.
 	private known(v: Known, t: i32 = kind.None) throws CompileError {
@@ -2031,6 +2139,8 @@ function float(p: Program, t: i32, b: i32, written: i32): Op {
 	return new Op(op.Float, t, b, if (kind.untyped(t)) written else 0)
 }
 
+function integer(negative: bool, size: u64): number.Integer { return { negative, size } }
+
 /// Float literal s, as written, negated.
 function negatedLiteral(s: string): string {
 	return if (s[0] == minus) s.slice(1, s.length) else "-" + s
@@ -2055,7 +2165,7 @@ function equal(p: Program, a: Known, b: Known): bool {
 		return a == b || x == null && y == null && a.t >= 0 && a.t == b.t
 	}
 	return x.op == y.op && switch (x.op) {
-		case op.Int: x.b == y.b
+		case op.Int: x.b == y.b && x.c == y.c // untyped ones by their signs
 		case op.Float: fromBits[f64](p.ints[x.b] as u64) == fromBits[f64](p.ints[y.b] as u64)
 		default: x.a == y.a
 	}

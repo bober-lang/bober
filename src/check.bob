@@ -14,6 +14,7 @@ import { codePoint, quoted, split, trim, unquoted } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
+import * as number from "./bc/number"
 import { Program } from "./bc/program"
 import { bind, located } from "./c/bind"
 import * as dts from "./dts"
@@ -26,9 +27,9 @@ import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, Package, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
-	UntypedFloat, UntypedInt, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf, iterOf,
-	magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, readonlyOf, setOf, small,
-	spells } from "./type"
+	UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf,
+	iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
+	ranks, readonlyOf, setOf, small, spells } from "./type"
 import { idOf } from "../std/hash"
 
 /// The exports of preludeModules that every module sees without importing them.
@@ -2990,7 +2991,7 @@ class Checker {
 			this.byteLiterals(f.returns)
 			t = f.returns[0]?.type ?? Null
 			for (const value of f.returns) {
-				t = this.joined(t, value?.type ?? Null, null, n.t.loc)
+				t = this.joined(t, value?.type ?? Null, n.t.loc)
 			}
 		}
 		return t
@@ -3891,15 +3892,17 @@ class Checker {
 	///
 	/// ## switch
 	///
-	/// The subject is evaluated once. A label is a constant, equal to the subject with `==`, or an inclusive range
-	/// `lo ... hi` of integer constants, or a type, matching a union, object or interface subject as `instanceof` does
-	/// and narrowing it alike ([Binary operators]), or equal to a `Type` subject. A label `[…]` or `{…}` is a type if a
-	/// part of it is one and none is a value, `null` and literals being either. The body of the first matching case
-	/// runs, else `default`'s if present; without one, labels naming each member of the subject's type, as a type it is
-	/// an instance of, a literal ([Literal types]) or a range holding it, and a bool as `true` and `false`, leave no
-	/// way past the switch. A `switch` statement without a `default` that has no case for some member of a union, or for
-	/// `true` or `false`, gets a warning; `default: {}` says that the rest need nothing. Cases do not fall through, each
-	/// has at least one statement, and `break` is not allowed inside a case, even within a loop; `continue` is.
+	/// The subject is evaluated once. A label is a constant, equal to the subject with `==`, or an inclusive range `lo
+	/// ... hi` of integer constants of one type, untyped ones of the other's where that is a distinct type, each
+	/// comparing with the subject by value, as with `==`, or a type, matching a union, object or interface subject as
+	/// `instanceof` does and narrowing it alike ([Binary operators]), or equal to a `Type` subject. A label `[…]` or
+	/// `{…}` is a type if a part of it is one and none is a value, `null` and literals being either. The body of the
+	/// first matching case runs, else `default`'s if present; without one, labels naming each member of the subject's
+	/// type, as a type it is an instance of, a literal ([Literal types]) or a range holding it, and a bool as `true`
+	/// and `false`, leave no way past the switch. A `switch` statement without a `default` that has no case for some
+	/// member of a union, or for `true` or `false`, gets a warning; `default: {}` says that the rest need nothing.
+	/// Cases do not fall through, each has at least one statement, and `break` is not allowed inside a case, even
+	/// within a loop; `continue` is.
 	///
 	/// ```
 	/// switch (c) {
@@ -3931,17 +3934,16 @@ class Checker {
 			const labels = c.parts!.slice(0, c.parts!.length - 1)
 			const types: Type[] = []
 			for (const l of if (subject == null) [] else labels) {
-				this.apart(() => this.label(l, subject!, types))
+				this.apart(() => this.label(l, subject!, types, named))
 				if (isTok(l, "true") || isTok(l, "false")) {
 					named.push(Type.literal(this.text(l.t), Bool))
 				} else if (l.kind == "binary" && l.t.kind == "...") {
 					named.push(...this.between(l, subject!))
 				}
 			}
-			named.push(...types)
 			const mark = this.undo.length
 			if (b != null && types.length > 0 && types.length == labels.length) {
-				this.narrow([new Narrowing(b, Type.union(types.map(t => tested(subject!, t))))])
+				this.narrow([new Narrowing(b, Type.union(types))])
 			}
 			const kt = if (k == null || labels.length == 0) null else this.byKind(k.type!, labels)
 			if (kt != null) {
@@ -4114,21 +4116,33 @@ class Checker {
 		}
 	}
 
-	/// The integer literal types of t that range p of constants holds.
+	/// The integer literal types of t that range p of constants holds, which are of its bounds' distinct type, if any.
 	private between(p: Node, t: Type): Type[] {
 		const lo = this.constant(p.parts![0])
 		const hi = this.constant(p.parts![1])
 		return if (lo == null || hi == null) noTypes
-			else t.alternatives().filter(m =>
-				m.kind == "literal" && m.base!.isInt() && !less(m.text, lo) && !less(hi, m.text))
+			else t.alternatives().filter(m => m.kind == "literal" && m.base!.isInt()
+				&& p.parts!.every(q => q.type != null && bases(q.type).alias == m.base!.alias)
+				&& !less(m.text, lo)
+				&& !less(hi, m.text))
 	}
 
-	/// Checks a case label against the subject's type, adding to types the type it names, if it is one, or what the
-	/// subject is where equal to it, if that is a literal or null.
-	private label(p: Node, subject: Type, types: Type[]) {
+	/// Checks a case label against the subject's type, adding to types what the subject is where it matches, if that is
+	/// known, a type of an instance of the one it names, and to named the types of which it leaves no other value.
+	private label(p: Node, subject: Type, types: Type[], named: Type[]) {
 		if (p.kind == "binary" && p.t.kind == "...") {
-			for (const q of p.parts!) {
-				this.fit(this.expr(q, subject), subject, q)
+			const bounds = p.parts!
+			const ts = bounds.map(q => bases(this.expr(q, subject)))
+			// a constant beside a bound of a distinct type is of that, as each compares with no other
+			const own = ts.find(t => t.alias != null)
+			for (const i of 0 ... 1) {
+				if (own != null && ts[i].isUntyped()) {
+					this.convert(bounds[i], own)
+				}
+				this.equals(bounds[i], subject)
+			}
+			if (own != null && ts.some(t => !t.isUntyped() && t.alias != own.alias)) {
+				throw this.error(p.t.loc, `a range needs two bounds of one type, got ${phrase(ts[0])} and ${phrase(ts[1])}`)
 			}
 			return
 		}
@@ -4139,21 +4153,36 @@ class Checker {
 			if (other && !this.narrows(subject, t)) {
 				throw this.error(start(p), `\`${show(subject)}\` is never \`${show(t)}\``)
 			} else if (other) {
-				types.push(t)
+				types.push(tested(subject, t))
+				named.push(t)
 			}
 		} else {
-			const v = this.expr(p, subject)
-			const j = v.join(subject)
-			if (j == null) {
-				throw this.error(start(p), `expected ${show(subject)}, got ${show(v)}`)
-			}
-			this.representable(p, bases(subject))
-			const t = this.equalled(p, subject)
+			this.expr(p, subject)
+			const t = this.equals(p, subject)
 			if (t != null) {
 				types.push(t)
+				named.push(...decided(t))
 			}
-			this.convert(p, if (j.isLoose()) j.widen(false) else j) // as in compare
 		}
+	}
+
+	/// Checks that the subject compares with p, a case label's value or a range label's bound, as in compare, and returns
+	/// what the subject is where equal to it (equalled).
+	private equals(p: Node, subject: Type): Type | null {
+		const j = compared(p.type!, subject)
+		if (j == null) {
+			throw this.error(start(p), mismatch(subject, p.type!))
+		}
+		this.representable(p, bases(subject))
+		const t = this.equalled(p, subject)
+		this.against(p, subject, j)
+		return t
+	}
+
+	/// Converts operand p of a comparison with a value of type t, as the type they compare as (compared): a constant beside
+	/// a value of a type param, or a union with one, to the number its arg holds, not one of the others in its type set.
+	private against(p: Node, t: Type, as_: Type) {
+		this.convert(p, if (open(t) && numeral(p) != null) t else if (as_.isLoose()) as_.widen(false) else as_)
 	}
 
 	/// How case label p reads: as a type, a value, or either, as null and literals do, which are of the kind of what
@@ -4703,12 +4732,12 @@ class Checker {
 				if (want == null && (yes.type?.base == String || no.type?.base == String)) {
 					this.byteLiterals([yes, no])
 				}
-				const t = this.joined(yes.type!, no.type!, want, p.t.loc)
+				const t = this.shared([yes, no], [yes.type!, no.type!], want, [p.t.loc, p.t.loc])
 				this.convert(p.parts![1], t)
 				this.convert(p.parts![2], t)
 				return t
 			case "switchExpr":
-				const values: (Node | null)[] = []
+				const values: Node[] = []
 				const called = this.called
 				const { all } = this.cases(p, (v: Node, at: Tok) => {
 					this.expr(v, want)
@@ -4722,14 +4751,11 @@ class Checker {
 					this.report(p.t.loc, "a `switch` expression needs a `default` or a case for every value")
 				}
 				if (want == null) {
-					this.byteLiterals(values)
+					this.byteLiterals([...values])
 				}
-				let t = values[0]!.type!
-				for (const index of 1 ... values.length - 1) {
-					t = this.joined(t, values[index]!.type!, want, p.parts![index + 1].t.loc)
-				}
+				const t = this.shared(values, values.map(v => v.type!), want, p.parts!.slice(1, p.parts!.length).map(c => c.t.loc))
 				for (const value of values) {
-					this.convert(value!, t)
+					this.convert(value, t)
 				}
 				return t
 			case "template":
@@ -4763,14 +4789,17 @@ class Checker {
 	/// ```
 	///
 	/// An `if` expression stands only where an Expr begins, so inside an operand it needs parentheses; its branches
-	/// shall not begin with `{`, and the `else` branch extends as far as possible. Its type is the join of the
-	/// branches. A `switch` expression evaluates the subject once, then the body of the first case with a matching
-	/// label; its cases, labelled as in [switch], shall cover every value of the subject's type, or have a `default`.
+	/// shall not begin with `{`, and the `else` branch extends as far as possible. Its type is the one its context
+	/// requires if each branch fits it as a value given there alone does, else the join of the branches. A `switch`
+	/// expression, whose type is alike of its cases, evaluates the subject once, then the body of the first case with a
+	/// matching label; its cases, labelled as in [switch], shall cover every value of the subject's type, or have a
+	/// `default`.
 	///
 	/// ```
 	/// const a = if (x > 0) x else -x
 	/// const b: i32 = 1 + (if (c) 2 else 3)
 	/// const d: i32 = if (c) 1 else 2 + 3     // 1 or 5
+	/// const e: 1 | 2 = if (c) 1 else 2
 	/// const g = switch (n) { case 90 ... 100: "A"; case 80 ... 89, 79: "B"; default: "F" }
 	/// const k = switch (n) { case 0: "none"; case 1 ... 9: "few"; default: "many" }
 	/// if (c) 1                       // error: `else` required
@@ -5138,7 +5167,8 @@ class Checker {
 	/// number types is none. Integer results wrap. Floats follow IEEE 754 with round-to-nearest. `==` and `!=` take
 	/// operands that join ([Assignability]), a type set's parameter as the union of its set, and compare values, string
 	/// code units, reference identity (in an assert, by value: [Tests and assertions]), or a union's tag and then its
-	/// value; two `Type`s are equal when they are one type, and equal types are one
+	/// value, but two integers, or two floats, that a union holds by value whatever their tags, as where one widens to the
+	/// other, unless of a distinct type; two `Type`s are equal when they are one type, and equal types are one
 	/// reference. Two functions are equal, which a compiler shall warn of, when they are one function, of the same type
 	/// args, and the values they capture, or the one a method is of, are equal as in an assert; what `spawn` gives is
 	/// equal only to itself. `< > <= >=` take numbers or strings.
@@ -5169,6 +5199,7 @@ class Checker {
 	/// const add = (n: i32) => (x: i32) => x + n
 	/// add(1) == add(1)                 // true, with a warning
 	/// let u: i32 | i64 = 7; u + 1      // error: not of one type
+	/// u == 7   7 == u                  // true, whether u holds an i32 or an i64
 	/// let w: string = "else"; w instanceof "if" | "else"   // true, w then "if" | "else"
 	/// ```
 	private binary(n: Node, want: Type | null): Type {
@@ -5185,7 +5216,7 @@ class Checker {
 			case "??":
 				const l = this.expr(a, if (want == null) null else want.nullable())
 				const r = this.expr(b, want ?? l.nonNull())
-				const t = this.joined(if (l.hasNull()) l.nonNull() else this.never(l, n.t), r, want, n.t.loc)
+				const t = this.shared([a, b], [if (l.hasNull()) l.nonNull() else this.never(l, n.t), r], want, [n.t.loc, n.t.loc])
 				this.convert(a, t.nullable())
 				this.convert(b, t)
 				return t
@@ -5249,9 +5280,7 @@ class Checker {
 	private common(l: Type, r: Type, want: Type | null, at: Tok): Type {
 		if (l.isUntyped() && r.isUntyped() && l.kind == r.kind) {
 			if (want == null) {
-				const which = if (at.kind == "<<" || at.kind == ">>") "the first" else "one"
-				throw this.error(at.loc, `\`${at.kind}\` of constants has no type here; cast ${which}, e.g. \`(${
-					if (l == UntypedInt) "1 as i32" else "1.0 as f64"})\``)
+				throw this.untyped(l, at)
 			} else if (!l.fits(want)) {
 				throw this.error(at.loc, mismatch(want, l))
 			}
@@ -5264,6 +5293,13 @@ class Checker {
 			return l
 		}
 		throw this.error(at.loc, `cannot mix ${phrase(l)} and ${phrase(r)}; cast one of them with \`as\``)
+	}
+
+	/// The error of operator at on untyped constants of type t where nothing gives them one.
+	private untyped(t: Type, at: Tok): Failed {
+		const which = if (at.kind == "<<" || at.kind == ">>") "the first" else "one"
+		return this.error(at.loc, `\`${at.kind}\` of constants has no type here; cast ${which}, e.g. \`(${
+			if (t == UntypedInt) "1 as i32" else "1.0 as f64"})\``)
 	}
 
 	/// Checks a comparison or chain of them, and returns the type of its last operand.
@@ -5296,25 +5332,18 @@ class Checker {
 						"equality")
 				}
 			}
-			if (!l.isNumber() || !r.isNumber()) {
-				// as the type they join to, untyped constants in neither's context taking their own types
-				// ([Numbers and constants])
-				const t = if (j.isLoose()) j.widen(false) else j
-				this.convert(if (n.kind == "chain") a.parts![1] else a, t)
-				this.convert(b, t)
-			}
+			// as the type they join to, untyped constants in neither's context taking their own types
+			// ([Numbers and constants])
+			this.against(if (n.kind == "chain") a.parts![1] else a, r, j)
+			this.against(b, l, j)
 		} else if (!l.isNumber() || !r.isNumber()) {
 			if ((!l.isString() || !r.isString()) && (l != r || !l.isOrdered()) || compared(l, r) == null) {
 				throw this.error(n.t.loc,
 					`\`${op}\` needs two numbers or two strings, got ${phrase(l)} and ${phrase(r)}`)
 			}
-			return r
-		}
-		if (l.isNumber() && r.isNumber()) {
-			if (op != "==" && op != "!=") {
-				this.single(l, n.t)
-				this.single(r, n.t)
-			}
+		} else {
+			this.single(l, n.t)
+			this.single(r, n.t)
 			const t = if (l.isUntyped() && r.isUntyped() && l.kind == r.kind) l.widen(false)
 				else this.common(bases(l), bases(r), null, n.t)
 			this.convert(if (n.kind == "chain") a.parts![1] else a, t)
@@ -5399,7 +5428,7 @@ class Checker {
 				if (v == null) {
 					return null
 				}
-				const no = Type.union(t!.alternatives().filter(m => m != v))
+				const no = Type.union(t!.alternatives().filter(m => !decided(v).includes(m)))
 				return new Facts([new Narrowing(b!, v)], [new Narrowing(b!, no)])
 			}
 			const e = at(p.parts![0], p.parts![1]) ?? at(p.parts![1], p.parts![0]) ?? new Facts([], [])
@@ -5438,12 +5467,14 @@ class Checker {
 		const ls = labels.map(unparen)
 		const plain = (l: Node) => isTok(l, "string") || isTok(l, "true") || isTok(l, "false")
 		return if (ls.every(l => plain(l) || this.constant(l) != null)) this.having(p, k => ls.map(l => {
-			// an integer as k's integer type has it
-			const int = bases(k).alternatives().find(m => m.isInt()) ?? I32
 			const c = this.constant(l)
-			return if (c != null) Type.literal(c, int)
-				else Type.literal(this.text(l.t), if (isTok(l, "string")) String else Bool)
-		})) else null
+			if (c == null) {
+				return Type.literal(this.text(l.t), if (isTok(l, "string")) String else Bool)
+			}
+			const u = bases(l.type ?? I32)
+			return if (u.kind == "float") Type.union(floatsIn(k))
+				else valued(c, u, k) ?? Empty
+		}).filter(t => t != Empty)) else null
 	}
 
 	/// What x.k being one of the literals vs gives for k's type narrows x, a path to a union, to ([Narrowing]): the
@@ -5459,10 +5490,10 @@ class Checker {
 		for (const m of t.types ?? noTypes) {
 			const k = m.member(this.text(p.parts![1].t))
 			const ls = if (k == null) [] else vs(k)
-			if (k == null || ls.some(v => v.fits(k))) {
+			if (k == null || ls.some(v => mayBe(k, v))) {
 				yes.push(m)
 			}
-			if (k == null || !k.fits(Type.union(ls))) {
+			if (k == null || !k.fits(Type.union(decided(Type.union(ls))))) {
 				no.push(m)
 			}
 		}
@@ -6330,8 +6361,8 @@ class Checker {
 			} else if (tuple) {
 				ts.push(based(t))
 			} else {
-				elem = if (elem == null || t == elem || t.fitsStrictly(elem)) elem ?? t
-					else this.joined(elem, t, null, start(e))
+				elem = if (elem == null || t == elem) t
+					else this.joined(elem, t, start(e))
 			}
 		}
 		if (sized) {
@@ -6821,7 +6852,7 @@ class Checker {
 		if (v == null) {
 			return this.typeExpr(p)
 		}
-		p.type = valued(Type.literal(v, I32), param)
+		p.type = valuedIn(Type.literal(v, I32), param)
 		return p.type
 	}
 
@@ -7196,7 +7227,7 @@ class Checker {
 		}
 		// A function inferred for a type set's param is the one member it fits, which the arg converts to.
 		const ms = if (inferred && a.kind == "function") (setOf(c)?.alternatives() ?? []).filter(m => a.fits(m)) else []
-		const v = if (ms.length == 1) ms[0] else valued(a, p)
+		const v = if (ms.length == 1) ms[0] else valuedIn(a, p)
 		if (v.kind == "literal" && isLength(p) && small(v.text) == null && v.fits(c)) {
 			throw this.error(at, `\`${v.text}\` is not a valid array length`)
 		}
@@ -7228,6 +7259,16 @@ class Checker {
 				&& this.isType(p.parts![0])
 	}
 
+	/// The type p, of type v, has where a value of want is taken: want itself for an untyped integer constant that one of
+	/// its types takes by its value, whatever the args of type params are, null for one that none does, else v.
+	private valueIn(p: Node, v: Type, want: Type): Type | null {
+		const c = if (v == UntypedInt && ["union", "param", "literal"].includes(want.kind)) this.constant(p) else null
+		return if (c == null) v
+			else if (lowest(ranks(v, want, c, true), r => !number.takes(r)
+				&& (want.kind == "literal" || !number.misses(r)))) null
+			else want // which holds tells of one too great
+	}
+
 	/// Reports v not fitting want, or an integer constant not representable in it; an untyped one takes the literal type
 	/// of its value in want, if any.
 	private fit(v: Type, wanted: Type, at: Node) {
@@ -7235,11 +7276,8 @@ class Checker {
 		if (want.kind == "interface" && want.staticOnly()) {
 			throw this.error(start(at), `no value can be of type \`${show(want)}\`, which has only static members`)
 		}
-		const c = if (v == UntypedInt) this.constant(at) else null
-		const l = want.alternatives().find(m => m.kind == "literal" && m.text == c && v.fits(m.base!))
-		if (l != null) {
-			this.convert(at, l)
-		} else if (!this.fits(v, want, start(at))) {
+		const held = this.valueIn(at, v, want)
+		if (held == null || !this.fits(held, want, start(at))) {
 			if (failed(want)) {
 				return
 			}
@@ -7271,15 +7309,18 @@ class Checker {
 		}
 	}
 
-	/// What x, of type t, is where equal to p: null, p's literal type ([Literal types]), or the literal of p's value
-	/// where p is an integer constant, in the member of t it takes, or a string literal checked as a string (atom); a
-	/// literal only if it, or its base, is one of t's.
+	/// What x, of type t, is where equal to p: null, p's literal type ([Literal types]), or where p is an integer
+	/// constant or of an integer's literal type, the literals of its value in each integer member of t it may be equal in
+	/// (valued), or a string literal checked as a string (atom); a literal only if it, or its base, is one of t's.
 	private equalled(p: Node, t: Type): Type | null {
 		const q = unparen(p)
-		const c = if (p.type!.kind == "int") this.constant(p) else null
-		const b = if (c == null) null else bases(taken(p.type!, t))
-		const l = if (b?.kind == "int") Type.literal(c!, b!)
-			else if (p.type == String && isTok(q, "string")) Type.literal(this.text(q.t), String)
+		const c = if (p.type!.kind == "int" || numeral(p) == UntypedInt) this.constant(p)
+			else if (p.type!.kind == "literal" && p.type!.base!.kind == "int") p.type!.text
+			else null
+		if (c != null) {
+			return valued(c, bases(if (p.type!.isUntyped()) taken(p.type!, t, c) else p.type!), t)
+		}
+		const l = if (p.type == String && isTok(q, "string")) Type.literal(this.text(q.t), String)
 			else p.type!
 		const ms = t.alternatives()
 		return if (l == Null
@@ -7298,7 +7339,10 @@ class Checker {
 		if (p.kind == "unary" && p.t.kind == "...") {
 			return this.convert(p.parts![0], Type.array(t)) // an array spread's elements convert to t
 		}
-		const m = taken(u, t)
+		const m = taken(u, t, if (u.isUntyped()) this.constant(p) else null)
+		if (m.kind == "union" && u.isUntyped() && ["binary", "unary"].includes(p.kind) && p.t.kind != "??" && numeral(p) == null) {
+			throw this.untyped(u, p.t) // of one type for one arg of a type param, another for another
+		}
 		// An object literal keeps an object of its own members, in its order, of t's types where t has them, converting
 		// to t as typed values do.
 		const literal = p.kind == "object" && u.kind == "object"
@@ -7339,7 +7383,9 @@ class Checker {
 	private representable(p: Node, t: Type) {
 		const v = this.constant(p)
 		if (v != null && !holds(t, v)) {
-			throw this.error(start(p), `\`${v}\` does not fit in \`${show(t)}\``)
+			// of a union's members those it is refused for: a distinct one is not what it would be of beside another
+			const ms = t.alternatives().filter(m => bases(m).alias == null)
+			throw this.error(start(p), `\`${v}\` does not fit in \`${show(if (ms.length > 0) Type.union(ms) else t)}\``)
 		}
 	}
 
@@ -7386,9 +7432,30 @@ class Checker {
 		return if (t?.isUntyped() == true) null else t
 	}
 
-	/// want if a and b both fit it, else their join.
-	private joined(a: Type, b: Type, want: Type | null, at: Loc): Type {
-		const t = if (want != null && a.fits(want) && b.fits(want)) want else a.join(b)
+	/// What values ps, of types ts, one of which the program takes, are together: want if each fits it, an integer
+	/// constant by its value, else what they join to.
+	private shared(ps: Node[], ts: Type[], want: Type | null, ats: Loc[]): Type {
+		let fit = want != null
+		for (const i of 0 ... ps.length - 1) {
+			fit = fit && (this.valueIn(ps[i], ts[i], want!)?.fits(want!) ?? false)
+		}
+		if (fit && want != null) {
+			for (const i of 0 ... ts.length - 1) {
+				this.fits(ts[i], want, ats[i]) // it does, which warns where only without its errors
+				this.keepsType(ts[i], want, ats[i])
+			}
+			return want
+		}
+		let t = ts[0]
+		for (const i of 1 ... ts.length - 1) {
+			t = this.joined(t, ts[i], ats[i])
+		}
+		return t
+	}
+
+	/// What a and b join to.
+	private joined(a: Type, b: Type, at: Loc): Type {
+		const t = a.join(b)
 		if (t == null) {
 			throw this.error(at, `${phrase(a)} and ${phrase(b)} have no common type`)
 		}
@@ -7769,7 +7836,7 @@ function valueType(t: Type): Type | null {
 function isValue(t: Type): bool { return t.kind == "int" || t.kind == "string" }
 
 /// Integer literal type a as its value's in the type of type param p's value, where that holds it.
-function valued(a: Type, p: Type | null): Type {
+function valuedIn(a: Type, p: Type | null): Type {
 	const b = if (p == null) null else valueType(p)
 	return if (b != null && b.kind == "int" && a.kind == "literal" && a.base!.kind == "int" && holds(b, a.text)) Type.literal(a.text, b)
 		else a
@@ -7897,28 +7964,74 @@ export function functional(t: Type): bool {
 }
 
 /// The type a and b compare as ([Binary operators]): their join, else that of a type set param's union in place of the
-/// param; null if they do not compare.
-export function compared(a: Type, b: Type): Type | null { return a.join(b) ?? opened(a).join(opened(b)) }
+/// param; null if they do not compare. Of two that each fit the other, the one of fewer number types, as numbers are
+/// equal by value: an `i32` and an `i32 | u8` compare as `i32`.
+export function compared(a: Type, b: Type): Type | null {
+	const both = a.either(b)
+	const j = if (both != null) both[0] else a.join(b)
+	const set = (t: Type) => Type.union(t.alternatives().map(opened))
+	const o = if (j == null) set(a).join(set(b)) else null
+	// with the param itself, as its arg may be of a type that only fits the set's
+	return if (o == null) j else Type.union([a, b, o.widen(false)].filter(t => !t.isLoose()))
+}
+
+/// The members of v, what a value equal to a constant is, that no other value is of, so that one not equal to it is of
+/// none of them: null and literals, but not a distinct type's beside a type param, whose arg may be what the constant is
+/// of instead.
+function decided(v: Type): Type[] {
+	const ms = v.alternatives()
+	return ms.filter(m => m == Null || m.kind == "literal" && (bases(m).alias == null || ms.every(p => p.kind != "param")))
+}
+
+/// Whether a value of t may be literal type v, or one of a union v, as v or a type param's arg.
+function mayBe(t: Type, v: Type): bool {
+	return t.alternatives().some(m => {
+		const a = argOf(m)
+		return a == null || v.alternatives().some(l => l.fits(m) || l.fits(a))
+	})
+}
+
+/// The float types a value of t may be of, or one of a type param's arg.
+function floatsIn(t: Type): Type[] {
+	const fs: Type[] = []
+	for (const m of t.alternatives()) {
+		fs.push(...numbers(argOf(m) ?? Type.union(basics)).filter(n => n.kind == "float"))
+	}
+	return fs
+}
+
+/// What a value of t equal to integer constant v of type u is ([Binary operators]): the literals of v in t's integer
+/// types and t's type params that may hold v; where u is not known until those params are (taken), also the distinct
+/// types it may then be, not as literals, which would come first where another constant is compared
+/// (src/bc/number.bob); where u is a distinct type, its literal of v alone; null if t has none.
+function valued(v: string, u: Type, t: Type): Type | null {
+	if (u.alias != null) {
+		const l = Type.literal(v, u)
+		return if (t.alternatives().some(m => m == l || m == u)) l else null
+	}
+	const rs = ranks(UntypedInt, t, v)
+	const equal = (r: i32) => number.takes(r) && (r < number.Distinct || open(u) && lowest(rs, n => n == r))
+	const ms = t.alternatives()
+	const ls: Type[] = []
+	for (const i of 0 ... ms.length - 1) {
+		if (rs[i].some(equal)) {
+			ls.push(if (ms[i].kind == "int" && ms[i].alias == null) Type.literal(v, ms[i]) else ms[i])
+		}
+	}
+	return if (ls.length == 0) null else Type.union(ls)
+}
 
 /// t with each of params in it replaced by the arg at its index.
 function substitute(t: Type, params: Type[], args: Type[]): Type {
 	return t.in({ ...new Type("class"), params: params }, args)
 }
 
-/// Whether t, or one of its int members, holds integer constant v; true of other types.
+/// Whether t holds integer constant v, a union in the member a constant is of, whatever the args of type params are;
+/// true of a type of no integers.
 export function holds(t: Type, v: string): bool {
-	if (t.kind == "param") {
-		return t.each(m => holds(m, v))
-	}
-	if (t.kind == "union") {
-		return (t.types ?? noTypes).some(m => m.kind == "int" && holds(m, v))
-	}
-	if (t.kind != "int" || t.n == 0) {
-		return true
-	}
-	const m = magnitude(v)
-	const w = if (t.signed) t.n - 1 else t.n
-	return m != null && (if (v[0] == minus) t.signed && m <= (1 as u64) << w else w == 64 || m < (1 as u64) << w)
+	return if (t.kind == "union" || t.kind == "param") !lowest(ranks(UntypedInt, t, v), number.misses)
+		else t.kind != "int" || t.n == 0
+			|| !number.misses(ranks(UntypedInt, t, v)[0][0])
 }
 
 /// Whether s is one code point that integer type t holds, below 0x80 for 8 bits ([Casts]).
@@ -8140,17 +8253,29 @@ export function stop(p: Node): i32 {
 	return end
 }
 
-/// The type a value of u with untyped constants in it takes converting to t ([Numbers and constants]): a number the
-/// member of a union t it takes by default, else the first it fits; of never, which has no members, never.
-function taken(u: Type, t: Type): Type {
-	const ms = if (u.kind == "union") [t] else t.alternatives() // a union, as `if (c) 1 else null`, takes all of t
-	let c = ms.at(0) ?? t
-	for (const m of ms) {
-		if (m == u.widen(false) || !u.fits(bases(c)) && u.fits(bases(m))) {
-			c = m
+/// The type a value of u with untyped constants in it takes converting to t ([Numbers and constants]): of a union t, the
+/// type it is by default, else the first it fits; an untyped number, of value v if it is a known integer, the member of
+/// the lowest rank (src/bc/number.bob), whatever the order of t's members is, or its base where it is a literal type of
+/// another value; t itself where only a type param's arg tells which that is.
+function taken(u: Type, t: Type, v: string | null = null): Type {
+	const ms = t.alternatives()
+	if (u.kind == "union" || t.kind != "union") {
+		return t // a union, as `if (c) 1 else null`, takes all of t
+	}
+	if (!u.isUntyped()) {
+		const usual = u.widen(false)
+		return ms.find(m => m == usual) ?? ms.find(m => u.fits(bases(m))) ?? ms.at(0) ?? t
+	}
+	const rs = ranks(u, t, v)
+	let first: Type | null = null
+	for (const i of 0 ... ms.length - 1) {
+		const m = ms[i]
+		const always = rs[i].every(r => rs.every(ys => ys.every(y => r <= y)))
+		if (rs.length == 1 || always && (first == null || bases(m).id < bases(first).id)) {
+			first = m
 		}
 	}
-	return c
+	return if (first == null) t else if (first.kind == "literal" && first.text != v) bases(first) else first
 }
 
 /// What an operand of an operation wanted as want is wanted as: not null, nor a choice of types, which no operation's is.
@@ -8249,6 +8374,28 @@ function isConstField(m: Node): bool {
 	const v = if (i != null && i.kind == "binary" && i.t.kind == "as") i.parts![0] else i
 	return has(m, "static") && has(m, "readonly") && v != null && isConstant(v)
 }
+
+/// The untyped constant's type that number p, a literal or a const of one, possibly negated, had before it was
+/// converted ([Numbers and constants]); null where p is none.
+export function numeral(p: Node): Type | null {
+	if (p.kind == "paren" || p.kind == "unary" && p.t.kind == "-") {
+		return numeral(p.parts![0])
+	}
+	const r = p.ref
+	const t = if (isTok(p, "int")) UntypedInt
+		else if (isTok(p, "float")) UntypedFloat
+		else if (p.kind == "member") p.parts![1].type // which stays as declared
+		else if (r instanceof Binding) r.type
+		else null
+	return if (t?.isUntyped() == true) t else null
+}
+
+/// The type operand p of a comparison, checked, goes by in compared: a constant that is of a type param's type, or a
+/// union with one, as the other operand is, its own untyped one.
+export function operandType(p: Node): Type { return if (open(p.type!)) numeral(p) ?? p.type! else p.type! }
+
+/// Whether t is a type param or a union with one, so that a type arg may tell which member a constant is of.
+export function open(t: Type): bool { return t.alternatives().some(m => m.kind == "param") }
 
 /// Whether p is a constant, so that an untyped one initializes an untyped const ([Numbers and constants]).
 function isConstant(p: Node): bool {

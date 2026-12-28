@@ -21,16 +21,17 @@ import * as op from "./bc/op"
 import { Opcode } from "./bc/op"
 import { Code, Program, TypeParam, sourceHash } from "./bc/program"
 import { Access, Binding, Checked, Initialization, Iteration, Selection, after, arrowBody, bodyOf, check, child, compared, constraint,
-	deflation, element, functional, has, holds, isDistinct, isLink, isTok, isTypeValue, methodsOf, operands, optional, segment,
-	selfOf, show as showType, sourceOf, standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding, writes } from "./check"
+	deflation, element, functional, has, holds, isDistinct, isLink, isTok, isTypeValue, methodsOf, numeral, open, operandType,
+	operands, optional, segment, selfOf, show as showType, sourceOf, standsFor, supers, symbolOf, tags, thisBinding, typeInfoBinding,
+	writes } from "./check"
 import { CompileError, bug } from "./error"
 import { Tok } from "./lex"
 import { Lift, bundleName, hashed } from "./lift"
 import { Node, Parser, leads } from "./parse"
 import { boundSuffix, holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, Null, String, Type, bases, elementOf, erased, fields, members, noFields, noTypes,
-	spells } from "./type"
+import { Bool, Empty, Null, String, Type, UntypedFloat, UntypedInt, bases, elementOf, erased, fields, members, noFields,
+	noTypes, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
 export function readSource(path: string): string | null {
@@ -202,7 +203,7 @@ export class Lower implements Checked {
 	builtin(name: string): i32 throws CompileError {
 		const file = switch (name) {
 			case "zero", "claim", "subtest", "mark", "taint": "mem"
-			case "equal", "literal": "equal"
+			case "equal", "literal", "atMost": "equal"
 			case "show", "item", "diff", "thrown": "show"
 			case "newArray", "pushBytes": "array"
 			case "pow": "math"
@@ -1029,6 +1030,17 @@ class Gen {
 
 	private br(o: Opcode, level: i32) { this.op(o, this.depth - 1 - level) }
 	private int(t: i32, v: i64) { this.op(op.Int, t, this.prog.int(v)) }
+	/// -v as a t, untyped first where that may be a union, which src/resolve.bob finds the member of by the sign.
+	private negative(t: i32, v: i64) {
+		const k = this.prog.kind(t)
+		if (kind.isInt(k)) {
+			this.int(t, -v)
+		} else {
+			this.int(kind.Int, v)
+			this.op(op.Neg)
+			this.op(op.Cast, t)
+		}
+	}
 	private real(t: i32, f: f64) { this.op(op.Float, t, this.prog.int(bits(f) as i64)) }
 
 	local(name: string, t: i32, mods: i32 = 0, b: Binding | null = null): i32 {
@@ -1524,34 +1536,38 @@ class Gen {
 			return this.mark(op.Case, this.written(l))
 		}
 		if (l.kind == "binary" && l.t.kind == "...") {
-			// of a union, only as the member the constants are of, as with an equal label
-			const u = this.ty(st)
-			const one = this.prog.kind(u) != kind.Union
-			const t = if (one) st else bases(l.parts![0].type!)
-			const load = () => {
+			// each bound compared with the subject as an equal label is, by atMost unless both are of one type
+			const held = bases(st)
+			for (const i of 0 ... 1) {
+				const q = l.parts![i]
+				const b = bases(q.type!)
+				const j = compared(held, bases(operandType(q)))
+				const one = if (held.kind == "int" && b.kind == "int") j else null
+				const t = one ?? (if (open(b)) j else null) ?? b
+				const low = i == 0 && one == null // atMost takes it first
+				if (low) {
+					this.value(q, t)
+				}
 				this.op(op.Local, s)
-				this.cast(u, this.ty(t))
+				this.cast(this.ty(st), this.ty(one ?? held))
+				if (!low) {
+					this.value(q, t)
+				}
+				if (one != null) {
+					this.op(if (i == 0) op.Ge else op.Le)
+				} else {
+					this.callBuiltin("atMost", this.u.list(if (low) [t, held] else [held, t], false, this))
+				}
+				if (i == 0) {
+					this.open(op.If, kind.Bool)
+				}
 			}
-			if (!one) {
-				this.op(op.Local, s)
-				this.op(op.Is, this.ty(t))
-				this.open(op.If, kind.Bool)
-			}
-			load()
-			this.value(l.parts![0], t)
-			this.op(op.Ge)
-			this.open(op.If, kind.Bool)
-			load()
-			this.value(l.parts![1], t)
-			this.op(op.Le)
-			for (const _ of if (one) [0] else [0, 1]) {
-				this.op(op.Else)
-				this.op(op.False)
-				this.op(op.End)
-			}
+			this.op(op.Else)
+			this.op(op.False)
+			this.op(op.End)
 		} else {
 			this.op(op.Local, s)
-			const t = st.join(l.type!) ?? st
+			const t = compared(st, operandType(l)) ?? st
 			this.cast(this.ty(st), this.ty(t))
 			if (named == null || l.kind == "token" || l.kind == "member") {
 				this.value(l, t)
@@ -1564,7 +1580,7 @@ class Gen {
 	}
 
 	/// Pushes whether the value in local s, of type st, is of type t: of a literal of t by value, as a literal is held
-	/// as its base ([Literal types]), of its other members by Is.
+	/// as its base ([Literal types]), but in that base only, of its other members by Is.
 	private isOf(s: i32, st: Type, t: Type) {
 		const others = t.alternatives().filter(m => m.kind != "literal")
 		let n = 0
@@ -1574,7 +1590,15 @@ class Gen {
 			n++
 		}
 		for (const m of this.literals(t)) {
-			const j = this.ty(compared(st, m) ?? st)
+			// a number equals one of another type too, which is not of this
+			const b = this.ty(m.base!)
+			const only = m.base!.kind == "int" && this.ty(st) != b
+			const j = if (only) b else this.ty(compared(st, m) ?? st)
+			if (only) {
+				this.op(op.Local, s)
+				this.op(op.Is, b)
+				this.open(op.If, kind.Bool)
+			}
 			this.op(op.Local, s)
 			this.cast(this.ty(st), j)
 			switch (m.base!.kind) {
@@ -1582,8 +1606,13 @@ class Gen {
 				case "bool": this.op(if (m.text == "true") op.True else op.False)
 				default: this.int(this.ty(m.base!), integer(m.text))
 			}
-			this.cast(this.ty(m.base!), j)
+			this.cast(b, j)
 			this.op(op.Eq)
+			if (only) {
+				this.op(op.Else)
+				this.op(op.False)
+				this.op(op.End)
+			}
 			if (n > 0) {
 				this.op(op.Or)
 			}
@@ -1792,13 +1821,15 @@ class Gen {
 	/// literals, which show what is in them.
 	private watch(p: Node, top: bool) {
 		const link = isLink(p) && optional(p)
+		const t = p.type
 		if (!top
 			&& names(p)
 			&& !link
 			&& !["paren", "array", "object", "template"].includes(p.kind)
-			&& p.type != null
-			&& p.type.kind != "function"
-			&& !holdsType(this.prog, this.ty(p.type))
+			&& t != null
+			&& t.kind != "function"
+			&& (t.isNumber() || operandType(p) == t) // not a constant that a type param's arg may not hold
+			&& !holdsType(this.prog, this.ty(t))
 			&& !this.shown.some(q => this.brief(q) == this.brief(p))) {
 			this.shown.push(p)
 		}
@@ -2309,6 +2340,24 @@ class Gen {
 		return 1
 	}
 
+	/// Pushes untyped number p ([Numbers and constants]) as such, which the cast to come gives a type.
+	private untyped(p: Node): i32 {
+		if (p.kind == "paren") {
+			return this.untyped(p.parts![0])
+		}
+		if (p.kind == "unary") {
+			const t = this.untyped(p.parts![0])
+			this.op(op.Neg)
+			return t
+		}
+		if (p.kind == "token" && p.t.kind != "ident") {
+			const t = if (p.t.kind == "int") UntypedInt else UntypedFloat
+			this.number(p, t)
+			return this.ty(t)
+		}
+		return this.raw(p)
+	}
+
 	private atom(p: Node): i32 {
 		const t = p.type!
 		switch (p.t.kind) {
@@ -2335,7 +2384,7 @@ class Gen {
 	/// written too where its f64 would not give the f32 they round to once (singleDiffers, op.Float).
 	private number(p: Node, t: Type, negate: bool = false) {
 		const s = this.text(p)
-		if (t.kind == "float" || t.kind == "param" && t.each((m: Type) => m.kind == "float")) {
+		if (p.t.kind == "float" || t.kind == "float" || t.kind == "param" && t.each((m: Type) => m.kind == "float")) {
 			const id = this.ty(t)
 			const known = this.prog.kind(id)
 			const magnitude = float(s, known == kind.F32)
@@ -2365,7 +2414,9 @@ class Gen {
 		const wk = prog.kind(wt)
 		if (wk == kind.Union) {
 			const pt = p.type!
-			return if (pt.kind != "union" && want.alternatives().includes(pt)) this.constVal(p, pt) else -1
+			// a member held as another type, as a distinct one is as its base, would lose which it is
+			const own = pt.kind != "union" && want.alternatives().includes(pt) && this.ty(pt) == this.ty(erased(pt))
+			return if (own) this.constVal(p, pt) else -1
 		}
 		const base = if (wk == kind.Literal) prog.a(wt) else wt
 		if (p.kind == "array") {
@@ -3193,6 +3244,10 @@ class Gen {
 				this.value(x, Bool)
 				this.op(op.Not)
 			case "-":
+				// one that src/resolve.bob finds the type of, by its value
+				if ((t.isUntyped() || t.kind == "union" || t.kind == "param") && numeral(p) != null) {
+					return this.untyped(p)
+				}
 				if (isTok(x, "int") || isTok(x, "float")) {
 					this.number(x, t, true)
 					return id
@@ -3201,7 +3256,7 @@ class Gen {
 				this.op(op.Neg)
 			case "~":
 				this.value(x, t)
-				this.int(id, -1)
+				this.negative(id, 1)
 				this.op(op.Xor)
 			case "typeof":
 				// A scalar constant has its value type. Literals within a signature are part of it.
@@ -3313,7 +3368,12 @@ class Gen {
 					this.op(op.SetLocal, v)
 					for (const i of 0 ... ls.length - 1) {
 						this.op(op.Local, v)
-						this.int(from, integer(ls[i].text))
+						const n = integer(ls[i].text)
+						if (n < 0 && ls[i].text[0] == minus) {
+							this.negative(from, -n)
+						} else {
+							this.int(from, n)
+						}
 						this.op(op.Eq)
 						if (i > 0) {
 							this.op(op.Or)
@@ -3443,7 +3503,7 @@ class Gen {
 		for (const i of 0 ... hows.length - 1) {
 			const l = xs[i]
 			const r = xs[i + 1]
-			const jt = compared(l.type!, r.type!) ?? r.type!
+			const jt = compared(operandType(l), operandType(r)) ?? r.type!
 			const t = this.ty(jt)
 			if (prev < 0) {
 				this.to(l, t)
@@ -3452,7 +3512,9 @@ class Gen {
 				this.cast(this.ty(l.type!), t)
 			}
 			this.expr(r)
-			if (i < hows.length - 1) {
+			if (i < hows.length - 1 && operandType(r) != r.type!) {
+				prev = -1 // a constant, given anew, as none of the param's type may be such a number
+			} else if (i < hows.length - 1) {
 				prev = this.temp(this.ty(r.type!))
 				this.op(op.SetLocal, prev)
 				this.op(op.Local, prev)

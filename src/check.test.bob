@@ -2275,7 +2275,7 @@ test "== of null or a literal narrows to it, and || to what either does" {
 		+ "\tif (c != Status.OK && c != Status.NotFound) { gone(c) } else { log(c) }\n"
 		+ "\tif (z == null || z == \"a\") { const w: \"a\" | null = z } else { const u: string = z }\n"
 		+ "\tif (x == Status.OK || x > 0) { log(x) }\n\tif (y == Status.OK) { log(y) }\n}")
-		== "542: expected 200 | 404, got i32; 574: expected 200 | 404, got i64"
+		== "542: expected 200 | 404, got i32; 574: expected 200 | 404, got 200"
 }
 
 test "== of an integer constant narrows to its literal, as a case label of it does" {
@@ -2287,6 +2287,131 @@ test "== of an integer constant narrows to its literal, as a case label of it do
 	// what is narrowed to a literal is still of its base where wanted as such
 	assert errors("function n(xs: u8[readonly]) {}\nfunction s(b: string, y: i32): bool {\n"
 		+ "\tswitch (b) { case \"a\", \"b\": n(b) }\n\treturn y == 176 && y == 100 + 76\n}") == ""
+}
+
+test "== of an integer constant narrows a union to its literal in each type that may hold it" {
+	const got = (t: string, c: string) => split(errors(`const B: i32 = 98\nconst C: u8 = 98\ntype Id @Distinct = i32\nclass N {}
+function y(x: ${t}) { if (${c}) { const n: N = x } }
+function z(x: ${t}) { if (${c}) { } else { const n: N = x } }`), "; ").map(e => e.slice(indexOf(e, "got"), e.length))
+	for (const c of ["x == 98", "98 == x", "x == B", "C == x"]) {
+		assert [c, ...got("i32 | u8 | string", c)] == [c, "got 98 | 98", "got i32 | u8 | string"]
+	}
+	assert got("i32 | u8", "x == 300") == ["got 300", "got i32 | u8"] // only an i32 holds it
+	assert got("i32 | u8 | null", "!(x != 98)") == ["got 98 | 98", "got i32 | u8 | null"]
+	assert got("B | C | 7", "x == 98") == ["got 98 | 98", "got 7"]
+	assert got("B | C | \"b\"", "98 == x") == ["got 98 | 98", "got \"b\""]
+	assert got("f64 | u8 | Id", "x == 98") == ["got 98", "got u8 | f64 | Id"] // a distinct type is never equal
+	// so neither type is ruled out
+	assert errors("function f(x: i32 | u8) { if (x == 98) { if (x instanceof u8) { const a: u8 = x } else { const b: i32 = x } } }")
+		== ""
+}
+
+test "an integer constant takes the first member of a union that holds it, distinct ones aside" {
+	const of = (t: string, u: string) => errors(`type Far @Distinct = i64\nfunction f(x: ${t}) { ${u} }`)
+	for (const [t, c] of [["i32 | i64", "5000000000"], ["i64 | u64", "18446744073709551615"], ["i8 | u8 | null", "200"],
+		["u8 | i16 | string", "-1"]]) {
+		for (const u of [`const y: ${t} = ${c}`, `if (x == ${c} || ${c} != x) { }`, `switch (x) { case ${c}: return; default: {} }`,
+			`switch (x) { case 1 ... ${c}, ${c} ... 9: return; default: {} }`]) {
+			assert [t, u, of(t, u)] == [t, u, ""]
+		}
+	}
+	const last = (e: string) => e.slice(indexOf(e, "`"), e.length)
+	for (const u of ["if (x == 5000000000) { }", "if (5000000000 == x) { }", "const y: i32 | Far = 5000000000",
+		"switch (x) { case 5000000000: return; default: {} }"]) {
+		assert last(of("i32 | Far", u)) == "`5000000000` does not fit in `i32`"
+	}
+	assert last(of("i8 | u8", "switch (x) { case 1 ... 256: return; default: {} }")) == "`256` does not fit in `i8 | u8`"
+}
+
+test "a constant takes the same member of a union however it is written" {
+	const show = (t: string, c: string, vs: string) => {
+		const e = errors(`const B: i32 = 98\nconst C: u8 = 98\ntype Id @Distinct = i32\nclass N {}
+function f(x: ${t}) { if (x == ${c}) { const n: N = x } }`)
+		assert [t, c, if (indexOf(e, "got") < 0) e else e.slice(indexOf(e, "got"), e.length)] == [t, c, vs]
+	}
+	show("Id | 5 | string", "5", "got 5")
+	show("string | 5 | Id", "5", "got 5")
+	show("Id | string", "5", "got 5") // the only number there
+	const lead = "type Id @Distinct = i32\n"
+	assert errors(`${lead}function f(x: Id | 5 | string) { if (x == 5) { if (x instanceof Id) { } } }`) != "" // never an Id
+	assert errors(`${lead}type M = { k: Id, a: i32 } | { k: 5, b: i32 }
+function f(m: M): i32 { return switch (m.k) { case 5: m.a; default: 0 } }`) != ""
+	assert errors(`${lead}type M = { k: Id, a: i32 } | { k: 5, b: i32 } | { k: "s", c: i32 }
+function f(m: M): i32 { return if (m.k == 5) m.b else if (m.k == "s") m.c else m.a }`) == ""
+	// a range names the literals of its own types alone
+	assert errors(`${lead}function f(x: Id | i32 | u8): i32 {
+	if (x == (98 as Id) || x == 98) { return switch (x) { case 98 ... 98: 1 } }
+	return 0
+}`) != ""
+	assert errors("function f(x: i32 | u8): i32 {\n\tif (x == 98) { return switch (x) { case 90 ... 99: 1 } }\n\treturn 0\n}") == ""
+	assert errors("interface S extends i32 | string {}\n"
+		+ "function f[T extends S](x: T) { switch (x) { case 1 ... 9: return; default: {} } }") == ""
+	assert errors("interface S extends i8 | i32 {}\n"
+		+ "function f[T extends S](x: T) { switch (x) { case 1 ... 200: return; default: {} } }") != "" // an i8 holds no 200
+	assert errors("interface S extends string | bool {}\n"
+		+ "function f[T extends S](x: T) { switch (x) { case 1 ... 9: return; default: {} } }") != ""
+}
+
+test "neither == nor what two values join to depends on which comes first" {
+	const ts = ["i32", "u8", "i64", "u64", "f64", "i32 | u8", "i32 | u16", "i64 | u8", "i8 | u8", "u8 | null", "i32 | null",
+		"i32 | u8 | null", "f32 | f64", "f64", "i32 | f64", "u8 | string", "i32 | u8 | string", "B | u8", "B | C", "Id",
+		"Id | u8", "Id | i32"]
+	const of = (t: string, u: string, s: string) => errors(
+		`const B: i32 = 98\nconst C: u8 = 98\ntype Id @Distinct = i32\nclass N {}\nfunction f(x: ${t}, y: ${u}, c: bool) { ${s} }`)
+	const joined = (e: string) => if (indexOf(e, "got") < 0) e else e.slice(indexOf(e, "got"), e.length)
+	for (const t of ts) {
+		for (const u of ts) {
+			assert [t, u, `${of(t, u, "x == y") == ""}`] == [t, u, `${of(t, u, "y == x") == ""}`]
+			for (const [a, b] of [["[x, y]", "[y, x]"], ["if (c) x else y", "if (c) y else x"]]) {
+				const e = of(t, u, `const n: N = ${a}`)
+				if (indexOf(e, "got") >= 0 && indexOf(e, "expected N") >= 0) {
+					assert [t, u, joined(e)] == [t, u, joined(of(t, u, `const n: N = ${b}`))]
+				}
+			}
+		}
+	}
+}
+
+test "== narrows a type parameter in a union as the types it may be given need" {
+	const of = (s: string) => split(errors(`class N {}\n${s}`), "; ").map(e => e.slice(indexOf(e, "got"), e.length))
+	assert of("function f[A](x: A | u8) { if (x == 5) { const n: N = x } }") == ["got A | 5"] // an A may be a 5 too
+	assert of("function f[A extends string](x: A | u8) { if (5 == x) { const n: N = x } }") == ["got 5"]
+	assert of("function f[A](x: A | u8 | null) { switch (x) { case 5: const n: N = x; default: {} } }") == ["got 5 | A"]
+	assert of("function f[A](x: A | u8 | string) { if (5 != x) { } else { const n: N = x } }") == ["got 5 | A"]
+	// a label of an A's value leaves the others
+	assert errors("function f[A](x: A | 5): i32 { return switch (x) { case 5: 1 } }") != ""
+	// nor does a field of type T tell its object from another by a value a T may be, whatever that is
+	const field = (bound: string, k: string, u: string) => errors(`type M[T] = { k: T, a: i32 } | { k: ${k}, b: i32 }
+function f[T${bound}](m: M[T]): i32 { return ${u} }`)
+	for (const [k, bound, other] of [["5", " extends i32 | u8", " extends string"], ["\"s\"", " extends string", " extends i32"],
+		["true", " extends bool", " extends string"], ["\"s\"", " extends \"s\" | \"t\"", " extends \"t\" | \"u\""]]) {
+		for (const u of [`if (m.k == ${k}) m.b else 0`, `switch (m.k) { case ${k}: m.b; default: 0 }`]) {
+			assert [k, u, `${field("", k, u) != ""}`, `${field(bound, k, u) != ""}`] == [k, u, "true", "true"]
+			assert [k, u, field(other, k, u)] == [k, u, ""]
+		}
+	}
+	assert errors("type M[T] = { k: T | 5, a: i32 } | { k: \"s\", b: i32 }\n" // another T than 5 is left
+		+ "function f[T](m: M[T]): i32 { return if (m.k == 5) 0 else m.b }") != ""
+}
+
+test "== of a field of several number types leaves the members it may be in" {
+	for (const [k, other] of [["i8 | u8", "null"], ["i64 | u64 | null", "bool"], ["98 | u8", "\"s\""], ["i32 | Id", "string"]]) {
+		for (const u of ["if (m.k == 98) m.X else 0", "switch (m.k) { case 98: m.X; default: 0 }"]) {
+			const of = (x: string) => errors(`type Id @Distinct = i32
+type M = { k: ${other}, a: i32 } | { k: ${k}, b: i32 }
+function f(m: M): i32 { return ${split(u, "X").join(x)} }`)
+			assert [k, u, of("b"), `${of("a") != ""}`] == [k, u, "", "true"]
+		}
+	}
+}
+
+test "a constant is of a distinct type only where a union has no other number" {
+	const of = (t: string, v: string) => errors(`type Id @Distinct = i32\nfunction f(): ${t} { return ${v} }`) == ""
+	assert [of("Id | null", "7"), of("Id | string", "7"), of("Id | 5", "5"), of("Id | 5", "7"), of("Id | u8", "300")]
+		== [true, true, true, false, false]
+	assert [of("(Id | 5)[]", "[7]"), of("{ k: Id | 5 }", "{ k: 7 }"), of("Id | 5", "if (true) 7 else 5"), of("[Id | 5]", "[5]")]
+		== [false, false, false, true]
+	assert errors("function f(x: 5 | i8) { switch (x) { case 1 ... \"a\": return; default: {} } }") != ""
 }
 
 test "== of an integer constant may stand where no value of the other operand is left" {
@@ -2706,4 +2831,95 @@ test "a selected readonly field stays readonly through its descriptor" {
 	const head = "class Item { readonly id = 1 }\nfunction f(v: Item) { const field = Item.id; "
 	assert indexOf(errors(head + "v[field.name] = 2 }"), "cannot assign to") >= 0
 	assert errors(head + "const n: i32 = v[field.name] }") == ""
+}
+
+test "a constant beside a type parameter is of the member each type it may be given tells" {
+	const lead = "type Id @Distinct = i32\ntype Port @Distinct = i32\nconst K = 5\n"
+		+ "interface Num extends i32 | u8 | null {}\ninterface Text extends string | null {}\n"
+	const of = (s: string) => errors(lead + s)
+	for (const c of ["5", "K", "-(-K)", "(5)"]) {
+		for (const s of [`const y: T | Id = ${c}`, `g(${c})`, `const ys: (T | Id)[] = [x, ${c}]`,
+			`const o: { a: T | Id } = { a: ${c} }`, `if (x == ${c} || ${c} != x) { }`, `switch (x) { case ${c}: return; default: {} }`]) {
+			for (const t of ["Num", "Text"]) {
+				const e = of(`function f[T extends ${t}](x: T | Id, g: (y: T | Id) => void) { ${s} }`)
+				assert [c, s, t, e] == [c, s, t, ""]
+			}
+		}
+	}
+	// not one that some type it may be given does not hold
+	assert of("function f[T extends Num](x: T | Id) { const y: T | Id = 300 }") != ""
+	assert of("function f[T extends Num](x: T | Id) { const y: T | Id = 1.5 }") != ""
+	assert of("function f[T extends Num](x: T | null) { const y: T | null = 5 }") != "" // an arg may be null alone
+	assert of("function f[T extends Text](x: T | Id) { const y: T | Id = 300 }") == ""
+	// what is computed of constants has one type, which the arg would have to tell
+	for (const c of ["1 + 2", "~2", "K * 2"]) {
+		assert [c, `${of(`function f[T extends Num](x: T | Id) { const y: T | Id = ${c} }`) != ""}`] == [c, "true"]
+		assert [c, of(`function f[T extends Num](x: T | Id) { const y: T | Id = (${c}) as i32 as Id }`)] == [c, ""]
+	}
+}
+
+test "a value not equal to a constant may still be of a distinct type beside a type parameter" {
+	const lead = "type Id @Distinct = i32\ninterface Lit extends 7 | string {}\n"
+	const of = (e: string) => errors(`${lead}function f[T extends Lit](x: T | Id): string {\n\t${e}\n}`)
+	for (const e of ["if (x != 5) { const y: T = x }", "if (5 == x) { } else { const y: T = x }",
+		"if (!(x == 5)) { const y: T = x }", "if (x == 5 || x == 6) { return \"\" }\n\tconst y: T = x"]) {
+		assert indexOf(of(`${e}\n\treturn ""`), "expected T, got Id | T") >= 0
+	}
+	assert indexOf(of("return switch (x) { case 5: \"five\"; case T: \"T\" }"), "needs a `default`") >= 0
+	assert of("return switch (x) { case 5: \"five\"; case Id: \"Id\"; case T: \"T\" }") == ""
+	assert indexOf(errors(`${lead}type M[T] = { k: Id, a: i32 } | { k: T, b: string }
+function f[T extends Lit](m: M[T]): string { return if (m.k != 5) m.b else "" }`), "has no member `b`") >= 0
+}
+
+test "a constant fits a union with a type parameter where it does for each type that may be" {
+	const of = (e: string, got = errors(`const C: u8 = 98
+type Id @Distinct = i32
+type Far @Distinct = i64
+interface Bee extends C {}
+interface Odd extends 5 | 7 {}
+interface Mix extends 5 | u64 {}
+interface Dist extends Far | u64 {}
+interface Ids extends Id {}
+interface Nil extends null {}
+interface Whole extends i32 | i64 {}
+${e}`)) => if (got == "") got else got.slice(indexOf(got, ": ") + 2, got.length)
+	for (const [t, set, u, wrong] of [
+		["T", "Bee", "x == 354", "`354` does not fit in `T`"],
+		["T", "Bee", "354 != x", "`354` does not fit in `T`"],
+		["T", "Odd", "x == 4294967301", "`4294967301` does not fit in `T`"],
+		["T", "Mix", "x == 18446744073709551615", "`18446744073709551615` does not fit in `T`"],
+		["T", "Mix", "x == 4294967301", "`4294967301` does not fit in `T`"], ["T | u64", "Mix", "x == 4294967301", ""],
+		["T", "Dist", "x == 18446744073709551615", "`18446744073709551615` does not fit in `T`"],
+		["T | null", "Bee", "x == -1", "`-1` does not fit in `T`"],
+		["T | u8", "Odd", "x == 300", ""], ["T | u8", "Ids", "x == 300", "`300` does not fit in `u8`"],
+		["T | null", "Odd", "x == 5", ""], ["T", "Nil", "x == 5", ""],
+		["T | i64", "Bee", "x == 354", ""], ["T | u64", "Whole", "x == 18446744073709551615 || x == -1", ""]]) {
+		assert [t, set, u, of(`function f[T extends ${set}](x: ${t}): bool { return ${u} }`)] == [t, set, u, wrong]
+	}
+	const within = (t: string, set: string, c: string) =>
+		of(`function f[T extends ${set}](x: ${t}) { switch (x) { case ${c}: return; default: {} } }`)
+	assert within("T", "Bee", "-1 ... 98") == "`-1` does not fit in `T`"
+	assert within("T | i8", "Ids", "0 ... 200") == "`200` does not fit in `i8 | T`"
+	assert within("T | i16", "Ids", "0 ... 200") == ""
+	// what is taken shall be of the type, not only compared with it
+	assert of("function f[T extends Odd](): T { return 5 }") == "expected T, got an integer constant"
+	assert of("function f[T extends Whole](): T | u8 { return 5000000000 }") != ""
+	assert of("function f[T extends Whole](): (T | u64)[] { return [18446744073709551615, -1, 5] }") == ""
+}
+
+test "a range has bounds of one type" {
+	const of = (s: string) => errors("type Id @Distinct = i32\ntype Port @Distinct = i32\nconst A: Id = 1\nconst P: Port = 9\n"
+		+ `function f(x: Id | Port | i32) { switch (x) { case ${s}: return; default: {} } }`)
+	assert [of("A ... 9"), of("1 ... (9 as Id)"), of("1 ... 9"), of("(1 as Port) ... P")] == ["", "", "", ""]
+	assert indexOf(of("A ... P"), "a range needs two bounds of one type, got `Id` and `Port`") >= 0
+	assert indexOf(of("P ... A"), "a range needs two bounds of one type, got `Port` and `Id`") >= 0
+}
+
+test "an arm holds an integer constant by its value" {
+	for (const e of ["if (c) 5 else x", "if (c) x else 5", "switch (c) { case true: 5; case false: x }", "if (c) 5 else 6"]) {
+		assert [e, errors(`function f(x: 5 | 6, c: bool): 5 | 6 { return ${e} }`)] == [e, ""]
+	}
+	assert errors("function f(x: 5 | 6 | null): 5 | 6 { return x ?? 6 }") == ""
+	assert errors("function f(x: 5 | 6, c: bool): 5 | 6 { return if (c) 7 else x }") != ""
+	assert errors("function f(x: u8 | string, c: bool): u8 | string { return if (c) 300 else x }") != ""
 }
