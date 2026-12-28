@@ -79,3 +79,4 @@ cc app.c -o app -ldl
 cc linked.c -o linked "$one" -Wl,-rpath,"$(dirname "$one")"
 ./linked
 "$bober" build -shared one.bob 2>&1 | head -1
+"$bober" build -release -shared -archive one.bob 2>&1 | head -1

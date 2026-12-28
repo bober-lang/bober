@@ -3,6 +3,7 @@
 import { sortBy, startsWith } from "../../std/algo"
 import { L, P, R, z } from "../../std/ascii"
 import { HashMap } from "../../std/collections/hashmap"
+import { Set } from "../../std/collections/set"
 import { get, put } from "../../std/encoding/binary"
 import { alignUp, max, min } from "../../std/math"
 import { Arch } from "../../std/os"
@@ -46,6 +47,7 @@ const SHF_WRITE: u64 = 1
 const SHF_ALLOC: u64 = 2
 const SHF_EXECINSTR: u64 = 4
 const SHF_TLS: u64 = 0x400
+const SHF_GNU_RETAIN: u64 = 0x200000
 /// A group's flag that only one of the groups of its signature is linked.
 const GRP_COMDAT: u64 = 1
 /// st_shndx: undefined, the first reserved index, an absolute value, a common symbol.
@@ -57,6 +59,8 @@ const SHN_COMMON: u64 = 0xfff2
 const STB_LOCAL: u64 = 0
 const STB_GLOBAL: u64 = 1
 const STB_WEAK: u64 = 2
+/// The low 2 bits of st_other: seen by the program or library it is linked into alone.
+const STV_HIDDEN: u8 = 2
 const STB_GNU_UNIQUE: u64 = 10
 /// st_info's type, the low 4 bits: none, data, code, a section, thread-local data, code that picks code on load.
 const STT_NOTYPE: u64 = 0
@@ -434,6 +438,59 @@ export function defines(name: string, bytes: string): string[] throws CompileErr
 		}
 	}
 	return names
+}
+
+/// The ELF object bytes, read from the file name, as a static library for programs of others holds it: each
+/// symbol it defines hidden but those of open, each named in renamed named as that says, defined here or not, as the
+/// signature of a group is too, lest the linker take another library's for it. The names are put at the file's end, the
+/// sections found by their bounds (src/os/elf.h) kept whatever else a linker drops.
+export function hide(name: string, bytes: string, open: Set[string], renamed: HashMap[string, string]): string throws CompileError {
+	defines(name, bytes) // which throws if it is truncated
+	const b = [...bytes]
+	const shoff = u(bytes, 40, 8) as i32
+	const sh = (i: i32, field: i32) => shoff + 64 * i + field
+	const names = u(bytes, sh(u(bytes, 62, 2) as i32, 24), 8) as i32
+	const count = u(bytes, 60, 2) as i32
+	let added = ""
+	const groups = new Set[i32]() // of the symbols that sign one
+	for (const i of 0 ... count - 1) {
+		if (u(bytes, sh(i, 4), 4) == SHT_GROUP) {
+			groups.add(u(bytes, sh(i, 44), 4) as i32)
+		}
+		if (startsWith(str(bytes, names + (u(bytes, sh(i, 0), 4) as i32)), "bober_")) {
+			put(b, sh(i, 8), u(bytes, sh(i, 8), 8) | SHF_GNU_RETAIN, 8)
+		}
+	}
+	for (const i of 0 ... count - 1) {
+		if (u(bytes, sh(i, 4), 4) != SHT_SYMTAB) {
+			continue
+		}
+		const at = u(bytes, sh(i, 24), 8) as i32
+		const table = u(bytes, sh(i, 40), 4) as i32
+		const [from, size] = [u(bytes, sh(table, 24), 8) as i32, u(bytes, sh(table, 32), 8) as i32]
+		const strings = bytes.slice(from, from + size)
+		let more = ""
+		for (const e of 0 ... ((u(bytes, sh(i, 32), 8) / 24) as i32) - 1) {
+			const p = at + 24 * e
+			const outer = (bytes[p + 4] as u64) >> 4 != STB_LOCAL
+			if (!outer && !groups.has(e)) {
+				continue
+			}
+			const sym = str(strings, u(bytes, p, 4) as i32)
+			const to = renamed.get(sym)
+			if (to != null) {
+				put(b, p, (size + more.length) as u64, 4)
+				more += to + "\x00"
+			}
+			if (outer && u(bytes, p + 6, 2) != SHN_UNDEF && !open.has(sym)) {
+				b[p + 5] = b[p + 5] & 0xfc | STV_HIDDEN
+			}
+		}
+		put(b, sh(table, 24), (b.length + added.length) as u64, 8)
+		put(b, sh(table, 32), (size + more.length) as u64, 8)
+		added += strings + more
+	}
+	return String.fromBytes(b) + added
 }
 
 /// The name the shared library bytes, read from the file name, gives itself, the symbols it defines, by its dynamic symbol

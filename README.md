@@ -47,7 +47,7 @@ Garbage collection is kept behind a narrow compiler-runtime boundary so that the
 
 Native builds resolve traps and uncaught throws from DWARF line tables without reading the source files. The first trap builds an address index shared by all isolates. TPDE emits line tables for call sites. LLVM also emits debugger information. Use `bober run -Og main.bob` to see the stack without optimization. Inlined and tail-called functions may be missing in optimized builds.
 
-ELF executables retain line tables at `-release`. On macOS, incremental builds retain DWARF in the linked image. Standalone macOS executables and iOS libraries leave DWARF in the object files. Their trap reports include the load address, image UUID when available, and instruction addresses in that image for offline symbolication. Bober does not generate a dSYM. Stack overflow and writes to frozen data use a separate signal handler that reports only the error message.
+ELF executables retain line tables at `-release`. On macOS, incremental builds retain DWARF in the linked image. Standalone macOS executables, and libraries for macOS and iOS, leave DWARF in the object files. Their trap reports include the load address, image UUID when available, and instruction addresses in that image for offline symbolication. Bober does not generate a dSYM. Stack overflow and writes to frozen data use a separate signal handler that reports only the error message.
 
 The compiler and [standard library](std/) are written in Bober and [bootstrapped](boot/README.md).
 
@@ -164,6 +164,16 @@ A package lists its own C libraries in `bober.pkg`. Bober compiles C sources its
 `link` names targets of the packages the project installs for `find_package`. For a project that installs none, or to add linker flags, write a small CMake project around it and use `target_link_libraries` and `target_link_options` there. A plain C library takes linker flags in `flags`; paths there are relative to its `src`, but as they are after `-Wl,`.
 
 `-release -target x86_64-linux` cross-compiles Bober and C sources with nothing else installed. The first build for a target compiles its C library, and the C that `std` links, from the sources Bober ships and caches them. For a CMake project, Bober tells CMake the target's system, CPU, triple and sysroot, and your `toolchain` file supplies the compiler and, for C++, a C++ standard library built for musl. Bober ships none.
+
+`-sysroot` uses the C library installed below a directory in place of Bober's own, `-sysroot /` that of the system, for `run`, `test`, `build` and `dbg`. Each has a build directory of its own.
+
+`bober build -release -shared` makes a shared library and `-archive` a static one, for a program of another language to call. On Linux they need `-sysroot`, as a library runs on the C library of its program.
+
+```bober
+function add(a: i32, b: i32): i32 @C["add"] { return a + b }
+```
+
+The program calls `int bober_init(int argc, char **argv)` once, then the functions tagged `@C`, all on the same thread. A library exports only those, `bober_init` and the `bober_host_` functions of [rt.h](src/rt.h), by which a native event loop drives async work. A program can load several shared libraries with `dlopen`, each with its own runtime, but link only one.
 
 When targeting JavaScript (`-js`, highly experimental), imports tagged `@TypeScript` read `.d.ts` typings directly ([src/dts.bob](src/dts.bob)) and automatically await `Promise`-returning functions:
 

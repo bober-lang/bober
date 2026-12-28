@@ -1,6 +1,6 @@
-# A library leaves its app's process to the app: faults of the app's own code go to the app's handler, those of code Bober
+# A library, shared or static, leaves its app's process to the app: faults of the app's own code go to the app's handler, those of code Bober
 # called are told of and then go there; an app's SIGPIPE stays as it was, though writes to what the peer closed fail; and a
-# trap, its place told, aborts.
+# trap, its place told, aborts. A name of its C is not the app's of the same name.
 if [ "$(uname)" = Darwin ]; then
 	so=dylib libc=
 else
@@ -53,6 +53,7 @@ cat > app.c <<'X'
 #include <string.h>
 #include <unistd.h>
 int bober_init(int argc, char **argv);
+int bad(int at) { return 0; }
 int lib_trap(int i), lib_overflow(void), lib_fault(void), lib_broken(void);
 static void reporter(int sig) {
 	const char *s = "the app's handler\n";
@@ -72,10 +73,11 @@ int main(int argc, char **argv) {
 	if (!strcmp(what, "overflow")) return lib_overflow();
 }
 X
-lib=$("$bober" build -release -shared $libc lib.bob 2> first) || { cat first; exit 1; }
+for kind in -shared -archive; do
+lib=$("$bober" build -release $kind $libc lib.bob 2> first) || { cat first; exit 1; }
 cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")"
 for what in pipe app called trap overflow; do
-	echo "$what:"
+	echo "$(basename "$lib" .$so) $what:"
 	status=0
 	./app $what > out 2>&1 || status=$?
 	# ld64 leaves DWARF in the objects, so that a trace has addresses there; neither has those of a fault the same.
@@ -84,3 +86,4 @@ for what in pipe app called trap overflow; do
 	[ "$what" != trap ] || [ -z "$libc" ] || grep -q '^lib.bob:6:15: ' out || cat out
 	echo "exit $status"
 done 2> /dev/null
+done

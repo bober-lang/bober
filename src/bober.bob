@@ -55,10 +55,10 @@ import { LLVM, options, shutdown } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched,
 	regularSource, stampOf } from "./lift"
-import { archive as appleArchive, members } from "./link/ar"
+import { appleArchive, archive as ar, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
-import { elf } from "./link/elf"
-import { defines, macho, named } from "./link/macho"
+import { defines as elfDefines, elf, hide as elfHide } from "./link/elf"
+import { defines, hide, macho, named } from "./link/macho"
 import { x64 } from "./link/x64"
 import { Bytes, le, store, u } from "./link/bytes"
 import { stamp, stamped, storer } from "./link/keep"
@@ -157,7 +157,8 @@ class Backend @optarg.Cc {
 	mllvm: string[] @optarg.Verbose @optarg.Value["<option>"] = []
 	/// set an optimizer limit:
 	tune: string[] @optarg.Verbose @optarg.Value["<key=n>"] = [] // the last, as usage lists Tune's after it
-	/// What a release build makes: "" for a program, else a shared library, the name it gives itself.
+	/// What a release build makes: a static library, or a shared one if not "", the name it gives itself; else a program.
+	archive: bool @optarg.Skip = false
 	soname: string @optarg.Skip = ""
 	/// The constants -tune sets.
 	tuned: Tune @optarg.Skip = new Tune()
@@ -246,6 +247,8 @@ class Output @optarg.Cc {
 	emitLLVM: bool @optarg.Name["emit-llvm"] @optarg.Verbose = false // without -release, of the file, as LLVM gets it
 	/// with -release, build a shared library of the program's @C functions
 	shared: bool = false
+	/// with -release, build a static library of the program's @C functions
+	archive: bool = false
 }
 
 /// Build's options as help orders them, as RunHelp.
@@ -596,6 +599,9 @@ function start(argv: string[]): i32 {
 	if (c instanceof Build && c.shared) {
 		c.compile.soname = if (c.o == "") "." else base(c.o) // "." for the program's, not known yet
 	}
+	if (c instanceof Build) {
+		c.compile.archive = c.archive
+	}
 	const ignores = if (c instanceof Builds) ignored(c) else null
 	if (ignores != null) {
 		misused(c, ignores)
@@ -612,7 +618,7 @@ function start(argv: string[]): i32 {
 		return 2
 	}
 	const outer = c instanceof CompileUnit || c instanceof CompileSysroot
-	const shared = c instanceof Build && c.shared
+	const library = c instanceof Build && (c.shared || c.archive)
 	const libc = sysrootOf(c) // else that of the bober that runs this one, if any
 	let at = if (libc == "") chosen else real(given(libc))
 	if (at != "" && platformAt(on, at) == null || at == "" && libc != "") {
@@ -622,8 +628,8 @@ function start(argv: string[]): i32 {
 				else ""}`)
 		return 2
 	}
-	if (shared && at == "" && p.format == "elf") {
-		complain("bober: a shared library runs on the C library of the program that loads it, which `-sysroot` names, "
+	if (library && at == "" && p.format == "elf") {
+		complain("bober: a library runs on the C library of the program that loads it, which `-sysroot` names, "
 			+ "for example `-sysroot /` for this system's")
 		return 2
 	}
@@ -1627,7 +1633,7 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: bool,
 		}
 		const [at, version] = made
 		const command = if (f.soname != "") [rooted(sharedLibrary(p, ms, linking()[0], at, main, f))]
-			else if (f.release && target.library) [rooted(library(p, ms, linking()[0], at, main))]
+			else if (f.archive) [rooted(staticLibrary(p, ms, linking()[0], at, main))]
 			else if (f.release) [rooted(executable(p, ms, linking()[0], at, main, tests, f.Os))]
 			else [...launchCommand(f.Og && !pin && !tests), rooted(at),
 				`${entry(p, p.module(normal(main)), tests)}@${version}`]
@@ -2159,6 +2165,7 @@ export function ignored(c: Builds): string | null {
 	const build = c instanceof Build
 	const ir = c instanceof Build && c.emitLLVM
 	const shared = c instanceof Build && c.shared
+	const archived = c instanceof Build && c.archive
 	const defaultO1 = !(c instanceof Dbg) && new Compile().O1
 	const levels: [string, bool][] = [["-O1", f.O1 != defaultO1], ["-O2", f.O2], ["-Og", f.Og]]
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
@@ -2169,19 +2176,21 @@ export function ignored(c: Builds): string | null {
 	}
 	if (c instanceof Build && c.args.length == 0 && !f.release && !f.wasm && !f.js) {
 		return first("needs a file to build", [["-emit-llvm", ir]])
-			?? first("needs `-release`", [["-o", c.o != ""], ["-shared", c.shared], ["-Os", f.Os], ["-baseline", f.baseline]])
+			?? first("needs `-release`", [["-o", c.o != ""], ["-shared", c.shared], ["-archive", c.archive], ["-Os", f.Os], ["-baseline", f.baseline]])
 	}
 	if (f.wasm || f.js) {
 		return first(`cannot be used with \`${if (f.js) "-js" else "-wasm"}\``,
 			[["-wasm", f.js && f.wasm], ["-sysroot", f.headers.sysroot != ""], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
-				["-emit-llvm", ir], ["-shared", shared], ...levels, mllvm])
+				["-emit-llvm", ir], ["-shared", shared], ["-archive", archived], ...levels, mllvm])
 	}
 	const llvm = f.release || ir || !build || f.O2
 	const emits = if (build) "needs `-release` or `-emit-llvm`" else "needs `-release`"
 	return first(`cannot be used with \`${if (f.release) "-release" else "bober build"}\``,
 			if (f.release || ir) levels else if (build) [levels[0], levels[2]] else [])
-		?? first("needs `-release`", [["-Os", f.Os && !f.release], ["-shared", shared && !f.release]])
-		?? first("cannot be used with `-emit-llvm`", [["-shared", shared && ir]])
+		?? first("needs `-release`", [["-Os", f.Os && !f.release], ["-shared", shared && !f.release],
+			["-archive", archived && !f.release]])
+		?? first("cannot be used with `-emit-llvm`", [["-shared", shared && ir], ["-archive", archived && ir]])
+		?? first("cannot be used with `-shared`", [["-archive", archived && shared]])
 		?? first(emits, [["-baseline", f.baseline && !f.release && !(build && llvm)], ["-mllvm", mllvm[1] && !llvm]])
 }
 
@@ -3594,14 +3603,19 @@ function sharedLibrary(p: Program, mains: i32[], links: string[], at: string, ma
 	mkdirAll(parent(out))
 	mkdirAll(own)
 	initializer(p, main, `${own}/init.o`, shown(out))
+	save(`${own}/exports`, target.exports(exported(p, mains)))
+	ld([`${own}/init.o`, ...taken(p, mains, at, own), ...links,
+		...target.exporting(if (f.soname == ".") file else f.soname, `${own}/exports`)], out, "shared")
+	return out
+}
+
+/// The C names a library of p's program of mains has for others: those of @C, bober_init and the host loop's.
+function exported(p: Program, mains: i32[]): string[] {
 	const names = ["bober_init", "bober_host_open", "bober_host_timeout", "bober_host_step", "bober_host_close"]
 	for (const m of program(p, mains)) {
 		names.push(...p.modules[m].decls.map(d => p.cName(d)).filter(n => n != ""))
 	}
-	save(`${own}/exports`, target.exports(names))
-	ld([`${own}/init.o`, ...taken(p, mains, at, own), ...links,
-		...target.exporting(if (f.soname == ".") file else f.soname, `${own}/exports`)], out, "shared")
-	return out
+	return names
 }
 
 /// Writes the object file, of the module named, of bober_init (src/rt.h), which calls main's entry, which returns once
@@ -3620,39 +3634,53 @@ function initializer(p: Program, main: string, file: string, named: string) {
 	b.emit(file, false)
 }
 
-/// The static library of main, a release build's for a platform whose apps own main, build/<target>/bin/<name>.a, of the
-/// program of mains of p: of the object file that the image at, removed once read, holds of each of its modules, as
-/// executable links, of the objects of what links links and the members of its archives, and of bober_init (initializer).
-function library(p: Program, mains: i32[], links: string[], at: string, main: string): string {
-	const flag = links.find(l => !endsWith(l, ".a") && !endsWith(l, ".o"))
-	if (flag != null) {
-		throw new CompileError(`${main}: a library for ${target.name} cannot link with ${flag} yet`)
-	}
-	const out = `${product(main)}.a`
+/// The static library of main, a release build's, build/bin/lib<name>.a: the objects sharedLibrary links, and the members
+/// of their archives, for who links the program or library it is made part of. Of what they define, that has what a
+/// shared one exports alone: the rest is hidden, and renamed too, as `<symbol>.<name>`, lest it be taken for another's, as
+/// of a C library both have. Bober's own names, which have a `^`, are no one else's, and are left for traces to give.
+/// What it links besides, as frameworks, who links it has to, and is told to.
+function staticLibrary(p: Program, mains: i32[], links: string[], at: string, main: string): string {
+	const file = `lib${name(main)}.a`
+	const out = `${dir}/bin/${file}`
+	const own = `${dir}/obj/${file}`
 	mkdirAll(parent(out))
-	initializer(p, main, `${out}.init.o`, shown(out))
-	const objects: [string, string][] = [["init.o", mapFile(`${out}.init.o`)]]
-	remove(`${out}.init.o`)
-	const l = new Linker(machine, format, new Bytes(mapFile(at)))
-	for (const m of program(p, mains)) {
-		const member = `${name(main)}.${m}.o`
-		objects.push([member, l.sections("bober_obj", `${p.modules[m].path}^R`)[0]])
-	}
-	remove(at)
-	for (const file of links) {
-		if (!endsWith(file, ".a")) {
-			objects.push([base(file), mapFile(file)])
-			continue
+	mkdirAll(own)
+	initializer(p, main, `${own}/init.o`, shown(out))
+	const objects: [string, string][] = []
+	const others: string[] = []
+	for (const f of [`${own}/init.o`, ...taken(p, mains, at, own), ...links]) {
+		if (endsWith(f, ".a")) {
+			objects.push(...members(f, mapFile(f)).map(m => [m[0], m[1]] as [string, string]))
+		} else if (endsWith(f, ".o")) {
+			objects.push([base(f), mapFile(f)])
+		} else {
+			others.push(f)
 		}
-		for (const [member, bytes, _] of members(file, mapFile(file))) {
-			objects.push([member, bytes])
+	}
+	const apple = target.format == "macho"
+	const open = new Set[string]()
+	for (const n of exported(p, mains)) {
+		open.add(target.label + n)
+	}
+	const defined = objects.map(o => if (apple) defines(o[0], o[1]) else elfDefines(o[0], o[1]))
+	const renamed = new HashMap[string, string]()
+	for (const names of defined) {
+		for (const n of names) {
+			if (!open.has(n) && indexOf(n, "^") < 0) {
+				renamed.set(n, `${n}.${name(main)}`)
+			}
 		}
 	}
 	const archived: [string, string, string[]][] = []
-	for (const [member, bytes] of objects) {
-		archived.push([member, bytes, defines(member, bytes)])
+	for (const i of 0 ... objects.length - 1) {
+		const [member, bytes] = objects[i]
+		archived.push([base(member), if (apple) hide(member, bytes, open, renamed) else elfHide(member, bytes, open, renamed),
+			defined[i].map(n => renamed.get(n) ?? n)])
 	}
-	save(out, appleArchive(archived))
+	save(out, if (apple) appleArchive(archived) else ar(archived))
+	if (others.length > 0) {
+		stderr.write(`bober: a program that links ${shown(out)} needs ${others.join(" ")} too\n`)
+	}
 	return out
 }
 
@@ -3800,7 +3828,7 @@ function support(): string[] {
 	const a = join(shared, "libunwind.a")
 	const os = compiled(unwinder(unwind).map(u => ({ ...u, out: join(shared, u.out) } as Unit)))
 	if (!newer(a, os)) {
-		save(a, appleArchive(os.map(o => member(o))))
+		save(a, ar(os.map(o => member(o))))
 	}
 	return [a, join(root, "build", cross, "musl/usr/lib/libclang_rt.builtins.a")]
 }
