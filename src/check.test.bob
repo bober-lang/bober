@@ -1,9 +1,9 @@
-import { endsWith, indexOf, sort, startsWith } from "../std/algo"
+import { endsWith, indexOf, lastIndexOf, sort, startsWith } from "../std/algo"
 import { Writer } from "../std/encoding/binary"
 import { hash as hashBytes } from "../std/hash"
 import { HashMap } from "../std/collections/hashmap"
 import { readFile } from "../std/fs"
-import { split } from "../std/string"
+import { replace, split } from "../std/string"
 import { head, write } from "./bc/file"
 import { show as shown } from "./bc/show"
 import { cache } from "./cache"
@@ -1487,7 +1487,8 @@ test "an error a function lists, or shall, but lets escape is warned of once, wh
 		== "34: warning: `i32` is not caught here; catch it or list it in the function's `throws`; 82: warning: `i32` is not caught here; catch it or list it in the function's `throws`"
 	const lib = "export function g() throws i32 { throw 1 }"
 	assert errors("import * as lib from \"./lib\"\nexport function f() { lib.g() }\nfunction t[T](x: T) { throw x }\nexport function h() { t(1) }",
-		["lib.bob", lib]) == "56: warning: `i32` is not caught here; catch it or list it in the function's `throws`"
+		["lib.bob", lib]) == "56: warning: `i32` is not caught here; catch it or list it in the function's `throws`; "
+			+ "116: warning: `i32` is not caught here; catch it or list it in the function's `throws`"
 	assert errors("function g[X](x: X): i32 throws X | i32 { throw x }\nexport function f(): i32 { return g[i32](1) }")
 		== "92: warning: `i32` is not caught here; catch it or list it in the function's `throws`"
 	// An arrow's errors are its own, whatever its body.
@@ -2454,6 +2455,12 @@ test "a throw of a class with no toString, of its own or embedded, is warned of"
 		== "114: warning: `E` has no `toString`; printing the error shows only its fields"
 }
 
+test "a check put off until a class is filled in reports its error and has the rest checked" {
+	assert errors("class Wrap[T] {\n\t...T\n\tstatic foo(): i32 { return 1 }\n}\nclass Q { foo(): i32 { return 2 } }\n"
+		+ "class User { w: Wrap[Q] | null = null }\nconst n: i32 = \"\"")
+		== "108: `Wrap[Q]` has both a static and an instance member named `foo`; 147: expected i32, got \"\""
+}
+
 /// The errors of P and Q, and parse, which lists P.
 const thrown = "class P { toString(): string { return \"p\" } }\nclass Q { toString(): string { return \"q\" } }\n"
 	+ "function parse(s: string): i32 throws P { throw new P() }\n"
@@ -2475,6 +2482,94 @@ test "what fits a type but for errors its function types list more of is warned 
 	assert errors(thrown + "function q(s: string): i32 throws Q { throw new Q() }\n"
 		+ "export function h(c: bool): i32 throws P { return (if (c) q else parse)(\"\") }")
 		== "275: warning: `Q` is not caught here; catch it or list it in the function's `throws`"
+}
+
+/// src's messages that a value's thrown errors differ, each `<the source at it, up to its line's end>: <errors got>`,
+/// and any other message whole.
+function misfits(src: string): string[] {
+	return check(["m.bob"], [], p => if (p == "m.bob") src else null).map(e => {
+		const at = src.slice(e.loc.pos, indexOf(src + "\n", "\n", e.loc.pos))
+		const end = indexOf(e.msg, ", whose thrown errors differ")
+		return if (end < 0) message(e) else `${at}:${e.msg.slice(lastIndexOf(e.msg, " throws ") + 7, end)}`
+	})
+}
+
+test "what fits a type but for the errors inferred of a function is warned of, as if they were listed" {
+	const run = "function run(f: () => void) { f() }\n"
+	const inferred = "function inferred() { throw new P() }\n"
+	const src = thrown + run + "function main() {\n\trun(() => inferred())\n}\n" + inferred
+	assert errors(src) == `${indexOf(src, "() => inferred()")}: warning: expected () => null, got () => null throws P, whose thrown errors differ`
+	const listed = "function inferred() throws P { throw new P() }\n"
+	for (const [use, warned] of [
+		["function a() {\n\trun(() => inferred())\n}\n", ["() => inferred()): P"]],
+		["function a() {\n\trun(inferred)\n}\n", ["inferred): P"]],
+		["function a() {\n\tconst f: (() => void) | string = inferred\n}\n", ["inferred: P"]],
+		["function a() {\n\tconst fs: (() => void)[] = [inferred, () => {}]\n}\n", ["inferred, () => {}]: P"]],
+		["class H {\n\tf: () => void = inferred\n}\n", ["inferred: P"]],
+		["class H { f: () => void = () => {} }\nfunction a(h: H) {\n\th.f = () => inferred()\n}\n", ["() => inferred(): P"]],
+		["function a(): () => void {\n\treturn inferred\n}\n", ["inferred: P"]],
+		["const g = inferred\nfunction a() {\n\trun(g)\n}\n", ["g): P"]],
+		["function a() {\n\tfunction b() { inferred() }\n\trun(b)\n}\n", ["b): P"]],
+		["function a() { run(() => { try { inferred() } catch (e: P) {} }) }\n", []],
+		["function a(f: () => void throws P) {}\nfunction b() { a(inferred); a(() => inferred()) }\n", []],
+		["function a() {\n\t// expect-lint: errors\n\trun(inferred)\n}\n", []]
+	] as [string, string[]][]) {
+		test `${use}` {
+			// Wherever it is declared, and whether it lists them.
+			assert misfits(thrown + run + use + inferred) == warned
+			assert misfits(thrown + run + inferred + use) == warned
+			assert misfits(thrown + run + use + listed) == warned
+		}
+	}
+	assert misfits(thrown + run + inferred) == []
+	const test = thrown + run + "function a() { run(() => inferred()); run(inferred) }\n" + inferred
+	assert check(["a.test.bob"], [], p => if (p == "a.test.bob") test else null).map(message) == []
+}
+
+test "a method's inferred errors are warned of where its class is taken as an interface without them" {
+	const decls = thrown + "interface I { m(s: string): i32 }\ninterface L { m(s: string): i32 throws P }\n"
+	const c = "class C {\n\tm(s: string): i32 { return parse(s) }\n}\n"
+	for (const src of [decls + c + "const i: I = new C()", decls + "const i: I = new C()\n" + c]) {
+		assert errors(src) == `${indexOf(src, "new C()")}: warning: expected I, got C, whose thrown errors differ`
+	}
+	assert errors(decls + c + "const l: L = new C()") == ""
+	assert errors(decls + "class C { m(s: string): i32 { return 1 } }\nconst i: I = new C()") == ""
+	assert misfits(decls + c + "const f: (s: string) => i32 = new C().m") == ["new C().m: P"]
+	const s = thrown + "interface S { static make(): i32 }\nclass M {\n\ty = 1\n\tstatic make(): i32 { return parse(\"\") }\n}\n"
+		+ "function k[T extends S](): i32 { return T.make() }\nconst s = k[M]()"
+	assert errors(s) == `${indexOf(s, "k[M]")}: warning: expected S, got M, whose thrown errors differ`
+}
+
+test "functions that call each other have all the errors inferred of either" {
+	const src = thrown + "function odd(n: i32): bool {\n\tif (n < 0) { throw new P() }\n\treturn n != 0 && even(n - 1)\n}\n"
+		+ "function even(n: i32): bool {\n\tif (n > 99) { throw new Q() }\n\treturn n == 0 || odd(n - 1)\n}\n"
+	assert misfits(src + "const f: (n: i32) => bool = odd\nconst g: (n: i32) => bool throws P = even\n"
+		+ "const h: (n: i32) => bool throws P | Q = n => odd(n)") == ["odd: P | Q", "even: P | Q"]
+	// a function whose own value is passed on, and one that throws nothing
+	assert misfits(thrown + "function run(f: () => void) { f() }\nfunction a(): void {\n\trun(a)\n\tthrow new P()\n}")
+		== ["a): P"]
+	assert misfits("function run(f: () => void) { f() }\nfunction a(): void { run(b) }\nfunction b(): void { run(a) }") == []
+}
+
+test "a generic that takes errors as a type arg is charged with the inferred ones, once" {
+	const decls = thrown + "function inferred(s: string): i32 { return parse(s) }\n"
+		+ "function map[U, E](xs: string[], f: (s: string) => U throws E): U[] throws E { return [f(xs[0])] }\n"
+	for (const call of ["map(xs, inferred)", "map(xs, x => inferred(x))", "xs.map(inferred)", "xs.map(x => inferred(x))"]) {
+		assert errors(decls + `export function a(xs: string[]): i32[] throws P { return ${call} }`) == ""
+		const uncaught = errors(decls + `export function a(xs: string[]): i32[] { return ${call} }`)
+		assert split(uncaught, "; ").length == 2 // of the one message, which has a `;`
+		assert endsWith(uncaught, "`P` is not caught here; catch it or list it in the function's `throws`")
+	}
+}
+
+test "a call through a value, and of a nested function, throws what is inferred of its function" {
+	const uncaught = "`P` is not caught here; catch it or list it in the function's `throws`"
+	const inferred = "function inferred(): i32 { return parse(\"\") }\n"
+	for (const body of ["const g = inferred; return g()", "function g(): i32 { return inferred() }\nreturn g()",
+		"const g = () => inferred(); return g()"]) {
+		const src = thrown + inferred + `export function a(): i32 { ${body} }`
+		assert errors(src) == `${indexOf(src, " g()", indexOf(src, "return g()")) + 2}: warning: ${uncaught}`
+	}
 }
 
 test "errors function types list are no error anywhere: instanceof takes them as one type, the rest warns" {
@@ -2520,7 +2615,7 @@ test "a generic's error param is inferred from its function argument" {
 		+ "export function d(xs: string[]): i32[] throws P { return map(xs, parse) }\n"
 		+ "export function e(xs: string[]): i32[] { return map(xs, x => q(x)) }")
 		== "345: warning: `P` is not caught here; catch it or list it in the function's `throws`; "
-			+ "483: warning: `P` is not caught here; catch it or list it in the function's `throws`; 637: warning: `Q` is not caught here; catch it or list it in the function's `throws`"
+			+ "483: warning: `P` is not caught here; catch it or list it in the function's `throws`; 630: warning: `Q` is not caught here; catch it or list it in the function's `throws`"
 }
 
 test "async defers a generic call's inferred callback errors but not errors evaluating its operands" {
@@ -2531,7 +2626,7 @@ test "async defers a generic call's inferred callback errors but not errors eval
 	assert errors(decls + "export function caught(): i32 {\n" + "\tconst job = async apply(() => inferred())\n"
 		+ "\ttry { return await job } catch (reason: Q) { return 0 }\n}") == ""
 	const nested = decls + "export function launch() { const job = async pass(apply(() => inferred())) }"
-	assert errors(nested) == `${indexOf(nested, "=> inferred()")}: warning: \`Q\` is not caught here; catch it or list it in the function's \`throws\``
+	assert errors(nested) == `${indexOf(nested, "(() => inferred()")}: warning: \`Q\` is not caught here; catch it or list it in the function's \`throws\``
 	const callee = decls + "export function launch() { const job = async choose()() }"
 	assert errors(callee) == `${indexOf(callee, "choose()()") + 6}: warning: \`P\` is not caught here; catch it or list it in the function's \`throws\``
 	const uncaught = decls + "export function run(): i32 { return await async apply(() => inferred()) }"
@@ -2584,7 +2679,9 @@ function second(): i32 {
 }`
 	assert errors(method) == `${indexOf(method, "await")}: warning: \`P\` is not caught here; catch it or list it in the function's \`throws\``
 	const cycle = thrown + `function loop(): i32 { const job = async loop(); return parse("") }`
-	assert errors(cycle) == `${indexOf(cycle, "async")}: warning: cannot infer the errors of this call, as they depend on themselves; list them in the function's \`throws\``
+	assert errors(cycle) == ""
+	assert errors(`${cycle}\nexport function f(): i32 { return loop() }`)
+		== `${cycle.length + 39}: warning: \`P\` is not caught here; catch it or list it in the function's \`throws\``
 }
 
 test "races include all deferred errors and spawn also lists Trap" {
@@ -3386,5 +3483,147 @@ class S { s = ""; ...Bx[i32] }
 	assert said(`${c}function f(x: P | Q): string { return x.mm("y") }`) == no("P | Q")
 	assert said(`${c}function f(x: P | R): string { return x.mm[i32](1) }`) == no("P | R")
 	assert said(`${c}interface I extends P | R {}\nfunction f[T extends I](x: T): string { return x.mm("y") }`) == no("T")
+	const listing = replace(c, "mm[X](x: X): string {", "mm[X](x: X): string throws A {")
+	assert said(`${listing}function f(x: P | Q): string throws i32 | string { return x.mm("y") }`) == no("P | Q")
 	assert said(`${c}function f(x: P | S): string { return x.mm("y") }\nfunction g(x: P | R): i32 { return x.n(1) }`) == ""
+}
+
+/// What body is told, without where, of a `bad` that throws a P it does not list, declared before body, which shall be
+/// what it is told of one that lists it, and of either declared after. `THROWS` in body is its list too.
+function told(body: string): string {
+	const verdict = (lists: bool, first: bool): string => {
+		const list = if (lists) " throws P" else ""
+		const [bad, rest] = [`function bad(): void${list} { throw new P() }\n`, replace(body, " THROWS", list)]
+		const src = `${thrown}${if (first) bad else ""}${rest}\n${if (first) "" else bad}`
+		const es = split(replace(errors(src), "; catch it or list it in the function's `throws`", ""), "; ")
+		return es.map(m => if (m == "") m else m.slice(indexOf(m, ": ") + 2, m.length)).join("; ")
+	}
+	const as = verdict(true, true)
+	assert verdict(false, true) == as && verdict(false, false) == as && verdict(true, false) == as
+	return as
+}
+
+test "errors a function does not list are its type's as if it did" {
+	const differ = "warning: expected () => null, got () => null throws P, whose thrown errors differ"
+	const escapes = "warning: `P` is not caught here"
+	const take = "function take(f: () => void) {}\n"
+	assert told(`${take}export function a() { take(bad) }`) == differ
+	assert told(`${take}export function a() { take(() => bad()) }`) == differ
+	assert told(`${take}export function a() { const fs = [() => {}, bad]; take(fs[0]) }`) == differ
+	assert told(`${take}class C { static s(): void THROWS { bad() } }\nexport function a() { take(C.s) }`) == differ
+	assert told("export function a() { const fs: (string | (() => void))[] = [\"\", bad] }")
+		== "warning: expected string | () => null, got () => null throws P, whose thrown errors differ"
+	assert told("export function a() { const o = { m: () => bad() }; const p: { m: () => void } = o }")
+		== "warning: expected { m: () => null }, got { m: () => null throws P }, whose thrown errors differ"
+	assert told("interface I { m(): void }\nclass C { m(): void THROWS { bad() } }\nexport function a() { const i: I = new C() }")
+		== "warning: expected I, got C, whose thrown errors differ"
+	assert told("export function a() { const f = bad; f() }") == escapes
+	assert told("export function a() { let f = () => {}; f = bad }") == differ
+	assert told("export function a() { const f = () => { try { bad() } catch (e: P) {} }; const g = () => f(); g() }") == ""
+	assert told("export function a() { const f = () => bad(); const g = () => f(); g() }") == escapes
+	assert told("class C { constructor() THROWS { bad() } }\nfunction make(): C THROWS { return new C() }\n"
+		+ "export function a() { make() }") == escapes
+	assert told("class I { next(): bool THROWS { bad(); return false }; current(): i32 { return 0 } }\n"
+		+ "export function a() { for (const x of new I()) {} }") == escapes
+	assert told("function p(n: i32): void THROWS { if (n > 0) { q(n - 1) } }\nfunction q(n: i32): void THROWS { p(n); bad() }\n"
+		+ "export function a() { p(1) }") == escapes
+	assert told("export function a() { const j = async bad(); try { await j } catch (e: P) {} }")
+		== ""
+}
+
+test "an error param stands for the errors inferred of the function given" {
+	const escapes = "warning: `P` is not caught here"
+	const later = "function later[E](f: () => void throws E): () => void throws E { return f }\n"
+	for (const f of ["bad", "() => bad()"]) {
+		assert told(`${later}export function a() { const t = later(${f}); try { t() } catch (e: P) {} }`) == ""
+		assert told(`${later}export function a() { const t = later(${f}); t() }`) == escapes
+		const task = "class Task[E] { private f: () => void throws E; constructor(f: () => void throws E) { this.f = f }\n"
+			+ "\trun(): void throws E { this.f() } }\n"
+		assert told(`${task}export function a() { const t = new Task(${f}); try { t.run() } catch (e: P) {}; t.run() }`)
+			== escapes
+		const result = "function result[E](f: () => void throws E): E | null { try { f() } catch (e: E) { return e }; return null }\n"
+		assert told(`${result}export function a() { const p = result(${f}); const q: Q | null = p }`)
+			== "expected Q | null, got P | null"
+		const handle = "function handle[E](f: () => void throws E, h: (e: E) => void) { try { f() } catch (e: E) { h(e) } }\n"
+		assert told(`${handle}export function a() { handle(${f}, e => print(e.toString())) }`) == ""
+	}
+	const twice = "function twice[E](f: () => void throws E): void throws E { f(); f() }\n"
+	assert told(`${twice}export function a() { twice(() => twice(bad)) }`) == escapes
+	// a generic that does not list its own param's
+	assert told(`${replace(twice, "void throws E {", "void {")}export function a() { twice(() => twice(bad)) }`) == escapes
+	const job = "interface Job[E] { m(): void throws E }\nclass C { m(): void THROWS { bad() } }\n"
+		+ "function run[E](j: Job[E]): void throws E { j.m() }\n"
+	assert told(`${job}export function a() throws P { run(new C()) }`) == ""
+	assert told(`${job}export function a() { run(new C()) }`) == escapes
+	const bound = "class R { r = 1 }\nfunction con[E extends R](f: () => void throws E): void throws E { f() }\n"
+	const src = `${thrown}${bound}export function a() throws P { con(bad) }\nfunction bad() { throw new P() }`
+	assert errors(src) == `${indexOf(src, "(bad)")}: \`P\` does not satisfy \`E extends R\``
+	// as the type of its own result would depend on them
+	const self = `${thrown}function result[T, E](f: () => T throws E): T | E { try { return f() } catch (e: E) { return e } }
+function a(): i32 { const r = result(() => a()); throw new P() }`
+	assert errors(self) == `${indexOf(self, "result(() ")}: cannot infer these errors, as they depend on themselves; list them in the function's \`throws\``
+}
+
+test "a generic's inferred errors are of its type args" {
+	const box = "class Box[T] { x: T; constructor(x: T) { this.x = x }\n\ttoString(): string { return \"b\" } }\n"
+	const generic = `${box}function gen[T](x: T): void { throw new Box(x) }\n`
+	const runs = `${generic}function runs(f: (x: i32) => void throws Box[i32]) {}\n`
+	assert errors(`${runs}export function a() { runs(gen); runs(x => gen(x)); const f = gen[i32]; runs(f) }`) == ""
+	const of = (call: string): string => {
+		const e = errors(`${generic}class St[T] { push(x: T) { gen(x) } }
+interface Push { push(x: i32): void }
+export function a() { ${call} }`)
+		return e.slice(indexOf(e, ": ") + 2, e.length)
+	}
+	const escapes = "warning: `Box[i32]` is not caught here; catch it or list it in the function's `throws`"
+	assert of("gen(1)") == escapes
+	assert of("const f = gen[i32]; f(1)") == escapes
+	assert of("new St[i32]().push(1)") == escapes
+	assert of("const f = new St[i32]().push; f(1)") == escapes
+	assert of("const p: Push = new St[i32]()") == "warning: expected Push, got St[i32], whose thrown errors differ"
+	// one that grows without end
+	assert startsWith(errors(`${box}function f[T](x: T): void { f(new Box(x)); throw new Box(x) }\nexport function a() { f(1) }`),
+		"176: warning: `Box[i32]` is not caught here")
+}
+
+test "a reflected function's type is the one its declaration names, as it throws nothing" {
+	assert errors(`type Get = () => string
+class Api { hello(): string { return "hello" } }
+function hello(): string { return "" }
+function f() {
+	const m: { name: string, owner: typeof Api, type: typeof Get, kind: "method" } = Api.hello
+	const t: typeof Get = typeof hello
+}`) == ""
+}
+
+test "what a module's functions throw is the same linked as checked" {
+	const files = ["lib.bob", `class P { toString(): string { return "p" } }
+class Box[T] { x: T; constructor(x: T) { this.x = x }
+	toString(): string { return "b" } }
+class C { m() { throw new P() }
+	n(): void { this.m() } }
+export const c = new C()
+function gen[T](x: T): void { throw new Box(x) }
+export const g = gen[i32]
+export const f = () => { throw new P() }
+export const o = { a: () => gen(1), b: gen[string] }
+function local(): void {
+	class L { toString(): string { return "l" } }
+	throw new L()
+}
+export function twice() { try { local() } catch {} }
+export class D[T] { x: T
+	constructor(x: T) { this.x = x }
+	private bad(): void { throw new Box(this.x) }
+	g = () => this.bad() }`]
+	const src = `import { c, g, f, o, D, twice } from "./lib"
+function take(x: () => void) { }
+export function a() { c.m() }
+export function b() { c.n() }
+export function d() { g(1); f() }
+export function e() { o.a(); o.b("") }
+export function h() { take(o.a); take(new D("").g); new D(1).g(); twice() }`
+	const out = lowered(src, files, new HashMap[string, string]())
+	assert lowered(src, [], bundled(["lib.bob"], files)) == out
+	assert split(out, "is not caught here").length == 8
 }

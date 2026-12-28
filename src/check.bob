@@ -11,6 +11,7 @@ import { readFile } from "../std/fs"
 import { dir, join, rel } from "../std/fs/path"
 import { max } from "../std/math"
 import { codePoint, quoted, split, trim, unquoted } from "../std/string"
+import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
@@ -27,9 +28,9 @@ import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, Package, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, I32, Kind as TypeKind, Null, String, String16, String32, Type, U8,
-	UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, fields, fillWith, itemOf,
-	iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
-	promoter, ranks, readonlyOf, setOf, small, spells } from "./type"
+	UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, errorsKnown, fields, fillWith,
+	itemOf, iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
+	promoter, ranks, readonlyOf, setOf, small, sources, spells } from "./type"
 import { idOf } from "../std/hash"
 
 /// The exports of preludeModules that every module sees without importing them.
@@ -54,7 +55,7 @@ function readOpt(p: string): string | null {
 /// handed on.
 export function check(paths: string[], includes: string[] = [],
 	read: (path: string) => string | null = readOpt, next: Checked = new Ignore(), lift = new Lift(),
-	more: () => string[] = () => [], keep = true): TypeError[] {
+	more: () => string[] = () => [], keep = true): TypeError[] throws IoError | ParseError {
 	info = new HashMap[i32, HashMap[string, Member]]()
 	fills = new HashMap[i32, () => void]()
 	fillWith(t => {
@@ -119,7 +120,7 @@ let info = new HashMap[i32, HashMap[string, Member]]()
 /// checks put off until the declaration being checked is done, as they ask for members not declared yet (satisfying).
 let fills = new HashMap[i32, () => void]()
 let filling = 0
-let deferred: (() => void)[] = []
+let deferred: (() => void throws Failed)[] = []
 /// The classes of builtin/tag.bob, by name.
 let tagTypes = new HashMap[string, Type]()
 /// builtin/type.bob's Type, of any type as a value ([Reflection]); until declared, a class no value is of.
@@ -171,12 +172,6 @@ function special(path: string, name: string, t: Type) {
 	}
 }
 
-function runDeferred() {
-	while (deferred.length > 0) {
-		deferred.pop()()
-	}
-}
-
 /// Hashes a type by its identity.
 class ById {
 	static hash(t: Type): u64 { return t.id as u64 }
@@ -209,52 +204,44 @@ export class Member {
 	entry = -1
 }
 
-/// What a function or method may throw ([try, throw]): the types it lists, else those inferred from its body's sites.
+/// What the body of a function or method may throw ([try, throw]).
 class Errors {
-	types: Type[]
-	owner: Decl | null = null
-	method: Member | null = null
-	solved = false
-	/// Whether types are listed, not inferred: as it lists them, or is exported or main and lists none, or once its
-	/// module's inferred them.
+	/// Those it lists, or those inferred so far.
+	types: Type[] = []
+	/// Whether it lists them, or is exported or main, so that none are inferred.
 	listed = false
-	/// Where a type it lists is added: after its list, or else its signature, in its module's source if checked from it.
+	/// What stands for them in its type where they are inferred (Type.inferred), else null.
+	inferred: Type | null = null
+	/// Checks the body, null from when that begins; and whether it is checked, and types has what its sites throw.
+	check: (() => void throws Failed) | null = null
+	checked = false
+	solved = false
+	/// Where a type it lists is added: after its list, or else its signature, in its module's source.
 	end = -1
-	/// The type params in scope there, which hide what the module declares; none unless a language server asks.
+	/// The type params in scope there, which hide what the module declares.
 	params: Type[] = noTypes
-	/// The throws and calls in its body, and the sites calling it.
+	/// The throws and calls in its body, and those anywhere that throw what is inferred of it.
 	sites: Site[] = []
 	callers: Site[] = []
-
-	constructor(types: Type[] = [], listed = false) {
-		this.types = types
-		this.listed = listed
-	}
 }
 
-/// A throw or call.
+/// A throw or call, for one of the types it may throw.
 class Site {
 	at: ...Loc
-	/// The types it may throw.
-	from: Errors
+	/// The type, or what stands for those inferred of the function called.
+	error: Type
 	/// The errors of the function it is in.
 	in: Errors
-	/// The types its callee's type lists, or that it throws, which an arrow's type takes.
-	listed: Type[]
 	/// The types a catch around it takes, null for any.
-	caught: (Type | null)[] = []
+	caught: (Type | null)[]
 
-	constructor(at: Loc, from: Errors, in: Errors, listed: Type[]) {
+	constructor(at: Loc, error: Type, in: Errors, caught: (Type | null)[]) {
 		this.at = { ...at }
-		this.from = from
+		this.error = error
 		this.in = in
-		this.listed = listed
+		this.caught = caught
 	}
 
-	/// The types it lets escape.
-	escaping(): Type[] { return this.from.types.filter(t => this.passes(t)) }
-	/// Whether it lets t escape; a type param's are unchecked, as what it stands for is not known here.
-	passes(t: Type): bool { return t.kind != "param" && !this.catches(t) }
 	catches(t: Type): bool { return this.caught.some(c => c == null || t.fits(c)) }
 }
 
@@ -652,7 +639,7 @@ class Modules {
 	/// spec embedded, or why there is none ([C headers]). Tagged, it is a module of its own, its key ending so, a
 	/// deflated file's then by the level it is deflated at, which lowering and src/js.bob know it by.
 	header(importer: string, spec: string, names: string[],
-		tag: string): Module | string throws CompileError | IoError {
+		tag: string): Module | string throws CompileError | IoError | ParseError {
 		const includes = searched(this.includes)
 		const user = this.user(importer)
 		const ts = tag == "TypeScript"
@@ -953,7 +940,7 @@ class Module {
 	handed: ((next: Checked) => void)[] = []
 	warnings: TypeError[] = []
 	/// Of one linked, how its names are bound, until they are.
-	link: (() => void) | null = null
+	link: (() => void throws ParseError) | null = null
 
 	constructor(path: string) { this.path = path }
 
@@ -970,7 +957,7 @@ class Module {
 /// checked, each decl known to lift by its checker type, as one checked and lowered is, made of its exact type
 /// (Decl.exact). What the checker keeps of a declaration but a decl does not tell is lost: a literal type spelled
 /// otherwise than quoted spells it, a type a const holds, the value of an untyped int const but a literal, negated or not,
-/// the errors a function infers rather than lists, and what its tags warn of.
+/// an error a function infers of a class declared in one, and what its tags warn of.
 class Linked {
 	private lift: Lift
 	private p: Program
@@ -984,7 +971,8 @@ class Linked {
 
 	/// The module at path, of its top-level decls but tests, done, bound once imported (Module.bound) but builtin/'s;
 	/// null if lift has none, loading those it uses by load (Lift.module).
-	module(path: string, load: (path: string) => bool): Module | null throws CompileError {
+	module(path: string, load: (path: string) => bool throws IoError | ParseError):
+		Module | null throws CompileError | ParseError {
 		const m = this.lift.module(path, load)
 		if (m < 0) {
 			return null
@@ -1023,7 +1011,6 @@ class Linked {
 		b.entry = d
 		b.c = this.c(d)
 		b.decl = this.decl(d)
-		b.decl.errors = this.errors(d)
 		b.params = if (x.kind == decl.Alias) this.params(d) else if (isType) t.params ?? noTypes else noTypes
 		if (x.kind == decl.Var && readonly) {
 			const v = if (t == UntypedInt) this.value(d) else null
@@ -1102,7 +1089,7 @@ class Linked {
 		return null
 	}
 
-	/// The checker's declaration of decl d, done and declared ahead, as it is to lowering.
+	/// The checker's declaration of decl d, done.
 	private decl(d: i32): Decl {
 		const x = this.p.decls[d]
 		const name = this.p.strings[x.name]
@@ -1112,14 +1099,6 @@ class Linked {
 		e.lets = (x.mods & decl.UsesLet) != 0
 		e.users = null // summarized, like a module already checked from source
 		e.state = "done"
-		e.ahead = true
-		return e
-	}
-
-	/// The errors of function d, those it lists.
-	private errors(d: i32): Errors {
-		const e = new Errors(this.p.lists[this.p.decls[d].throws].map(t => this.type(t)))
-		e.listed = true
 		return e
 	}
 
@@ -1180,7 +1159,6 @@ class Linked {
 			a.method = y.kind == decl.Function
 			f.method = a.method
 			a.writes = (y.mods & decl.Writes) != 0
-			a.errors = this.errors(m)
 			a.c = this.c(m)
 			if (t.kind == "class" && (f.static || y.kind == decl.Function) && f.name != "constructor") {
 				a.decl = this.decl(m)
@@ -1310,8 +1288,6 @@ class Decl {
 	eager = false
 	/// Dropped once handed on.
 	node: Node | null
-	/// Whether it was declared to the next stage ahead of being handed on.
-	ahead = false
 	kind: Syntax | "token"
 	/// The name a variable is reported by, in src, its module's source or, declared ahead, the name; and whether it is
 	/// a let.
@@ -1323,9 +1299,6 @@ class Decl {
 	/// Whether a check in it failed, so that it is not handed on.
 	failed = false
 	state: "new" | "busy" | "done" = "new"
-	/// The top-level declarations it references, and the last that recorded it as one.
-	deps: Decl[] = []
-	depOf: Decl | null = null
 	/// Declarations in this module that use this one, until the module is checked.
 	users: Decl[] | null = []
 	/// The latest variable needed, the next declaration on the path to it, and whether it is a let.
@@ -1515,6 +1488,8 @@ class Fn {
 	failed = false
 	/// Those of a function or method, whose sites it notes; null where unchecked.
 	errors: Errors | null = null
+	/// The type params in scope in it.
+	params: Type[] = noTypes
 	/// The class this is the constructor of, which assigns its readonly fields on this.
 	builds: Type | null = null
 
@@ -1575,7 +1550,6 @@ class Checker {
 	/// one of them are not yet wanted as, but give the literal their shape ([Generics]).
 	private inferring: Type[] = []
 	private inferredArgs: (Type | null)[] = []
-	private inferringDeferred = false
 	/// The narrowings to undo, with what each binding was narrowed to before.
 	private undo: Narrowing[] = []
 	/// The bindings narrowing params that no name declares, as the type of each of `typeInfo[T].fields` ([Reflection]).
@@ -1590,7 +1564,7 @@ class Checker {
 	private paths: Binding[] = []
 	/// How many calls have been checked, each of which narrows the member paths to none.
 	private called = 0
-	/// Those of the functions, methods and arrows whose bodies are checked.
+	/// Those of the functions, methods and arrows whose bodies are checked, but of an arrow whose errors are all known.
 	private throwing: Errors[] = []
 	/// The method whose body is checked, whose receiver is `this`; the methods each calls on `this` or a member of it;
 	/// and the writes of a frozen const by each method or directly (written), with the error each is ([Modules]).
@@ -1601,7 +1575,11 @@ class Checker {
 	private settled: Decl[] = []
 	/// The call of an async or spawn being checked, whose errors belong to its future.
 	private deferred: Node | null = null
-	private pendingFutures: [Errors, Loc, Type[]][] = []
+	/// The errors each type of inferred ones stands for, by its id (Type.inferred), and the values that fit their types
+	/// only without their errors as known where they were checked, looked at again once all are, with the message for
+	/// one that does not.
+	private inferredErrors = new HashMap[i32, Errors]()
+	private misfits: [Type, Type, Loc, () => string][] = []
 	/// The declaration of C named last in the statement or declaration being checked, which a type inferred there may
 	/// come from ([C headers]); a C file's declaration names itself.
 	private c = ""
@@ -1673,14 +1651,14 @@ class Checker {
 		}
 		for (const d of ds) {
 			this.signature(d)
-			runDeferred()
+			this.runDeferred()
 		}
 		for (const d of ds) {
 			this.settle(d)
-			runDeferred()
-			this.handOn()
+			this.runDeferred()
 		}
 		this.escapes()
+		this.handOn()
 		this.reportFrozen()
 		// Class members are checked on demand, so merge them back into source order within each phase.
 		stableSort(this.vars, (a, b) => if (a.mutable == b.mutable) a.pos < b.pos else !a.mutable)
@@ -1749,22 +1727,25 @@ class Checker {
 		}
 	}
 
-	/// Infers the errors of the functions that do not list theirs, then warns of each type another lets escape but does
-	/// not list, once, where it first escapes and no comment expects it ([Warnings]), but in a test file; it is not added to its errors, so no caller is warned
-	/// of it again ([try, throw]). Then all are listed, so that no module checked after notes its calls of them (thrown).
+	/// Infers the errors of the functions that do not list theirs and checks again what rested on them (misfits), then
+	/// warns of each type another lets escape but does not list, once, where it first escapes and no comment expects it
+	/// ([Warnings]), but in a test file; it is not added to its errors, so no caller is warned of it again ([try,
+	/// throw]).
 	private escapes() {
-		this.propagate(this.throwing.filter(source => !source.listed && !source.solved))
+		this.solve(this.throwing.filter(e => e.inferred != null && !e.solved))
 		const tests = endsWith(this.m.path, ".test.bob")
-		for (const [source, at, known] of this.pendingFutures) {
-			if (!tests && source.types.some(error => !known.some(listed => error.fits(listed)))) {
-				this.report(at,
-					"cannot infer the errors of this call, as they depend on themselves; list them in the function's `throws`", "errors")
+		for (const [v, t, at, unfit] of this.misfits) {
+			if (!v.fits(t)) {
+				this.report(at, unfit())
+			} else if (!tests && !v.fitsStrictly(t)) {
+				this.report(at, `expected ${show(t)}, got ${show(v)}, whose thrown errors differ`, "errors")
 			}
 		}
-		for (const e of this.throwing.filter(e => e.listed && !tests)) {
+		for (const e of this.throwing.filter(e => e.inferred == null && !tests)) {
 			const known = [...e.types]
 			for (const s of e.sites) {
-				for (const t of s.escaping()) {
+				// A type param's are unchecked, as what it stands for is not known here.
+				for (const t of s.error.known().alternatives().filter(t => t.kind != "param" && !s.catches(t))) {
 					if (this.p.expectations.length > 0
 						&& !e.types.some(u => t.fits(u))
 						&& this.p.expects("errors", s.at.pos)) {
@@ -1777,9 +1758,6 @@ class Checker {
 					}
 				}
 			}
-		}
-		for (const e of this.throwing) {
-			e.listed = true
 		}
 	}
 
@@ -1834,70 +1812,97 @@ class Checker {
 		return null
 	}
 
-	private prepareErrors(source: Errors) {
-		const owner = source.owner
-		if (owner == null) {
-			return
-		}
-		if (owner.state == "new") {
-			this.settle(owner)
-		} else if (owner.state == "busy" && source.method?.decl != null) {
-			const method = source.method!
-			this.within(owner, () => this.apart(() => {
-				this.host = owner.nominal!
-				this.locals.enter()
-				this.typeParams(owner.node!, this.host!.params ?? noTypes, false)
-				this.methodBody(method.decl!.node!, method, this.host!, null, null)
-				this.locals.leave()
-			}))
-		}
+	/// What stands for the errors e inferred, of a function with type params ps in scope, in its type ([Function
+	/// types]).
+	private inferredOf(e: Errors, ps: Type[]): Type {
+		const t = e.inferred ?? Type.inferred(ps)
+		e.inferred = t
+		this.inferredErrors.set(t.id, e)
+		return t
 	}
 
-	private futureErrors(root: Errors, at: Loc): Type[] {
-		if (root.listed || root.solved) {
-			return root.types
+	/// The errors that t, inferred ones not known yet, are of.
+	private errorsOf(t: Type): Errors { return this.inferredErrors.get(t.root().id)! }
+
+	/// The type params in scope: of the class whose body is being checked, and of the functions, with ps of a new one.
+	private scope(ps: Type[]): Type[] {
+		const outer = this.fn?.params ?? noTypes
+		return [...outer, ...(this.host?.params ?? noTypes).filter(p => !outer.includes(p)), ...ps]
+	}
+
+	/// t, the type of a value at p, with any inferred errors it is a value of known, as the type arg an error param
+	/// gets may be a value's too ([Generics]): the bodies they are inferred from are checked first.
+	private valued(t: Type, p: Node): Type {
+		if (!t.infers || !t.alternatives().some(m => m.kind == "inferred")) {
+			return t
 		}
-		const todo = [root]
 		const batch: Errors[] = []
-		const seen = new Set[u64]()
-		let complete = true
+		const todo = sources(t.known())
 		while (todo.length > 0) {
-			const source = todo.pop()
-			if (source.listed || source.solved || !seen.add(idOf(source))) { continue }
-			this.prepareErrors(source)
-			if (source.listed || source.solved) { continue }
-			if (source.owner?.state == "busy") {
-				complete = false
+			const e = this.errorsOf(todo.pop())
+			if (e.solved || batch.includes(e)) {
 				continue
 			}
-			batch.push(source)
-			for (const site of source.sites) {
-				if (!site.from.listed) {
-					todo.push(site.from)
-				}
+			e.check?.()
+			if (!e.checked) {
+				throw this.error(start(p),
+					"cannot infer these errors, as they depend on themselves; list them in the function's `throws`")
+			}
+			batch.push(e)
+			for (const s of e.sites) {
+				todo.push(...sources(s.error))
 			}
 		}
-		this.propagate(batch)
-		if (!complete) {
-			for (const source of batch) {
-				source.solved = false
-			}
-			this.pendingFutures.push([root, at, [...root.types]])
-		}
-		return root.types
+		this.solve(batch)
+		return t.known()
 	}
 
-	private propagate(batch: Errors[]) {
-		for (const source of batch) {
-			source.solved = true
+	/// Infers the errors of batch, whose bodies are checked, as are those of all they call: each site's go to its
+	/// function's, and on to the sites that throw those.
+	private solve(batch: Errors[]) {
+		const todo: [Site, Type][] = []
+		const begin = (s: Site) => {
+			const ts = if (s.error.kind == "inferred") this.errorsOf(s.error).types else [s.error]
+			for (const t of ts) {
+				todo.push([s, if (s.error.kind == "inferred") s.error.of(t) else t])
+			}
 		}
-		for (const source of batch) {
-			for (const site of source.sites) {
-				for (const error of site.escaping()) {
-					this.escape(source, error)
+		for (const e of batch) {
+			e.solved = true
+			for (const s of e.sites) {
+				begin(s)
+			}
+		}
+		while (todo.length > 0) {
+			const [s, t] = todo.pop()
+			const e = s.in
+			for (const m of if (e.solved) t.alternatives() else []) {
+				if (m.kind == "inferred") {
+					// those of a function given for a type param the function called throws
+					if (!e.sites.some(o => o.error == m && o.at.pos == s.at.pos)) {
+						begin(this.site(s.at, m, e, s.caught))
+					}
+				} else if (!s.catches(m) && add(e.types, m)) {
+					for (const c of e.callers) {
+						const u = c.error.of(m)
+						if (u == m || !u.grown()) {
+							todo.push([c, u])
+						}
+					}
 				}
 			}
 		}
+		errorsKnown(batch.map(e => [e.inferred!, Type.union(e.types)]))
+	}
+
+	/// Notes that error, or those it stands for, may be thrown at at in the function of errors e.
+	private site(at: Loc, error: Type, e: Errors, caught: (Type | null)[]): Site {
+		const s = new Site(at, error, e, caught)
+		e.sites.push(s)
+		if (error.kind == "inferred") {
+			this.errorsOf(error).callers.push(s)
+		}
+		return s
 	}
 
 	/// Settles which methods write their receivers, each calling one that does on `this` or a member of it too, then
@@ -1916,21 +1921,6 @@ class Checker {
 		for (const [m, at, msg] of this.frozen) {
 			if (m.writes) {
 				this.report(at, msg)
-			}
-		}
-	}
-
-	/// Adds t to the errors e of a function that does not list them, and to those of its callers it escapes to.
-	private escape(e: Errors, t: Type) {
-		const todo = [e]
-		while (todo.length > 0) {
-			const x = todo.pop()
-			if (x.solved && add(x.types, t)) {
-				for (const s of x.callers) {
-					if (s.passes(t)) {
-						todo.push(s.in)
-					}
-				}
 			}
 		}
 	}
@@ -1991,7 +1981,7 @@ class Checker {
 		}
 		d.errors.listed = isTok(n.parts![0], "export") || this.text(names[0].t) == "main"
 		if (n.kind == "function") {
-			d.errors.owner = d
+			d.errors.check = () => this.settle(d)
 		}
 		if (n.kind == "class") {
 			d.nominal = this.nominal(n, d)
@@ -2187,53 +2177,27 @@ class Checker {
 			d.warning = this.warning(n)
 		})
 		d.state = "done"
-		d.errors.owner = null
-		if (d.failed) {
-			if (handsOnFailed) {
-				this.modules.decl(n, this.m.path, this.src)
-			}
+		if (d.failed && !handsOnFailed) {
 			d.node = null
 		} else {
 			this.settled.push(d)
 		}
 	}
 
-	/// Hands on the declarations settled, in order, once each they refer to is typed whole and declared ahead; completing
-	/// one may settle more, which join them.
+	/// Hands on the declarations settled, in order, once all the module's are, as only then is what each may throw
+	/// known; first declares them to the next stage, so that it sees whole what one it lowers refers to; not a test,
+	/// which nothing refers to.
 	private handOn() {
-		let i = 0
-		while (i < this.settled.length) {
-			this.complete(this.settled[i])
-			this.ahead(this.settled[i])
-			i++
+		for (const d of this.settled) {
+			if (d.kind != "test") {
+				this.modules.declare(d.node!, this.m.path, this.src)
+			}
 		}
 		for (const d of this.settled) {
 			this.modules.decl(d.node!, this.m.path, this.src)
 			d.node = null
 		}
 		this.settled = []
-	}
-
-	/// Fills in the members of the classes and interfaces d depends on that are not handed on yet, and declares them to
-	/// the next stage ahead, so that it sees them whole; they are this module's, as those imported are handed on.
-	private complete(d: Decl) {
-		for (const e of d.deps) {
-			if (e.state != "done" && !e.ahead) {
-				if (e.nominal != null) {
-					members(e.nominal)
-				}
-				this.ahead(e)
-				this.complete(e)
-			}
-		}
-	}
-
-	/// Declares d to the next stage ahead of handing it on, once; not a test, which nothing refers to.
-	private ahead(d: Decl) {
-		if (!d.ahead && d.kind != "test") {
-			d.ahead = true
-			this.modules.declare(d.node!, this.m.path, this.src)
-		}
 	}
 
 	/// Runs f to check d, apart from what is being checked now.
@@ -2432,7 +2396,7 @@ class Checker {
 			case "var": return this.variable(n)
 			case "function":
 				const f = this.declared(name, null, false)
-				const t = this.function(n, f, true, f.decl?.errors ?? null)
+				const t = this.function(n, f, true, f.decl?.errors ?? new Errors())
 				f.type = t
 				f.c = this.c
 				name.type = t
@@ -2666,7 +2630,8 @@ class Checker {
 	}
 
 	/// Binds the names of pattern p to the parts of a value of t. A prop without a pattern binds its key.
-	private bind(p: Node, t: Type, mutable: bool) {
+	private bind(p: Node, of: Type, mutable: bool) {
+		const t = this.valued(of, p)
 		p.type = t
 		if (p.kind == "token" || p.kind == "prop") {
 			return this.define(p, t, mutable)
@@ -2788,17 +2753,18 @@ class Checker {
 		const ps = this.paramsOf(n)
 		this.typeParams(n, ps, true)
 		const listed = after(n, "throws")
-		const thrown = this.listing(listed)
+		const scope = this.scope(ps)
+		const infers = errors != null && listed == null && !errors.listed && bodyOf(n) != null
+		const thrown = if (infers) [this.inferredOf(errors!, scope)] else this.listing(listed)
 		if (errors != null && listed != null) {
 			errors.types = thrown
-			errors.listed = true
 		}
 		const params = child(n, "params")!
 		const sig = this.params(params, null, bodies, ps)
 		const ann = after(n, ":")
 		if (errors != null) {
 			errors.end = stop(listed ?? ann ?? params)
-			errors.params = if (handsOnFailed) [...(this.host?.params ?? noTypes), ...ps] else noTypes
+			errors.params = scope
 		}
 		const body = bodyOf(n)
 		this.arrayRest(params)
@@ -2810,10 +2776,20 @@ class Checker {
 		const f = new Fn(result)
 		f.errors = errors
 		f.builds = builds
-		if (bodies && body != null && errors != null) {
+		f.params = scope
+		if (bodies && errors != null) {
+			errors.check = null
 			this.throwing.push(errors)
 		}
-		const [r] = this.naming(() => if (bodies && body != null) this.body(body, f) else result, true)
+		const [r] = this.naming(() => {
+			try {
+				return if (bodies && body != null) this.body(body, f) else result
+			} finally {
+				if (bodies && errors != null) {
+					errors.checked = true
+				}
+			}
+		}, true)
 		if (result == null && f.c != "") {
 			this.c = f.c
 			if (top) {
@@ -2914,10 +2890,10 @@ class Checker {
 	}
 
 	/// The type of a param annotated `T[readonly]` n: a type param of its own, added to ps, constrained by `T[] | string`
-	/// (readonlyOf).
+	/// (readonlyOf), made once.
 	private readonly(n: Node, ps: Type[]): Type {
 		const e = this.annotation(n.parts![0])
-		const t = new Type("param")
+		const t = n.type ?? new Type("param")
 		t.base = Type.union([Type.array(e), String])
 		names.set(t, `${show(e)}[readonly]`)
 		ps.push(t)
@@ -2942,16 +2918,17 @@ class Checker {
 			&& this.text(n.parts![1].t) == "readonly"
 	}
 
-	/// The type params n declares, without their constraints and defaults yet.
+	/// The type params n declares, made once, so that its type is one before and after its body is checked, without
+	/// their constraints and defaults yet.
 	private paramsOf(n: Node): Type[] {
-		const ps: Type[] = []
-		const tp = child(n, "typeParams")
-		for (const p of if (tp == null) [] else tp.parts!) {
-			const t = new Type("param")
-			names.set(t, this.text(p.t).copy())
-			ps.push(t)
-		}
-		return ps
+		return (child(n, "typeParams")?.parts ?? []).map(p => {
+			const t = p.type ?? new Type("param")
+			if (p.type == null) {
+				names.set(t, this.text(p.t).copy())
+				p.type = t
+			}
+			return t
+		})
 	}
 
 	/// Binds the type params ps of n, and if bounds gives them their constraints and defaults ([Generics]).
@@ -3147,6 +3124,10 @@ class Checker {
 	/// class C extends A {}                          // error: no inheritance
 	/// ```
 	private fill(t: Type, n: Node) {
+		const owner = this.owner
+		const user = this.user
+		const locals = this.locals
+		const wall = this.wall
 		this.locals.enter()
 		this.typeParams(n, t.params ?? noTypes, true)
 		this.apart(() => this.tagged(n))
@@ -3200,11 +3181,18 @@ class Checker {
 			f.method = a.method
 			a.errors.listed = isTok(n.parts![0], "export") && !a.hidden
 			if (a.method) {
-				a.errors.owner = this.owner
-				a.errors.method = a
-				if (after(m, "throws") != null) {
-					a.errors.types = f.type.errors ?? noTypes
-					a.errors.listed = true
+				a.errors.check = () => this.within(owner, () => {
+					this.locals = locals
+					this.wall = wall
+					this.host = t
+					this.locals.enter()
+					this.typeParams(n, t.params ?? noTypes, false)
+					this.methodBody(m, a, t, user)
+					this.locals.leave()
+				})
+				if (after(m, "throws") == null && !a.errors.listed && bodyOf(m) != null && f.type.kind == "function") {
+					const ps = f.type.params ?? noTypes
+					f.type = returning(f.type, f.type.base, ps, [this.inferredOf(a.errors, this.scope(ps))])
 				}
 			}
 			a.warning = this.warning(m)
@@ -3546,16 +3534,15 @@ class Checker {
 		return if (this.testing) null else privateTo(t, k, static, this.host)
 	}
 
-	private methodBody(node: Node, member: Member, host: Type, builds: Type | null, user: Decl | null) {
-		member.errors.method = null
+	private methodBody(node: Node, member: Member, host: Type, user: Decl | null) {
 		const static = has(node, "static")
+		const builds = if (!static && this.key(node.t) == "constructor") host else null
 		this.method = if (!static && builds == null) member else null
 		this.self = if (static) null else selfOf(host)
 		this.user = member.decl ?? user
 		this.apart(() => {
 			this.function(node, null, true, member.errors, builds)
 		})
-		member.errors.owner = null
 	}
 
 	/// Checks what a class's type leaves out: that it implements its interfaces, its methods' bodies, and its annotated
@@ -3589,12 +3576,11 @@ class Checker {
 			const m = ms[i]
 			const static = has(m, "static")
 			const a = about(t, this.key(m.t), static)
-			const builds = if (!static && this.key(m.t) == "constructor") t else null
 			this.user = a.decl ?? user
 			this.method = null
 			if (m.kind == "method") {
-				if (a.errors.method != null) {
-					this.methodBody(m, a, t, builds, user)
+				if (a.errors.check != null) {
+					this.methodBody(m, a, t, user)
 				}
 			} else if (fs.length == ms.length
 				&& after(m, ":") != null
@@ -4000,7 +3986,7 @@ class Checker {
 		n.targs = if (ts.length > 0) ts else null
 		n.type = if (n.targs == null) g else g.instantiate(ts)
 		this.runs(m, k, false)
-		this.thrown(start(p), called(if (a.method) a.errors else null, n.type!), n.type!.errors ?? noTypes)
+		this.thrown(start(p), n.type!)
 		return n
 	}
 
@@ -4362,11 +4348,11 @@ class Checker {
 	/// exported class or interface but a private one, and `main` have only the errors they list. A value thrown, or an
 	/// error of a call, is caught by a `catch` whose type it fits, of a `try` whose body holds it; one neither caught
 	/// nor an error of the function is warned of, once per function, where it first escapes, and is not among the
-	/// function's errors after, so that its callers are not warned of it again. A call of a function value, a nested
-	/// function, or a method the receiver's type does not declare itself (of a union, a type param, an embedded or
-	/// extended type) has the errors its type lists ([Function types]). A deferred call's errors are checked at each
-	/// `await` ([Deferred computation]). Errors of a type param, tests, a test file's functions and top-level
-	/// initializers are unchecked.
+	/// function's errors after, so that its callers are not warned of it again. A call has the errors the type of what
+	/// it calls lists, a type parameter in it standing for its argument ([Function types]). A deferred call's errors
+	/// are checked at each `await` ([Deferred computation]). In a function that lists its errors, those of a type
+	/// parameter are unchecked, as are tests, a test file's functions and top-level initializers. The errors inferred
+	/// of a function shall not depend on the type of a value that depends on them.
 	///
 	/// ```
 	/// try { s = 1 + f() } catch (e: i32) { s = e }
@@ -4378,6 +4364,9 @@ class Checker {
 	/// function main() { try { port("80") } catch (e: ParseError) { } }
 	/// function inferred() { parse("") }        // its errors are ParseError
 	/// export function bad() { parse("") }      // warning: `ParseError` is not caught here
+	/// function result[E](f: () => void throws E): E | null { try { f() } catch (e: E) { return e }; return null }
+	/// result(inferred)                         // a ParseError | null
+	/// function own() { const e = result(own) } // error: cannot infer these errors, as they depend on themselves
 	/// ```
 	private tryStmt(n: Node): bool {
 		const f = this.fn
@@ -4464,7 +4453,7 @@ class Checker {
 					this.report(n.t.loc,
 						`\`${show(c)}\` has no \`toString\`; printing the error shows only its fields`, "toString")
 				}
-				this.thrown(n.t.loc, new Errors(ts, true), ts)
+				this.throws(n.t.loc, ts)
 			case "assert":
 				const e = after(n, "throws")
 				if (e == null) {
@@ -4785,7 +4774,7 @@ class Checker {
 
 	/// Checks expression p as expr does, but as the operand of `.`, `[` or `(`, which may be a generic function.
 	private linked(p: Node, want: Type | null): Type {
-		const t = this.refine(this.valueOf(p, want))
+		const t = this.valued(this.refine(this.valueOf(p, want)), p)
 		p.type = t
 		if (!isLink(p)) {
 			this.checkStatic(p)
@@ -5101,11 +5090,6 @@ class Checker {
 		if (d == null && !b.isType && b.depth <= this.wall && this.locals.get(name) == b) {
 			throw this.error(t.loc, `a class inside a function cannot use the function's \`${name}\``)
 		}
-		const owner = this.owner
-		if (d != null && owner != null && d.depOf != owner) {
-			d.depOf = owner
-			owner.deps.push(d)
-		}
 		if (uses && !b.isType) {
 			this.use(d)
 		}
@@ -5254,7 +5238,7 @@ class Checker {
 							throw this.error(start(callee), "an `async` call cannot capture a locally reflected type")
 						}
 					}
-					const errors = this.futureErrors(this.errorsOf(x.parts![0]), n.t.loc)
+					const errors = x.parts![0].type!.errors ?? noTypes
 					const trap = if (op == "spawn") this.prelude.get("Trap")?.type else null
 					return Type.async(result, if (trap == null) errors else [...errors, trap])
 				} finally {
@@ -5324,9 +5308,7 @@ class Checker {
 			throw this.error(start(p), `\`await\` needs a future, got ${phrase(t)}${
 				if (p.kind == "call" && !race) "; a plain call needs no `await`" else ""}`)
 		}
-		if (t.errors != null) {
-			this.thrown(at, new Errors(t.errors, true), t.errors!)
-		}
+		this.thrown(at, t)
 		return t.base!
 	}
 
@@ -5896,14 +5878,14 @@ class Checker {
 			this.report(n.t.loc, `\`${this.source(a)}\` is never null, so \`!\` does nothing`, "redundant",
 				{ title: "Remove !", edits: [[n.t.loc, ""]], imports: [] })
 		}
-		const t = switch (n.kind) {
+		const t = this.valued(switch (n.kind) {
 			case "postfix": this.concrete(a, o.nonNull())
 			case "member": this.field(o, n, assigned)
 			case "index": this.index(o, n, assigned)
 			default: this.call(o.called() ?? o, n, want)
-		}
+		}, n)
 		if (n.kind == "call" && n != this.deferred) {
-			this.thrown(n.t.loc, this.errorsOf(a), a.type!.errors ?? noTypes)
+			this.thrown(n.t.loc, a.type!)
 		}
 		const f = if (a.kind == "index") a.parts![0] else a
 		if (assigned || n.kind == "call" && symbolOf(f) == memSet) {
@@ -6061,7 +6043,7 @@ class Checker {
 		}
 		const c = (if (static != null) alone(r!) else s) ?? methodsOf(o) ?? o
 		const shared = if (s == null) sharing(c, k) else null
-		if (s == null && shared == null && choices(c).length > 1 && isGeneric(t)
+		if (s == null && shared == null && choices(c).length > 1 && t.alternatives().some(isGeneric)
 			&& holders(c, k, false).some(h => h.kind == "class")) {
 			throw this.error(name.loc, `generic method \`${k}\` cannot be called through \`${
 				show(o)}\`, as its types do not have it of one class`)
@@ -6344,38 +6326,15 @@ class Checker {
 		return this.locals.get(name) == null && (this.top.get(name) ?? this.prelude.get(name))?.decl?.kind == "function"
 	}
 
-	/// The errors of a call of callee: of a top-level function or a method, those it lists or infers, unless it lists a
-	/// type param; else those its type, as instantiated for the call, lists.
-	private errorsOf(callee: Node): Errors {
-		const c = if (callee.kind == "index") callee.parts![0] else callee
-		const space = this.namespace(c)
-		const of = (d: Decl | null) => if (d?.kind == "function") d!.errors else null
-		let e: Errors | null = null
-		if (space != null) {
-			e = of(space.exports!.get(this.text(c.parts![1].t))?.decl ?? null)
-		} else if (c.kind == "member") {
-			const o = c.parts![0].type!.nonNull()
-			const s = standsFor(o)
-			const k = this.key(c.parts![1].t)
-			const m = s ?? o.methods() ?? o
-			const a = about(declarer(m, k, s != null) ?? m, k, s != null)
-			e = if (a.method) a.errors else null
-		} else if (isTok(c, "ident")) {
-			e = of(this.find(this.text(c.t))?.decl ?? null)
-		}
-		return called(e, callee.type!)
-	}
+	/// Notes that a call of a function of type f, or awaiting a future of it, at at may throw the errors f lists.
+	private thrown(at: Loc, f: Type) { this.throws(at, f.errors ?? noTypes) }
 
-	/// Notes that the types of from but those of caught may be thrown at at, in the function being checked, and that its
-	/// callee's type lists listed.
-	private thrown(at: Loc, from: Errors, listed: Type[], caught: Type[] = []) {
+	/// Notes that a value of one of ts may be thrown at at, in the function being checked.
+	private throws(at: Loc, ts: Type[]) {
 		const e = this.fn?.errors
-		if (e != null) {
-			const s = new Site(at, from, e, listed)
-			s.caught.push(...caught)
-			e.sites.push(s)
-			if (!from.listed) {
-				from.callers.push(s) // escape reads only those of errors inferred
+		for (const t of if (e == null) [] else ts) {
+			for (const m of t.known().alternatives()) {
+				this.site(at, m, e!, [])
 			}
 		}
 	}
@@ -6517,7 +6476,7 @@ class Checker {
 	private newed(at: Loc, t: Type) {
 		if (t.kind == "class") {
 			this.checkEmbeddedArgs(t, at, true)
-			this.thrown(at, about(t, "constructor").errors, t.member("constructor")?.errors ?? [])
+			this.thrown(at, t.member("constructor") ?? t)
 			this.runs(t, "constructor", false)
 		}
 		for (const e of if (t.kind == "param") t.underlying()?.alternatives() ?? [] else elements(t)) {
@@ -6704,7 +6663,7 @@ class Checker {
 			const part = had ?? (if (cls != null) fieldOf(declarer(cls, name, false) ?? cls, name) else if (w != null) fieldOf(w, name) else null)
 			// an object literal is itself copied into an embedded field, as if assigned to it
 			const inner = ft != null && part?.embedded == true && ft.kind != "fixed" && v?.kind == "object"
-			const t = if (q.kind == "method") this.function(q, null, true)
+			const t = if (q.kind == "method") this.function(q, null, true, new Errors())
 				else if (v == null) this.name(q)
 				else this.expr(v, if (inner) embedding(ft!, true) else ft)
 			if (inner) {
@@ -6790,10 +6749,9 @@ class Checker {
 	///
 	/// An arrow is a closure. Its parameters are typed as in [Functions] or by the function type it is checked against,
 	/// of a union of several by the one taking as many parameters; its result type is the one it declares, else that
-	/// type's, else its body's. Its type lists the errors its body throws and does not catch, a call's those its
-	/// callee's type lists ([try, throw]); passed where a type parameter stands for errors ([Generics]), those its
-	/// calls of functions that list none throw are the call's too. A result type follows parameters in parentheses,
-	/// except a lone untyped `(x)`. An expression body that is an object literal is parenthesized.
+	/// type's, else its body's. Its type lists the errors its body throws and does not catch, its calls' included
+	/// ([try, throw]). A result type follows parameters in parentheses, except a lone untyped `(x)`. An expression body
+	/// that is an object literal is parenthesized.
 	///
 	/// ```
 	/// const double = (x: i32) => x * 2
@@ -6816,7 +6774,9 @@ class Checker {
 		this.arrayRest(n.parts![0])
 		const declared = if (isTok(n.parts![1], ":")) this.annotation(n.parts![2]) else null
 		const f = new Fn(declared ?? w?.base)
-		f.errors = new Errors()
+		const errors = new Errors()
+		f.errors = errors
+		f.params = this.scope(noTypes)
 		const body = arrowBody(n)
 		const outer = this.fn
 		const init = this.init
@@ -6834,15 +6794,15 @@ class Checker {
 		try {
 			const r = if (body.kind == "block") this.naming(() => this.body(body, f), true)[0]
 				else this.returned(body, f.result)
-			const es: Type[] = []
-			for (const s of f.errors!.sites) {
-				for (const e of s.listed.filter(e => !s.catches(e))) {
-					add(es, e)
-				}
+			errors.checked = true
+			const infers = errors.sites.some(s => s.error.kind == "inferred")
+			if (infers) {
+				this.throwing.push(errors)
 			}
-			if (this.inferringDeferred && w?.errors?.some(error => this.inferring.includes(error)) == true) {
-				for (const error of this.futureErrors(f.errors!, n.t.loc)) {
-					add(es, error)
+			const es = if (infers) [this.inferredOf(errors, f.params)] else [] as Type[]
+			for (const s of if (infers) [] else errors.sites) {
+				if (!s.catches(s.error)) {
+					add(es, s.error)
 				}
 			}
 			t = returning(sig, r, [], es)
@@ -6859,12 +6819,6 @@ class Checker {
 		this.checkLocalTypes(n, t, first)
 		if (t.types?.includes(Empty) == true) {
 			throw new Failed()
-		}
-		if (!this.inferringDeferred && w != null && w.errors?.some(e => this.inferring.includes(e)) == true) {
-			// the errors inferred in its module, after, are those of the call it is passed to for a type param's, but
-			// those its type lists, which the param gets, and those the others the param's type lists catch
-			this.throwing.push(f.errors!)
-			this.thrown(n.t.loc, f.errors!, [], [...(w.errors ?? noTypes).filter(e => !this.inferring.includes(e)), ...t.errors ?? noTypes])
 		}
 		n.parts![0].type = t
 		return t
@@ -7350,10 +7304,8 @@ class Checker {
 				const w = if (phase == 0) null else Type.union(ms.map(m => this.partly(m, ps, found, open)))
 				const inferring = this.inferring
 				const inferredArgs = this.inferredArgs
-				const inferringDeferred = this.inferringDeferred
 				this.inferring = ps
 				this.inferredArgs = found
-				this.inferringDeferred = call == this.deferred || f.base?.kind == "async"
 				try {
 					known[i] = if (g != null) this.concrete(a, g, w)
 						else if (phase == 0) this.plain(a)
@@ -7362,10 +7314,15 @@ class Checker {
 				} finally {
 					this.inferring = inferring
 					this.inferredArgs = inferredArgs
-					this.inferringDeferred = inferringDeferred
 				}
 				if (!isGeneric(known[i]!)) {
 					p.unify(known[i]!, ps, found)
+					for (const j of 0 ... ps.length - 1) {
+						const e = found[j]
+						if (e != null && e.infers && f.types!.some(u => typedBy(u, ps[j]))) {
+							found[j] = this.valued(e, a) // as the args after are typed by it
+						}
+					}
 				}
 			}
 		}
@@ -7486,18 +7443,18 @@ class Checker {
 		const e = readonlyOf(p)
 		const t = if (e == null) null else substitute(e, ps.slice(0, args.length), args)
 		const elem = elementOf(v)
-		const fits = () => if (t == null) this.fits(v, c, at) || failed(c)
-			else elem != null && elem.same(t) && this.fits(elem, t, at)
-		const msg = if (t == null) `\`${show(v)}\` does not satisfy \`${show(p)} extends ${show(c)}\``
+		const msg = () => if (t == null) `\`${show(v)}\` does not satisfy \`${show(p)} extends ${show(c)}\``
 			else `expected ${show(t)}[readonly], got ${show(v)}`
+		const fits = () => if (t == null) this.fits(v, c, at, msg) || failed(c)
+			else elem != null && elem.same(t) && this.fits(elem, t, at, msg)
 		if (filling > 0 && !inferred) {
 			deferred.push(() => {
 				if (!fits()) {
-					this.report(at, msg)
+					this.report(at, msg())
 				}
 			})
 		} else if (!fits()) {
-			throw this.error(at, msg)
+			throw this.error(at, msg())
 		}
 		return v
 	}
@@ -7507,6 +7464,14 @@ class Checker {
 		return this.bound(p)?.isType == true
 			|| (p.kind == "paren" || p.kind == "index" || p.kind == "binary" && p.t.kind == "|")
 				&& this.isType(p.parts![0])
+	}
+
+	/// Does the checks put off until now (deferred), each apart, as they are of declarations that failed or not.
+	private runDeferred() {
+		while (deferred.length > 0) {
+			const f = deferred.pop()
+			this.apart(f)
+		}
 	}
 
 	/// The type p, of type v, has where a value of want is taken: want itself for an untyped integer constant that one of
@@ -7544,15 +7509,16 @@ class Checker {
 	}
 
 	/// Whether v fits t ([Assignability]), which is warned of at at, but in a test file, where it does only without the
-	/// errors its function types list ([Function types]).
-	private fits(v: Type, t: Type, at: Loc): bool {
+	/// errors its function types list ([Function types]); or as far as is known, where it has errors inferred of a
+	/// function, which is reported if it does not once they are (escapes), as unfit says, else as a value's.
+	private fits(v: Type, t: Type, at: Loc, unfit: (() => string) | null = null): bool {
 		// Refining M to null loses its origin. The branch still proves null is a member of T.
 		if (v == Null && t.kind == "param" && this.holders.some(h => h.narrowed == Null && memberOf(h.type!, t))) {
 			return true
 		}
 		const fits = v.fits(t)
-		if (fits && !endsWith(this.m.path, ".test.bob") && !v.fitsStrictly(t)) {
-			this.report(at, `expected ${show(t)}, got ${show(v)}, whose thrown errors differ`, "errors")
+		if (fits && !v.fitsStrictly(t)) {
+			this.misfits.push([v, t, { ...at }, unfit ?? (() => mismatch(t, v))])
 		}
 		return fits
 	}
@@ -8069,10 +8035,10 @@ export function promotion(t: Type, name: string): Field[] {
 	}
 }
 
-/// The errors a call of a function of type f may throw: e, those its decl lists or infers, unless it lists a type param;
-/// else those f lists.
-function called(e: Errors | null, f: Type): Errors {
-	return if (e != null && !(e.listed && e.types.some(t => t.kind == "param"))) e else new Errors(f.errors ?? noTypes, true)
+/// Whether a value of t has p in its type but as an error.
+function typedBy(t: Type, p: Type): bool {
+	const n = t.parts().length - (t.errors?.length ?? 0)
+	return t == p || t.parts().slice(0, n).some(u => typedBy(u, p))
 }
 
 /// No fields, shared.

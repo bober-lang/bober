@@ -53,7 +53,7 @@ export function readSource(path: string): string | null {
 export function lower(paths: string[], dirs: string[] = [], cache: string[] = [],
 	read: (path: string) => string | null = readSource, digest: (path: string) => u64 = hashed,
 	pick: (lift: Lift) => string[] | null = _ => null,
-	holds: (lift: Lift) => bool = _ => true): Program throws CompileError | IoError | ParseError {
+	holds: (lift: Lift) => bool throws ParseError = _ => true): Program throws CompileError | IoError | ParseError {
 	const l = new Lower()
 	l.lift.cached(cache, dirs, digest)
 	const some = pick(l.lift)
@@ -252,7 +252,7 @@ class Unit {
 	/// Where the declaration whose type is being lowered is.
 	private at = 0
 	/// What is left to lower of the declaration being declared.
-	private jobs: (() => void)[] = []
+	private jobs: (() => void throws CompileError)[] = []
 	/// By where its node is, each decl declared by one, whose doc comments are those of the node.
 	private owners = new HashMap[i32, i32]()
 	/// By checker type id, the type params of the code a local class or interface is in, which its decl's owners have.
@@ -298,7 +298,7 @@ class Unit {
 
 	/// Declares the decls of top-level declaration n, or gives those declared ahead its types, and returns what is left
 	/// to lower of it; ahead of lowering it, as one lowered before refers to it, what is left is dropped.
-	declare(n: Node): (() => void)[] {
+	declare(n: Node): (() => void throws CompileError)[] {
 		this.jobs = []
 		const name = if (n.kind == "test") n.parts![0] else operands(n)[0]
 		const text = this.text(name.t)
@@ -608,11 +608,12 @@ class Unit {
 		sortBy(m.deps, (a, b) => keys.get(a)! < keys.get(b)!)
 	}
 
-	/// The bytecode type of t, in code g if it is in one. A literal type is its base type unless exact: in a union,
+	/// The bytecode type of `of`, in code g if it is in one. A literal type is its base type unless exact: in a union,
 	/// whose members it tells apart, as a type argument or a type param's constraint or default, or as the declared
 	/// type of a var or member. Exact types keep literals throughout, including in reflected signatures.
 	/// With all, also retain throws and the specific type a Type holds, as the checker links a decl by (Decl.exact).
-	ty(t: Type, exact: bool = false, g: Gen | null = null, all = false): i32 {
+	ty(of: Type, exact: bool = false, g: Gen | null = null, all = false): i32 {
+		const t = of.known()
 		if (t.kind == "param") {
 			return this.param(t, g)
 		}
@@ -727,8 +728,17 @@ class Unit {
 	}
 
 	private withErrors(f: i32, t: Type, g: Gen | null, all: bool): i32 {
-		return if (!all || t.errors == null) f
-			else this.prog.type(kind.Throws, f, this.prog.type(kind.Sum, this.list(t.errors, false, g, all)))
+		// None of a class declared in a function but in code that has it, as a function throwing one is used outside.
+		const es = if (all) t.thrown().filter(e => !this.isLocal(e, g)) else noTypes
+		return if (es.length == 0) f
+			else this.prog.type(kind.Throws, f, this.prog.type(kind.Sum, this.list(es, false, g, all)))
+	}
+
+	/// Whether t is or has a class or interface declared in a function, but where code g, of that function, has it.
+	private isLocal(t: Type, g: Gen | null): bool {
+		const d = this.l.lift.nominals.get((t.generic ?? t).id)
+		return (t.kind == "class" || t.kind == "interface") && (d == null || g == null && this.prog.decls[d].owner >= 0)
+			|| t.parts().some(p => this.isLocal(p, g))
 	}
 
 	private typeParams(ps: Type[]): TypeParam[] {
@@ -782,7 +792,7 @@ class Unit {
 		return d
 	}
 
-	private later(job: () => void) { this.jobs.push(job) }
+	private later(job: () => void throws CompileError) { this.jobs.push(job) }
 
 	private define(d: i32, t: i32, code: Code | null) {
 		this.prog.decls[d].type = t
@@ -1659,10 +1669,10 @@ class Gen {
 	/// The literals of union t in the order of the lowered union, by hash: the checker's, as it made them, is not the
 	/// same in every program.
 	private literals(t: Type): Type[] {
-		const ls = t.alternatives().filter(m => m.kind == "literal")
-		const hash = (m: Type) => this.prog.hash(this.u.ty(m, true, this))
-		sortBy(ls, (a, b) => hash(a) < hash(b))
-		return ls
+		const ls: [u64, Type][] = t.alternatives().filter(m => m.kind == "literal")
+			.map(m => [this.prog.hash(this.u.ty(m, true, this)), m])
+		sortBy(ls, (a, b) => a[0] < b[0])
+		return ls.map(l => l[1])
 	}
 
 	/// Pushes whether string p spells one of string literal types t: its words compared with those of each literal of
@@ -2188,13 +2198,13 @@ class Gen {
 	/// it, and returns its type: a part of the tuple `late` pushes then, or of literal v what temps hold. But one is taken
 	/// into a temp now, a part of what `now` pushes, as storing it makes it (op.Taken), where the place may embed what it
 	/// holds and one before it is a field or element, as storing into that can change what the value refers to.
-	private take(p: Node, v: Node | null, places: Place[], temps: i32[], now: () => void, late: () => void,
-		k = 0): (() => i32)[] {
+	private take(p: Node, v: Node | null, places: Place[], temps: i32[], now: () => void throws CompileError,
+		late: () => void throws CompileError, k = 0): (() => i32 throws CompileError)[] {
 		const t = p.type!
-		const out: (() => i32)[] = []
+		const out: (() => i32 throws CompileError)[] = []
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
-			const part = (whole: () => void) => {
+			const part = (whole: () => void throws CompileError) => {
 				if (temps.length > 0) {
 					this.op(op.Local, temps[i])
 					return this.ty(element(t, i)!)

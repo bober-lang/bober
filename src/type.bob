@@ -34,11 +34,11 @@ import { max, min } from "../std/math"
 import * as number from "./bc/number"
 
 export type Kind = "null" | "bool" | "int" | "float" | "string" | "literal" | "array" | "fixed" | "tuple" | "object"
-	| "class" | "interface" | "function" | "async" | "union" | "param"
+	| "class" | "interface" | "function" | "async" | "union" | "param" | "inferred"
 
 /// A type, a node of the type DAG, told apart by its kind; a field its kind does not use keeps its zero value. A class,
-/// interface or type param is its own type; any other is made once per structure (`intern`), so a type is compared by
-/// identity.
+/// interface or type param is its own type, and so are the errors inferred of a function (Type.inferred); any other is
+/// made once per structure (`intern`), so a type is compared by identity.
 export class Type {
 	kind: Kind
 	/// A literal's text, "" for one of a type, or the member of its param a derived param stands for, "" for the param
@@ -47,15 +47,16 @@ export class Type {
 	/// The order made, which orders a union's members.
 	id: i32
 	/// The type this is built on: a literal's base, a string's or array's class in builtin/, a fixed array's or async's
-	/// element, a function's result, null while unknown, a param's constraint, null if none, or the type a type set
-	/// extends.
+	/// element, a function's result, null while unknown, a param's constraint, null if none, the type a type set
+	/// extends, or the inferred errors one is some of (Type.but).
 	base: Type | null = null
 	/// The generic an instance is of.
 	generic: Type | null = null
-	/// A tuple's elements, a union's members by id, or a function's params' types.
+	/// A tuple's elements, a union's members by id, a function's params' types, or the errors left out (Type.but).
 	types: Type[] | null = null
-	/// A generic's type params, an instance's type args, the param a derived one is of ([Reflection]), the type a
-	/// literal of one is, or the param a fixed array's length is the value of ([Generics]).
+	/// A generic's type params, or of inferred errors those in scope, an instance's type args, the param a derived one
+	/// is of ([Reflection]), the type a literal of one is, or the param a fixed array's length is the value of
+	/// ([Generics]).
 	params: Type[] | null = null
 	/// An object's, class's or interface's members, its statics among them.
 	fields: Field[] | null = null
@@ -66,12 +67,14 @@ export class Type {
 	signed = false
 	/// Whether a tuple's last element or a function's last param is a rest.
 	rest = false
-	/// A param's default.
+	/// A param's default, or the union of what inferred errors are, once known (Type.inferred).
 	fallback: Type | null = null
 	/// Of a distinct type ([Type aliases]), its base's copy: the class standing for its alias, of its args.
 	alias: Type | null = null
 	/// A function's or future's errors, those its type lists, in a union's order ([Function types]).
 	errors: Type[] | null = null
+	/// Whether it is inferred errors, or one of its parts is or has some.
+	infers = false
 	/// This without the errors its function types list, once asked for (bare).
 	bare: Type | null = null
 	/// This or null, and an array of this, once asked for (nullable, Type.array).
@@ -261,6 +264,14 @@ export class Type {
 	/// value holding one is never changed ([Reflection]): `[i32]` fits `Type[]`.
 	fits(t: Type): bool {
 		const s = this
+		if (s.infers || t.infers) {
+			const [a, b] = [s.known(), t.known()]
+			if (a != s || b != t) {
+				return a.fits(b)
+			} else if (s.kind == "inferred" || t.kind == "inferred") {
+				return t.alternatives().includes(s) || !counted()
+			}
+		}
 		if (s.same(t) || s.kind == "param" && origin(s) == origin(t) || memberOf(s, t)) {
 			return true
 		}
@@ -340,8 +351,39 @@ export class Type {
 	}
 
 	private errorsFit(target: Type): bool {
-		return !strict
-			|| (this.errors ?? noTypes).every(error => (target.errors ?? noTypes).some(listed => error.fits(listed)))
+		const listed = target.errors ?? noTypes
+		const all = this.errors ?? noTypes
+		return !strict || all.every(e => listed.includes(e) || listed.some(l => e.fits(l)))
+			|| target.infers && listed.some(l => l.kind == "inferred") && !counted()
+	}
+
+	/// The errors a function or future of this type throws, those inferred as what they are, left out until known.
+	thrown(): Type[] { return (this.known().errors ?? noTypes).filter(e => e.kind != "inferred") }
+
+	/// This with what the errors inferred of functions in it are, those not known yet as they stand (Type.inferred).
+	known(): Type {
+		if (!this.infers) {
+			return this
+		} else if (this.kind == "inferred" && this.types == null) {
+			const g = this.generic
+			return (if (g == null) this.fallback else g.fallback?.in(g, this.params ?? noTypes))?.known() ?? this
+		}
+		const g = this.generic
+		return if (g != null && this.alias == null) g.instantiate((this.params ?? noTypes).map(p => p.known()))
+			else this.map(p => p.known())
+	}
+
+	/// The type made for the function whose errors these inferred ones are.
+	root(): Type {
+		const i = this.base ?? this
+		return i.generic ?? i
+	}
+
+	/// What error e of the function whose errors these inferred ones are is as one of them: of their type args, never
+	/// if left out.
+	of(e: Type): Type {
+		const i = this.base ?? this
+		return Type.but(if (i.generic == null) e else e.in(i.generic, i.params ?? noTypes), this.types ?? noTypes)
 	}
 
 	/// Whether a value of this fits t with the errors of function types counted: each fits one the target's lists, and
@@ -354,8 +396,18 @@ export class Type {
 	}
 
 	/// Whether this and t are one type, as they are but for the errors their function types list, unless those count
-	/// (fitsStrictly; [Function types]).
-	same(t: Type): bool { return this == t || !strict && bare(this) == bare(t) }
+	/// (fitsStrictly; [Function types]). Types that inferred errors not known yet may make one are, unless they count.
+	same(t: Type): bool {
+		if (this == t) {
+			return true
+		} else if (!this.infers && !t.infers) {
+			return !strict && bare(this) == bare(t)
+		}
+		const [a, b] = [this.known(), t.known()]
+		return if (!a.infers && !b.infers) a.same(b)
+			else if (strict) a == b || !counted()
+			else alike(a, b)
+	}
 
 	/// The type two values join to, or null ([Assignability]). As it makes no union of literals, one is declared.
 	join(b: Type): Type | null {
@@ -438,6 +490,8 @@ export class Type {
 				const r = this.base
 				return if (r == null) [...ts, ...es] else [...ts, r, ...es]
 			case "class", "interface", "array": return this.params ?? noTypes
+			case "inferred":
+				return if (this.base == null) this.params ?? noTypes else [this.base, ...this.types ?? noTypes]
 			case "object": return (this.fields ?? noFields).map(f => f.type)
 			default: {}
 		}
@@ -463,13 +517,17 @@ export class Type {
 				const r = this.base
 				return Type.function((this.types ?? noTypes).map(f), if (r == null) null else f(r), this.n, this.rest,
 					(this.params ?? noTypes).map(f), (this.errors ?? noTypes).map(f))
+			case "inferred":
+				const g = this.generic ?? this
+				return if (this.base == null) g.instantiate((this.params ?? noTypes).map(f))
+					else Type.but(f(this.base), (this.types ?? noTypes).map(f))
 			default: {}
 		}
 		return this
 	}
 
-	/// This generic with args for its params: a function type without params, or a class's or interface's instance, made
-	/// once; itself if they are its params.
+	/// This generic with args for its params: a function type without params, or the instance, made once, of a class,
+	/// an interface or a function's inferred errors; itself if they are its params.
 	///
 	/// ## Generics
 	///
@@ -498,13 +556,13 @@ export class Type {
 	/// members matching its outer type or, for a structural type, its member names. On a tie only inferences all
 	/// matches agree on count, without exploring further ties inside them. In a `throws` list a
 	/// type parameter stands for the errors of its argument, a union of them ([try, throw]): where it is the only one a
-	/// function type's list holds, it is inferred as the errors of the argument's function type that fit none of the
-	/// others listed there, else it is `never`, as it is in code, one instance serving all. Each distinct set of type
-	/// arguments is a distinct instantiation with its own layout, so a generic shall not instantiate itself, directly
-	/// or through other generics, with a type argument that strictly contains one of its own type parameters. Static
-	/// branches and unrolled loops ([Reflection]) are checked in the generic body with the types narrowed there.
-	/// In its own constraint a parameter stands for its argument, and a default's constraints are checked where the
-	/// default is used.
+	/// function type's list holds, it is inferred as the errors of the argument's function type, listed or inferred,
+	/// that fit none of the others listed there, else it is `never`, as it is in code, one instance serving all. Each
+	/// distinct set of type arguments is a distinct instantiation with its own layout, so a generic shall not
+	/// instantiate itself, directly or through other generics, with a type argument that strictly contains one of its
+	/// own type parameters. Static branches and unrolled loops ([Reflection]) are checked in the generic body with the
+	/// types narrowed there. In its own constraint a parameter stands for its argument, and a default's constraints are
+	/// checked where the default is used.
 	///
 	/// ```
 	/// function id[T](x: T): T { return x }
@@ -567,6 +625,23 @@ export class Type {
 			default: {}
 		}
 		return this.map(p => p.in(g, args))
+	}
+
+	/// Whether its parts nest deeper than 8, or are more than 4096 there, as those of a type growing without end do,
+	/// where `f[T]` throws what `f[T[]]` does.
+	grown(): bool {
+		let ts: Type[] = [this]
+		for (const _ of 0 ... 7) {
+			const parts: Type[] = []
+			for (const t of ts) {
+				parts.push(...t.parts())
+			}
+			if (parts.length == 0 || parts.length > 4096) {
+				return parts.length > 0
+			}
+			ts = parts
+		}
+		return true
 	}
 
 	/// Whether it has one of params in it.
@@ -685,19 +760,23 @@ export class Type {
 		const open = errors.filter(error => params.includes(error))
 		if (open.length == 1) {
 			const index = params.indexOf(open[0])
-			const rest = (value.errors
-				?? noTypes).filter(error => !errors.some(other => other != open[0] && error.fits(other)))
-			found[index] = Type.union([found[index] ?? Empty, ...rest])
+			const rest = Type.but(Type.union(value.known().errors ?? noTypes), errors.filter(error => error != open[0]))
+			found[index] = Type.union([found[index] ?? Empty, rest])
 		}
 	}
 
 	/// How it is written, a class, interface or param by the name name gives it, else by its kind.
 	toString(name: (t: Type) => string | null = t => null): string {
 		const show = (t: Type | null) => if (t == null) "null" else t.toString(name)
+		const known = this.known()
+		if (known != this) {
+			return show(known)
+		}
 		if (this.alias != null) {
 			return show(this.alias)
 		}
 		const ts = (this.types ?? noTypes).map(show)
+		const es = this.thrown().map(show).join(" | ")
 		if (this.rest) {
 			ts[ts.length - 1] = "..." + ts[ts.length - 1]
 		}
@@ -716,13 +795,11 @@ export class Type {
 			case "fixed":
 				const n = if (this.params != null) show(this.params[0]) else if (this.n < 0) "_" else `${this.n}`
 				return `${elem(this.base!)}[${n}]`
-			case "async": return if (this.errors == null) "async " + elem(this.base!)
-				else `async (${elem(this.base!)} throws ${this.errors!.map(show).join(" | ")})`
+			case "async": return if (es == "") "async " + elem(this.base!) else `async (${elem(this.base!)} throws ${es})`
 			case "tuple": return `[${ts.join(", ")}]`
 			case "union": return if (ts.length == 0) "never" else ts.join(" | ")
-			case "function":
-				const es = if (this.errors == null) "" else ` throws ${this.errors.map(show).join(" | ")}`
-				return `(${ts.join(", ")}) => ${show(this.base)}${es}`
+			case "inferred": return "_"
+			case "function": return `(${ts.join(", ")}) => ${show(this.base)}${if (es == "") "" else ` throws ${es}`}`
 			case "object":
 				const fs = (this.fields ?? noFields).map(f => if (f.mixin || f.constrains(this)) `...${show(f.type)}`
 					else `${if (f.readonly) "readonly " else ""}${f.name}: ${if (f.embedded) "..." else ""}${show(f.type)}`)
@@ -792,6 +869,28 @@ export class Type {
 		t.params = [p]
 		t.fallback = d
 		return intern(t)
+	}
+
+	/// The errors inferred of the body of a function that lists none, with type params ps in scope, in the type of the
+	/// function: known only once its module's bodies are checked (errorsKnown), and in an instance of its type args, as
+	/// a generic's members are.
+	static inferred(ps: Type[]): Type {
+		const t = new Type("inferred")
+		t.params = nonEmpty(ps)
+		t.infers = true
+		return t
+	}
+
+	/// Errors e, but for those that fit one of others, as a type param listed beside others stands for ([Generics]).
+	static but(e: Type, others: Type[]): Type {
+		return if (others.length == 0) e else Type.union(e.alternatives().map(m => {
+			if (m.kind != "inferred") {
+				return if (others.some(o => m.fits(o))) Empty else m
+			}
+			const t = on("inferred", m.base ?? m)
+			t.types = Type.union([...m.types ?? noTypes, ...others]).alternatives()
+			return intern(t)
+		}))
 	}
 
 	/// An array of t.
@@ -940,20 +1039,23 @@ export class Type {
 	///
 	/// `(a: A, b: B = …, ...rest: R[]) => T throws E`. Parameter names are documentation. The `throws` list is the errors
 	/// a call of a value of the type throws ([try, throw]): a declared function's or method's type lists those its
-	/// signature lists, an arrow's those of its body ([Arrows]). A parameter with a default is optional, and the
-	/// parameters after it shall have defaults too. A function type fits another when it has at least as many parameters,
-	/// no more required ones, the same rest-ness, each parameter type of the target fits its own, and its result fits
-	/// the target's. Its errors are no part of that, and types that differ only in the errors listed fit each other: a
-	/// call throws them whatever its type lists. But where a value is given a type, a class implements an interface or
-	/// a type argument meets a constraint, and it fits only so, with the errors left out of account (it lists an error
-	/// fitting none the target lists, or the errors differ where the two shall be one type, as the elements of two
-	/// arrays), that is a warning, but in a test file. Two function types of which one fits the other join to it,
-	/// listing the errors of both. Functions are references and are not comparable.
+	/// signature lists, or without a list those inferred of its body, as if it listed them, but an exported one's, or
+	/// `main`'s, only those it lists; an arrow's those of its body ([Arrows]). A parameter with a default is optional,
+	/// and the parameters after it shall have defaults too. A function type fits another when it has at least as many
+	/// parameters, no more required ones, the same rest-ness, each parameter type of the target fits its own, and its
+	/// result fits the target's. Its errors are no part of that, and types that differ only in the errors listed fit
+	/// each other: a call throws them whatever its type lists. But where a value is given a type, a class implements an
+	/// interface or a type argument meets a constraint, and it fits only so, with the errors left out of account (it
+	/// lists an error fitting none the target lists, or the errors differ where the two shall be one type, as the
+	/// elements of two arrays), that is a warning, but in a test file. Two function types of which one fits the other
+	/// join to it, listing the errors of both. Functions are references and are not comparable.
 	///
 	/// ```
 	/// function parse(s: string): i32 throws ParseError { … }
 	/// const f: (s: string) => i32 throws ParseError | IoError = parse
 	/// const g: (s: string) => i32 = parse    // warning: expected (string) => i32, got …, whose thrown errors differ
+	/// function first(s: string): i32 { return parse(s.slice(0, 1)) }
+	/// const h: (s: string) => i32 = first    // warning: the same, as first throws what parse does
 	/// ```
 	static function(types: Type[], result: Type | null, required: i32 = types.length, rest = false,
 		params: Type[] = noTypes, errors: Type[] = noTypes): Type {
@@ -1478,7 +1580,7 @@ function hasMembers(s: Type, t: Type): bool {
 
 function methodsFit(owner: Type, bound: Type): bool {
 	for (const member of fields(owner)) {
-		const signature = member.type
+		const signature = member.type.known()
 		const reflected = member.method && !member.hidden && member.name != "constructor" && signature.params == null
 		if (!reflected && !(member.embedded && owner.kind == "object" && signature.kind == "function")) {
 			continue
@@ -1489,7 +1591,7 @@ function methodsFit(owner: Type, bound: Type): bool {
 			|| inputs.length != bound.n
 			|| signature.base == null
 			|| !signature.base.fits(bound.base!)
-			|| strict && signature.errors != null) {
+			|| signature.errors != null && counted()) {
 			return false
 		}
 		for (const index of 0 ... inputs.length - 1) {
@@ -1606,6 +1708,79 @@ export function argOf(t: Type): Type | null {
 		else null
 }
 
+/// Tells what the errors inferred of functions are, each x of found the union e, so that what rested on their not being
+/// known is asked again. An error that holds a function throwing it, as `Box[() => null throws …]`, is one of a
+/// function without it there, as it would have no end.
+export function errorsKnown(found: [Type, Type][]) {
+	const settle: (x: Type, e: Type) => void = (x, e) => {
+		if (x.fallback == null) {
+			x.fallback = Empty
+			for (const s of sources(e)) {
+				const f = found.find(f => f[0] == s.root())
+				if (f != null) {
+					settle(f[0], f[1])
+				}
+			}
+			x.fallback = e.known()
+		}
+	}
+	for (const [x, e] of found) {
+		settle(x, e)
+	}
+	if (unknown) {
+		unknown = false
+		fitted = new HashMap[i64, bool]()
+		strictly = new HashMap[i64, bool]()
+	}
+}
+
+/// The inferred errors t is of or has in it, those not known yet among them ([Function types]).
+export function sources(t: Type): Type[] {
+	const ts: Type[] = if (t.kind == "inferred") [t] else []
+	for (const p of if (t.infers) t.parts() else noTypes) {
+		ts.push(...sources(p))
+	}
+	return ts
+}
+
+/// Whether errors count (fitsStrictly), where that decides and ones not known yet are asked for.
+function counted(): bool {
+	unknown = true
+	return strict
+}
+
+/// Whether a and b, one of which has inferred errors not known yet, may be one type but for the errors their function
+/// types list.
+function alike(a: Type, b: Type): bool {
+	if (a == b || !a.infers && !b.infers) {
+		return bare(a) == bare(b)
+	} else if (a.kind == "inferred" || b.kind == "inferred") {
+		return !counted()
+	} else if (a.kind == "union" || b.kind == "union") {
+		const among = (xs: Type[], ys: Type[]) => xs.every(x => ys.some(y => alike(x, y)))
+		return among(a.alternatives(), b.alternatives()) && among(b.alternatives(), a.alternatives())
+	}
+	const nominal = a.kind == "class" || a.kind == "interface" || a.kind == "array"
+	const plain = (t: Type) => t.parts().slice(0, t.parts().length - (t.errors?.length ?? 0))
+	const [xs, ys] = [plain(a), plain(b)]
+	if (a.kind != b.kind
+		|| a.text != b.text
+		|| a.n != b.n
+		|| a.rest != b.rest
+		|| a.alias != b.alias
+		|| nominal && (a.generic ?? a) != (b.generic ?? b)
+		|| !(a.fields ?? noFields).map(f => f.name).equals((b.fields ?? noFields).map(f => f.name))
+		|| xs.length != ys.length) {
+		return false
+	}
+	for (const i of 0 ... xs.length - 1) {
+		if (!alike(xs[i], ys[i])) {
+			return false
+		}
+	}
+	return true
+}
+
 /// The type distinct type t is stored as, a basic type or an array, else t ([Type aliases]).
 export function erased(t: Type): Type {
 	return if (t.alias == null) t
@@ -1672,6 +1847,8 @@ let fitted = new HashMap[i64, bool]()
 /// Whether fits counts the errors function types list, as fitsStrictly asks, and each fits asked so.
 let strict = false
 let strictly = new HashMap[i64, bool]()
+/// Whether one of either rests on inferred errors not known yet (Type.inferred).
+let unknown = false
 /// The fits memoized, in order, so that those since a point are dropped: those resting on an assumption that fails
 /// (fitsRecursive), and those found while a class or interface is filled in (filled).
 let tried: i64[] = []
@@ -1691,6 +1868,7 @@ function intern(t: Type): Type {
 	}
 	t.id = fresh()
 	t.text = t.text.copy() // as it outlives the source
+	t.infers = t.kind == "inferred" || t.parts().some(p => p.infers)
 	made.set(t, t)
 	return t
 }
