@@ -14,7 +14,7 @@ import { Imm } from "./bc/op"
 import { Code, ConstComposite, Module, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, redacts } from "./resolve"
+import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, hidden, projection, redacts } from "./resolve"
 import { builtin, builtinPath } from "./root"
 
 /// The fact (Names, a, 0) that the code of a module names a, an instance of a generic class.
@@ -345,7 +345,58 @@ export class Mono {
 			if (p.compares && d >= 0 && p.decls[d].kind == decl.Function) {
 				this.ins.instance(p.lang("equal"), p.list([o]))
 			}
+			const e = embeddedType(p, o, name)
+			for (const a of if (e < 0) [] else if (p.kind(t) == kind.Union) p.items(t) else [t]) {
+				const f = this.member(a, name)
+				if (f >= 0) {
+					this.reads(f, e)
+				}
+			}
 		}
+	}
+
+	/// Instances the methods a store of a value of type s into an embedded e binds (copying).
+	private reads(s: i32, e: i32) throws CompileError {
+		const p = this.p
+		for (const v of this.ins.flat(s).filter(v => v != e && this.fills(v, e))) {
+			this.eachField(v, e, (name, from, to, inline) => {
+				const o = this.ins.owner(v, name)
+				const d = this.ins.memberOf(o, name)
+				if (inline) {
+					this.reads(from, to)
+				} else if (p.compares && d >= 0 && p.decls[d].kind == decl.Function) {
+					this.ins.instance(p.lang("equal"), p.list([o]))
+				}
+			})
+		}
+	}
+
+	/// Calls f with each field of embedded class e a value of type v sets: its name, type in v and in e, and whether it
+	/// is embedded too.
+	private eachField[E](v: i32, e: i32, f: (name: i32, from: i32, to: i32, inline: bool) => void throws E) throws E {
+		const p = this.p
+		const t = projection(p, v, e)
+		for (const i of 0 ... (if (t < 0) 0 else p.items(t).length) - 1) {
+			const name = p.names[p.b(t)][2 * i]
+			f(name, this.member(v, name), p.items(t)[i], (p.names[p.b(t)][2 * i + 1] & decl.Embed) != 0)
+		}
+	}
+
+	/// Whether a value of type v can be stored in an embedded field of type e: a whole one, or what sets each field of
+	/// e, none private ([Classes and interfaces]), as src/check.bob has it where both are known.
+	private fills(v: i32, e: i32): bool {
+		const p = this.p
+		if (v == e) {
+			return true
+		}
+		if (this.ins.nominal(e) != decl.Class || this.ins.nominal(v) != decl.Class && p.kind(v) != kind.Object) {
+			return false
+		}
+		let all = true
+		this.eachField(v, e, (name, from, to, inline) => {
+			all = all && from >= 0 && !hidden(p, v, name) && !hidden(p, e, name) && (inline || fits(p, from, to))
+		})
+		return all
 	}
 
 	/// The marks module mi has as prepare() decided (listed), as a record keeps them, without changing it, so that
@@ -780,10 +831,28 @@ export class Mono {
 			const g = this.member(m, name)
 			if (g >= 0) {
 				this.convert(g, f)
-				if (!this.ins.isMethod(this.ins.owner(m, name), name)) {
+				const o = this.ins.owner(m, name)
+				if (!this.ins.isMethod(o, name)) {
 					this.convert(f, g)
 				}
+				const e = embeddedType(p, o, name)
+				if (e >= 0) {
+					this.converts(f, e)
+				}
 			}
+		}
+	}
+
+	/// Notes what a store of a value of type s into an embedded e converts (copying).
+	private converts(s: i32, e: i32) {
+		for (const v of this.ins.flat(s).filter(v => v != e && this.fills(v, e))) {
+			this.eachField(v, e, (_, from, to, inline) => {
+				if (inline) {
+					this.converts(from, to)
+				} else {
+					this.convert(from, to)
+				}
+			})
 		}
 	}
 
@@ -1617,9 +1686,22 @@ export class Mono {
 				} else {
 					to.add(op.Call, fn)
 				}
+			} else if (o == op.Taken) {
+				// Of a receiver of which no type embeds the field, only the receiver is dropped.
+				const [t, v] = p.lists[info[j]]
+				const fn = if (this.ins.flat(t).some(x => embeddedType(p, this.ins.owner(x, c.a(j)), c.a(j)) >= 0))
+					this.taking(m, t, c.a(j), v) else -1
+				if (to != null) {
+					to.add(if (fn < 0) op.Drop else op.Call, if (fn < 0) 0 else fn)
+				} else if (fn < 0) {
+					c.set(j, op.Drop)
+				} else {
+					c.set(j, op.Call, fn)
+				}
 			} else if ((o == op.Field || o == op.SetField)
 				&& r >= 0
-				&& this.needsDispatch(r, c.a(j))) {
+				&& (this.needsDispatch(r, c.a(j))
+					|| store.length > 0 && this.ins.flat(r).some(x => this.respells(this.ins.owner(x, c.a(j)), c.a(j), store[1])))) {
 				const fn = if (o == op.Field) this.dispatch(m, r, c.a(j), "")
 					else this.dispatch(m, r, c.a(j), "=", store[1])
 				if (to == null) {
@@ -1783,6 +1865,7 @@ export class Mono {
 			const method = how == "()" && d >= 0 && p.decls[d].kind == decl.Function
 			const shows = if (how == "()") this.shows(mt, name) else -1
 			const inline = stored >= 0 && embeddedType(p, o, name) >= 0
+			const copy = how == "=" && this.respells(o, name, stored)
 			const ft = if (shows >= 0 || inline) tf else if (method) p.rawType(d) else ins.fieldType(o, name)
 			const [takes, gives] = shape(p, how, ft)
 			const recv = () => {
@@ -1813,6 +1896,11 @@ export class Mono {
 				c.add(op.Field, name)
 				pass()
 				c.add(op.CallRef, takes.length)
+			} else if (copy) {
+				recv()
+				c.add(op.Local, 1)
+				c.add(op.Call, this.copying(m, stored, embeddedType(p, o, name)))
+				c.add(op.SetField, name)
 			} else if (how == "" && d >= 0 && p.decls[d].kind == decl.Function) {
 				recv()
 				if (p.compares) {
@@ -1838,12 +1926,144 @@ export class Mono {
 		c.add(op.End)
 		const suffix = if (ps.length < params.length) `[${ps.length}]`
 			else if (stored >= 0 && stored != ins.fieldType(t, name)) `[${showType(p, stored)}]` else ""
-		const k = p.decl(m, -1, `.${p.strings[name]}${how}[${showType(p, t)}]${suffix}`, decl.Function, t)
-		p.decls[k].type = p.type(kind.Func, p.list(types), this.low(result))
-		p.decls[k].held = c
+		const k = this.define(m, `.${p.strings[name]}${how}[${showType(p, t)}]${suffix}`, t, types, this.low(result), c)
 		this.made.set([m, t, name, how, operand], k)
+		this.lowered = outer
+		return k
+	}
+
+	/// Adds a function of module m of the name, for type t, its params' types ps, result r and code c.
+	private define(m: i32, name: string, t: i32, ps: i32[], r: i32, c: Code): i32 throws CompileError {
+		const p = this.p
+		const k = p.decl(m, -1, name, decl.Function, t)
+		p.decls[k].type = p.type(kind.Func, p.list(ps), r)
+		p.decls[k].held = c
 		this.dispatches.push(k)
 		this.typeFacts(k)
+		return k
+	}
+
+	/// Whether storing a value of type v in field name of o, which declares it, copies the fields of one of another class
+	/// (copying). One in the form of the fields already (Copy.forStorage) is stored as it is, unless its type is also
+	/// the view of a class, which may have a method for a function field.
+	private respells(o: i32, name: i32, v: i32): bool {
+		const p = this.p
+		const e = embeddedType(p, o, name)
+		return e >= 0 && this.ins.nominal(e) == decl.Class && v != e
+			&& (projection(p, v, e) != v || this.ins.flat(v).some(x => x != v))
+	}
+
+	/// The function of module m that gives a value of type s to store in an embedded field of class e: itself if one of
+	/// e, else a new one of its fields; it traps where it has not all of them.
+	private copying(m: i32, s: i32, e: i32): i32 throws CompileError {
+		const p = this.p
+		const ins = this.ins
+		return this.valued(m, s, e, "=", [s], e, (c, v) => {
+			const value = () => {
+				c.add(op.Local, 0)
+				if (this.low(s) != this.conc(v)) {
+					c.add(op.Cast, this.conc(v))
+				}
+			}
+			if (v == e) {
+				return value()
+			}
+			if (!this.fills(v, e)) {
+				c.add(op.Str, p.intern(`cannot copy \`${showType(p, v)}\` into an embedded \`${showType(p, e)}\``))
+				c.add(op.Call, ins.instance(p.lang("trap"), 0))
+				c.add(op.Unreachable)
+				return
+			}
+			let n = 0
+			this.eachField(v, e, (name, from, to, inline) => {
+				const o = ins.owner(v, name)
+				const d = ins.memberOf(o, name)
+				value()
+				if (d >= 0 && p.decls[d].kind == decl.Function) {
+					if (p.compares) {
+						c.add(op.Uses, ins.instance(p.lang("equal"), p.list([o])))
+					}
+					c.add(op.Member, d)
+				} else {
+					c.add(op.Field, name)
+				}
+				if (inline) {
+					if (from != to) {
+						c.add(op.Call, this.copying(m, from, to))
+					}
+				} else if (this.low(from) != this.low(to)) {
+					c.add(op.Cast, this.low(to))
+				}
+				n++
+			})
+			c.add(op.Object, this.conc(e), n, 0)
+		})
+	}
+
+	/// The function of module m that Taken calls: of a value of type s and a receiver of type t, the value, or a copy of
+	/// it where t's type embeds field name.
+	private taking(m: i32, t: i32, name: i32, s: i32): i32 throws CompileError {
+		const p = this.p
+		const ins = this.ins
+		const copy = this.valued(m, s, s, "...", [s], s, (c, v) => {
+			c.add(op.Local, 0)
+			const o: op.Opcode = if (p.kind(v) == kind.FixedArray) op.Array else op.Object
+			if (o == op.Array || ins.nominal(v) == decl.Class || p.kind(v) == kind.Object) {
+				if (this.low(s) != this.conc(v)) {
+					c.add(op.Cast, this.conc(v))
+				}
+				c.add(o, this.conc(v), 1, c.list([0]))
+				if (this.low(s) != this.conc(v)) {
+					c.add(op.Cast, this.low(s))
+				}
+			}
+		})
+		return this.valued(m, t, s, `.${p.strings[name]}...`, [s, t], s, (c, r) => {
+			c.add(op.Local, 0)
+			if (embeddedType(p, ins.owner(r, name), name) >= 0) {
+				c.add(op.Call, copy)
+			}
+		})
+	}
+
+	/// A function of module m named by t, s and how, of params ps, the last of type t, which returns what arm pushes for
+	/// each type a value of t is, of type r.
+	private valued(m: i32, t: i32, s: i32, how: string, ps: i32[], r: i32,
+		arm: (c: Code, v: i32) => void throws CompileError): i32 throws CompileError {
+		const p = this.p
+		const found = this.made.get([m, t, 0, how, s])
+		if (found != null) {
+			return found
+		}
+		const outer = this.lowered
+		this.lowered = []
+		const c = new Code()
+		for (const x of ps) {
+			c.local(0, this.low(x))
+		}
+		const vs = this.ins.flat(t)
+		if (vs.length > 1) {
+			c.add(op.Local, ps.length - 1)
+			c.add(op.Match, p.list(vs.map(v => this.conc(v))))
+		}
+		for (const i of 0 ... vs.length - 1) {
+			if (i > 0) {
+				c.add(op.Else)
+			}
+			arm(c, vs[i])
+			if (c.ops[c.ops.length - 1] != op.Unreachable) {
+				c.add(op.Return)
+			}
+		}
+		if (vs.length > 1) {
+			c.add(op.End)
+		}
+		if (vs.length != 1) {
+			c.add(op.Unreachable)
+		}
+		c.add(op.End)
+		const k = this.define(m, `.${how}[${showType(p, t)}, ${showType(p, s)}]`, t, ps.map(x => this.low(x)), this.low(r), c)
+		this.made.set([m, t, 0, how, s], k)
 		this.lowered = outer
 		return k
 	}

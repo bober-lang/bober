@@ -3084,7 +3084,9 @@ class Checker {
 	/// alive. The field's initializer, and a value assigned to `x.a`, shall be an object literal: a new `T` takes its
 	/// fields and is copied into place, so `x.a = {...v}` copies `v` and `x.a = v` is an error; likewise an element of
 	/// a pattern's array literal, as in `[x.a, y.a] = [{...y.a}, {...x.a}]`. A literal that copies a `T` takes its
-	/// private fields too; any other sets every field of `T`, and so is an error where one is private to other code. A
+	/// private fields too; any other sets every field of `T`, and so is an error where one is private to other code. An
+	/// object literal it gives an embedded field of `T` is itself copied so, at any depth. Through an interface or a
+	/// type param, a value that cannot be told to have every field of `T` traps rather than set some of them. A
 	/// class shall not hold itself in place, directly or through embeds, and a static field shall not embed, as no
 	/// instance holds it. A field `buf: ...T[n]` likewise holds the n elements in place, and takes an array literal:
 	/// `x.buf = [...v]` copies the elements of `v`, references as such, and `x.buf` is a reference to the `T[n]` inside
@@ -3112,6 +3114,7 @@ class Checker {
 	/// const x = new B(); x.a.a = 1                  // x.a is the A inside x
 	/// x.a = {...new A()}                            // copies a fresh A into x
 	/// x.a = new A()                                 // error: write {...new A()}
+	/// class H { x: ...B }                           // new H().x = { a: { a: 1 }, b: 2 } sets x.a.a in place
 	/// class L { ...A; label = "" }                  // new L().a reads .A.a
 	/// class M { m: M }                              // error: `m` makes each new `M` create another, without end
 	/// class N { next: N | null = null }             // a reference, so N may hold an N
@@ -3163,6 +3166,7 @@ class Checker {
 		const inits: Node[] = []
 		for (const m of ms) {
 			const f = new Field(this.key(m.t).copy(), Empty, false, has(m, "static"))
+			f.hidden = has(m, "private")
 			this.apart(() => this.tagged(m))
 			this.cTagged(m)
 			let state: "typed" | "pending" | "failed" = "failed"
@@ -3174,8 +3178,7 @@ class Checker {
 			m.ref = new Access(a, none, null)
 			const own = cDecl(this.m.path, f.name, false)
 			a.c = if (own != "") own else c
-			a.hidden = has(m, "private")
-			f.hidden = a.hidden
+			a.hidden = f.hidden
 			a.readonly = has(m, "readonly")
 			a.method = m.kind == "method"
 			f.method = a.method
@@ -3418,6 +3421,24 @@ class Checker {
 			this.report(m.t.loc,
 				`\`${f.name}\` holds a \`Type\`, which exists only at compile time, so it cannot be ${what}`)
 		}
+		if (!f.static) {
+			this.checkShown(m.t.loc, f)
+		}
+	}
+
+	/// Reports field or method f, declared at, where it is a `toString` that no template can call, so that a value of any
+	/// type, also one known only once a generic is instantiated or an interface dispatched, converts ([String
+	/// conversion]).
+	private checkShown(at: Loc, f: Field) {
+		if (f.name != "toString") {
+			return
+		}
+		if (f.hidden) {
+			this.report(at, "`toString` cannot be private, as converting a value to a string calls it")
+		} else if (!shows(f.type)) {
+			this.report(at, `\`toString\` converts a value to a string, so it must be a \`() => string\`, not \`${
+				show(f.type)}\``)
+		}
 	}
 
 	/// Checks the initializer of member m of class t, typing field f by it where m has no type, or as the literal type of
@@ -3429,7 +3450,7 @@ class Checker {
 		const user = this.user
 		this.user = a.decl ?? user
 		const ok = this.apart(() => {
-			const want = if (f.embedded) embedding(f.type) else if (after(m, ":") == null) null else f.type
+			const want = if (f.embedded) embedding(f.type, true) else if (after(m, ":") == null) null else f.type
 			this.self = if (has(m, "static")) null else selfOf(t)
 			const [v, c] = this.naming(() => this.initial(init, want, null, a.decl), want != null)
 			if (want == null && c != "") {
@@ -3873,7 +3894,7 @@ class Checker {
 	/// evaluated once and have one integer type, `i32` if both are untyped, which `x` takes. `for (const x of xs)`
 	/// iterates the elements of an array, fixed array or tuple, or the code units of a string ([Strings]), in order,
 	/// unrolled if `xs` is a static array or tuple ([Reflection]). Of any other type, `xs` is an `Iterable[T]` or an
-	/// `Iterator[T]` (builtin/iter.bob), by its methods alone: the iterator its `iter()` gives, else `xs` itself, is
+	/// `Iterator[T]` (builtin/iter.bob), by its public methods alone: the iterator its `iter()` gives, else `xs` itself, is
 	/// asked `next()` before each iteration, which ends the loop if false, and `x` binds to its `current()`, of type
 	/// `T`; each a call without args, its params' and type params' defaults filling in. The pattern is destructured
 	/// each iteration; with `let` it is assignable. `for (init; cond; step) body` runs init, then body and step while
@@ -4448,13 +4469,13 @@ class Checker {
 			throw this.error(n.t.loc, `\`${op}\` needs a number, got \`${show(now)}\``)
 		}
 		// an operator's operand goes by what the target holds now, its result by what it may hold
-		const want = if (op == "=") t else if (op == "??=") t.nonNull() else if (t.kind == "union") bases(now) else t
+		const inline = this.inlineType(target)
+		const want = if (op == "=") (if (inline != null) embedding(inline, true) else t) else if (op == "??=") t.nonNull() else if (t.kind == "union") bases(now) else t
 		const outer = this.slots
 		const slots = this.slotsOf(target, value)
 		this.slots = slots
 		const v = if (value == null) now else this.expr(value, want)
 		this.slots = outer
-		const inline = this.inlineType(target)
 		const r = switch (op) {
 			case "=": v
 			case "++", "--": this.single(now, n.t)
@@ -4630,7 +4651,8 @@ class Checker {
 	///
 	/// Operands are evaluated left to right in source order, each exactly once, before the operation that uses them: a
 	/// spread takes the elements or fields as they are when it is reached, and an assignment evaluates the objects and
-	/// indices of its targets, a pattern's all, before its value, then assigns in order. `&&`, `||`, `??`, `?.`, `if`
+	/// indices of its targets, a pattern's all, before its value, then assigns in order, a pattern's embedded fields
+	/// what their values held before any was assigned. `&&`, `||`, `??`, `?.`, `if`
 	/// and `switch` evaluate only what their rules state. A value has one static type, and where it is used decides the
 	/// conversion it undergoes ([Assignability]).
 	///
@@ -6472,8 +6494,10 @@ class Checker {
 			const e = n.parts![i]
 			const ew = if (w == null) null else element(w, i)
 			const spread = e.kind == "unary" && e.t.kind == "..."
+			const slot = this.slots.find(x => x.value == e)
 			// a string literal element of no wanted type is a string, as its literal type is not kept (based)
-			const ewant = if (ew == null && !tuple && isTok(e, "string")) String
+			const ewant = if (slot?.type != null) embedding(slot!.type!, true)
+				else if (ew == null && !tuple && isTok(e, "string")) String
 				else if (ew == null || e.kind == "array" || !ew.mentions(this.inferring)) ew
 				else null
 			const s = if (spread) this.expr(e, null) else null
@@ -6481,7 +6505,6 @@ class Checker {
 				rows.push(s)
 			}
 			const t = if (s != null) elementOf(s)! else this.expr(e, ewant)
-			const slot = this.slots.find(x => x.value == e)
 			if (ew != null && shaped) {
 				const own = if (slot?.type == null) t else this.copied(e, t, slot!.type!)
 				if (slot == null) {
@@ -6603,15 +6626,22 @@ class Checker {
 			} else if (v != null || q.kind == "method") {
 				this.declaresMember(q)
 			}
+			const part = had ?? (if (cls != null) fieldOf(declarer(cls, name, false) ?? cls, name) else if (w != null) fieldOf(w, name) else null)
+			// an object literal is itself copied into an embedded field, as if assigned to it
+			const inner = ft != null && part?.embedded == true && ft.kind != "fixed" && v?.kind == "object"
 			const t = if (q.kind == "method") this.function(q, null, true)
 				else if (v == null) this.name(q)
-				else this.expr(v, ft)
-			if (ft != null) {
+				else this.expr(v, if (inner) embedding(ft!, true) else ft)
+			if (inner) {
+				this.copied(v!, t, ft!)
+			} else if (ft != null) {
 				this.fit(t, ft, v ?? q)
 			}
 			q.type = ft ?? t
 			if (had == null) {
-				fs.push(new Field(name, ft ?? (if (want == null) based(t) else t))) // as an array literal's elements
+				const f = new Field(name, ft ?? (if (want == null) based(t) else t)) // as an array literal's elements
+				this.checkShown(q.t.loc, f)
+				fs.push(f)
 			}
 		}
 		return cls ?? Type.object(fs)
@@ -6953,7 +6983,9 @@ class Checker {
 					const mt = if (m.kind == "method") this.function(m, null, true) else this.typeExpr(ann!)
 					m.type = mt
 					this.declaresMember(m)
-					fs.push({ ...new Field(this.key(m.t), mt), readonly: has(m, "readonly") })
+					const f = { ...new Field(this.key(m.t), mt), readonly: has(m, "readonly") }
+					this.checkShown(m.t.loc, f)
+					fs.push(f)
 				}
 				return Type.object(fs)
 			case "arrow":
@@ -7743,9 +7775,16 @@ function takes(p: Node, t: Type): null {
 }
 
 /// The type of the literal an embedded t takes: a `T[n]`, or the object of a class's fields, not its methods
-/// ([Classes and interfaces]).
-function embedding(t: Type): Type {
-	return if (t.kind == "fixed") t else Type.object(fields(t).filter(f => !f.method).map(f => new Field(f.name, f.type)))
+/// ([Classes and interfaces]); if nested, as the one a literal is checked against, which tells the embedded ones, that
+/// take such literals too.
+function embedding(t: Type, nested = false): Type {
+	return if (t.kind == "fixed") t else Type.object(fields(t).filter(f => !f.method)
+		.map(f => new Field(f.name, f.type, nested && f.embedded)))
+}
+
+/// Whether a template can call a member of type t for the string to show: without arguments, or a type argument.
+function shows(t: Type): bool {
+	return t.kind == "function" && t.params == null && t.n == 0 && t.base?.fits(String) == true
 }
 
 /// The members of the static view that can be stored in a structural copy.
@@ -8140,10 +8179,10 @@ function tested(l: Type, t: Type): Type {
 	return if (yes.length == 0) t else Type.union(yes)
 }
 
-/// t, or the object type or interface param t extends: what a test or cast down takes its value as, and a spread its fields.
+/// t, or the object type, interface or class param t extends: what a test or cast down takes its value as, and a spread its fields.
 export function constraint(t: Type): Type {
 	const u = t.underlying() ?? t
-	return if (u.kind == "object" || u.kind == "interface") u else t
+	return if (u.kind == "object" || u.kind == "interface" || u.kind == "class") u else t
 }
 
 /// Whether a value of t may be a function that == compares.

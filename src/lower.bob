@@ -904,6 +904,9 @@ class Loop {
 	}
 }
 
+/// A value kept in a temp, and its type.
+type Value = { local: i32, type: i32 }
+
 /// Where an assignment's target is: the ops that load and store it with their immediates, and the type it holds.
 class Place {
 	load: Opcode
@@ -912,6 +915,10 @@ class Place {
 	b: i32
 	type = 0
 	embedded: Type | null = null
+	/// Whether it may be, or be once a param is known or an interface's member dispatched, an embedded field, and its
+	/// name if known here, else 0.
+	copies = false
+	name = 0
 	/// The temps that keep its object and index for a compound assignment, or -1.
 	obj = -1
 	index = -1
@@ -1243,7 +1250,14 @@ class Gen {
 
 	private to(p: Node, t: i32) {
 		this.expr(p)
-		this.cast(this.ty(p.type!), t)
+		const from = this.ty(p.type!)
+		const q = this.prog
+		const k = q.kind(t)
+		if (p.kind == "object" && q.kind(from) == kind.Object
+			&& (k == kind.Param || k == kind.Named && q.decls[q.a(t)].kind == decl.Class)) {
+			return this.op(op.Whole, t) // nested in a literal stored in an embedded field, itself to be stored in one
+		}
+		this.cast(from, t)
 	}
 
 	private cast(a: i32, to: i32) {
@@ -2015,7 +2029,20 @@ class Gen {
 			if (temps.length == 0) {
 				this.to(p.parts![1], this.ty(target.type!))
 			}
-			return this.unpack(target, places, temps)
+			if (places.filter(at => at.copies).length < 2) {
+				return this.unpack(target, places, temps)
+			}
+			const vs = this.take(target, p.parts![1], places, temps)
+			for (const i of 0 ... vs.length - 1) {
+				const at = places[i]
+				this.parts(at)
+				this.op(op.Local, vs[i].local)
+				if (at.embedded == null) {
+					this.cast(vs[i].type, at.type)
+				}
+				this.op(at.store, at.a, at.b)
+			}
+			return
 		}
 		const at = this.place(target, how != "=")
 		if (how == "=") {
@@ -2126,6 +2153,37 @@ class Gen {
 		}
 	}
 
+	/// Stores the tuple on the stack, or the elements temps of literal v hold, into places, as unpack, but each value
+	/// first taken into a temp: a copy of it (op.Taken) where the place may embed what it holds and one before it too,
+	/// as storing into that can change the value. Of pattern p, whose places start at k, takes only; returns the temps.
+	private take(p: Node, v: Node | null, places: Place[], temps: i32[], k = 0): Value[] {
+		const t = p.type!
+		const tuple = if (temps.length > 0) -1 else this.temp(this.ty(t))
+		if (tuple >= 0) {
+			this.op(op.SetLocal, tuple)
+		}
+		const out: Value[] = []
+		for (const i of 0 ... p.parts!.length - 1) {
+			const q = p.parts![i]
+			this.op(op.Local, if (tuple >= 0) tuple else temps[i])
+			const e = if (tuple >= 0) this.read(t, `${i}`, element(t, i)!) else this.ty(element(t, i)!)
+			if (q.kind == "array") {
+				out.append(this.take(q, null, places, [], k + out.length))
+				continue
+			}
+			const at = places[k + out.length]
+			const made = tuple < 0 && ["object", "array", "new"].includes(v!.parts![i].kind) // no one else's
+			if (at.copies && !made && places.slice(0, k + out.length).some(x => x.copies)) {
+				this.parts(at)
+				this.op(op.Taken, at.name)
+			}
+			const l = this.temp(e)
+			this.op(op.SetLocal, l)
+			out.push({ local: l, type: e })
+		}
+		return out
+	}
+
 	/// The elements of array literal v, each kept in a temp as one of array pattern p's type, for bind or unpack to take
 	/// in place of the array, which is then not made, each a Pattern of spelled; none unless v has an element for each of
 	/// p's and no spread.
@@ -2179,8 +2237,11 @@ class Gen {
 		const at = if (key != null) this.slot(o, key) else new Place(op.Subscript, op.SetSubscript)
 		if (key != null) {
 			at.embedded = inlineType(o, key)
+			at.name = this.prog.intern(key)
 		}
 		at.type = this.ty(p.type!)
+		at.copies = at.embedded != null
+			|| holdsFields(p.type!) && (if (key == null) !i!.type!.isInt() else o.alternatives().some(a => a.kind != "class"))
 		if (key == null) {
 			this.subscript(p)
 		}
@@ -2314,7 +2375,7 @@ class Gen {
 						part(this.piece(q.t))
 					} else {
 						this.expr(q)
-						this.toString(q.type!)
+						this.convertToString(q.type!)
 						part(1)
 					}
 				}
@@ -2729,7 +2790,8 @@ class Gen {
 			const ps = (f.types ?? noTypes).map(_ => g.local("", kind.None))
 			for (const i of 0 ... ps.length - 1) {
 				const t = g.ty(f.types![i])
-				g.code.locals[ps[i]].type = if (i < f.n) t else this.prog.type(kind.Optional, t)
+				const given = i < f.n || f.rest && i == ps.length - 1 // a rest is never left out, but empty
+				g.code.locals[ps[i]].type = if (given) t else this.prog.type(kind.Optional, t)
 			}
 			g.op(op.Local, g.capture(r))
 			for (const l of ps) {
@@ -3477,7 +3539,7 @@ class Gen {
 	/// toString, else by a CallMethod, which mono makes a call of its type's, of a type param's instantiation's or of
 	/// what an interface holds, but of show for a type tagged @Redact (builtin/tag.bob); a string as is, but a distinct
 	/// one by show, which redacts it if so tagged.
-	private toString(t: Type) {
+	private convertToString(t: Type) {
 		if (isTypeValue(t)) {
 			this.op(op.Field, this.prog.intern("_.name"))
 			return
@@ -3700,6 +3762,11 @@ function quiet(p: Node): bool {
 /// Whether array pattern p of an assignment lists the local of b.
 function lists(p: Node, b: Binding): bool {
 	return if (p.kind == "array") p.parts!.some(q => lists(q, b)) else p.kind == "token" && p.ref == b
+}
+
+/// Whether a value of t can be one an embedded field holds: an instance or a `T[n]`.
+function holdsFields(t: Type): bool {
+	return t.alternatives().some(a => ["class", "fixed", "object", "interface", "param"].includes(a.kind))
 }
 
 /// How many places array pattern p of an assignment lists, a pattern's in it too.

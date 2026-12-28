@@ -858,7 +858,7 @@ function memberOwner(p: Program, t: i32, name: i32, path: i32[] | null = null): 
 }
 
 /// Visibility follows the winning declaration, including a private shadow.
-function hidden(p: Program, t: i32, name: i32): bool {
+export function hidden(p: Program, t: i32, name: i32): bool {
 	if (p.kind(t) == kind.Union) {
 		return p.items(t).some(m => hidden(p, m, name))
 	}
@@ -981,6 +981,25 @@ function instanceMember(p: Program, t: i32, name: i32): i32 {
 	return if (m >= 0 && (p.decls[m].mods & decl.Static) == 0) m else -1
 }
 
+/// Static member name of class t, which shadows t's reflection, and the class that declares it: t, or the first mixin
+/// that has it, as an instance member is promoted; null if none.
+function statically(p: Program, t: i32, name: i32): [i32, i32] | null {
+	if (p.kind(t) != kind.Named) {
+		return null
+	}
+	const d = p.member(p.a(t), name)
+	if (d >= 0 && (p.decls[d].mods & decl.Static) != 0) {
+		return if (p.decls[d].params.length == 0) [d, t] else null
+	}
+	for (const m of mixins(p, t)) {
+		const s = statically(p, m, name)
+		if (s != null) {
+			return s
+		}
+	}
+	return null
+}
+
 /// The type of member name, a Str, of object type, class or interface t, or of one it embeds or extends, of a member of
 /// union t, or of type param t's constraint; else 0.
 export function fieldOf(p: Program, t: i32, name: i32): i32 {
@@ -1101,7 +1120,7 @@ class Copy {
 	dst = new Code()
 	/// Per op, the type of the operand that decides how it is written out: what a Cast converts or a Throw throws, and
 	/// the union, interface or object a Field or CallMethod works on. For a dynamic SetField
-	/// the list of receiver and stored value types, since an inline store can take a projection.
+	/// the list of receiver and stored value types, since an inline store can take a projection; for a Taken, too.
 	/// For a CallRef consuming a dynamic Field directly, the index of that read. Otherwise -1.
 	info: i32[] = []
 	/// Whether it has an op src/mono.bob's scan may make a fact of.
@@ -1466,6 +1485,8 @@ class Copy {
 				}
 			case op.Field: this.field(a)
 			case op.SetField: this.setField(a)
+			case op.Whole: this.whole(this.type(a))
+			case op.Taken: this.snapshot(a)
 			case op.Subscript:
 				const k = this.top()
 				const xs = this.stack[this.stack.length - 2]
@@ -1742,11 +1763,11 @@ class Copy {
 		const p = this.p
 		const slot = this.stack[this.stack.length - 1 - n]
 		const t = slot.v?.t ?? -1
-		const s = if (t >= 0) this.static(t, name) else -1
-		if (s >= 0) {
+		const s = if (t >= 0) statically(p, t, name) else null
+		if (s != null) {
 			// A static called through a type param: the type, known, leaves the stack; the args stay.
 			this.stack.remove(this.stack.length - 1 - n)
-			this.call(s, p.b(t))
+			this.call(s[0], p.b(s[1]))
 			return
 		}
 		const f = this.ins.methodType(slot.t, name)
@@ -1795,9 +1816,9 @@ class Copy {
 		const key = this.p.strings[name]
 		const describe = startsWith(key, "::")
 		const view = startsWith(key, "_.")
-		const s = if (v.t >= 0 && !describe && !view) this.static(v.t, name) else -1
-		if (s >= 0) {
-			const d = this.ins.instance(s, this.p.b(v.t))
+		const s = if (v.t >= 0 && !describe && !view) statically(this.p, v.t, name) else null
+		if (s != null) {
+			const d = this.ins.instance(s[0], this.p.b(s[1]))
 			this.plain(op.Global, 0, this.p.rawType(d), d)
 		} else if (v.t >= 0) {
 			if (this.p.kind(v.t) == kind.Named || this.p.kind(v.t) == kind.Alias) {
@@ -1846,21 +1867,43 @@ class Copy {
 		}
 	}
 
-	/// Static member name of class t, which shadows t's reflection, or -1.
-	private static(t: i32, name: i32): i32 {
-		const p = this.p
-		const d = if (p.kind(t) == kind.Named) p.member(p.a(t), name) else -1
-		return if (d >= 0 && p.decls[d].params.length == 0 && (p.decls[d].mods & decl.Static) != 0) d else -1
-	}
-
 	/// Bind methods and convert fields before the backend copies physical slots. At this
 	/// point even an embedded type parameter has a layout. Evaluate the source only once.
 	private forStorage(dst: i32) throws CompileError {
 		const p = this.p
 		const src = this.top().t
 		const t = projection(p, src, dst)
+		if (this.gives(dst, t)) {
+			this.plain(op.Object, p.items(t).length, t, t, p.items(t).length)
+		}
+	}
+
+	/// Replaces the object on the stack by a new dst of its fields, if a class, as a param's argument need not be.
+	private whole(dst: i32) throws CompileError {
+		const p = this.p
+		if (this.ins.nominal(dst) != decl.Class) {
+			return this.cast(dst)
+		}
+		const src = this.top().t
+		const t = projection(p, src, dst)
+		if (this.gives(dst, t)) {
+			const n = p.items(t).length
+			this.ins.construct(dst)
+			this.plain(op.Object, n, dst, dst, n)
+		} else if (src != dst) {
+			this.unused()
+			this.ins.construct(dst)
+			this.plain(op.Object, 0, dst, dst)
+		}
+	}
+
+	/// Replaces the object on the stack by the values of the fields of t, its projection to class dst, each of the type
+	/// it has there; returns false, leaving it, if t is none.
+	private gives(dst: i32, t: i32): bool throws CompileError {
+		const p = this.p
+		const src = this.top().t
 		if (t < 0) {
-			return
+			return false
 		}
 		this.ins.reach(t)
 		const l = this.dst.local(0, src)
@@ -1884,7 +1927,32 @@ class Copy {
 			}
 			this.cast(ts[i])
 		}
-		this.plain(op.Object, ts.length, t, t, ts.length)
+		return true
+	}
+
+	/// Replaces v, before a receiver and, unless name is given, the name of a field of it on the stack, by a copy where
+	/// that field embeds what it holds. Where only mono can tell, leaves the op, its info the receiver's type and v's.
+	private snapshot(name: i32) throws CompileError {
+		const p = this.p
+		const k = if (name != 0) name else if (this.top().v?.op?.op == op.Str) this.name(this.take()) else 0
+		if (k == 0) {
+			this.unused() // an index of an array, whose elements are not embedded
+			return this.unused()
+		}
+		const r = this.top().t
+		const v = this.stack[this.stack.length - 2].t
+		const open = this.ins.abstract(r) || p.kind(r) == kind.Union
+		if (!open && embeddedType(p, this.ins.owner(r, k), k) < 0) {
+			return this.unused()
+		}
+		const o: Opcode = if (p.kind(v) == kind.FixedArray) op.Array else op.Object
+		if (!open && (o == op.Array || this.ins.nominal(v) == decl.Class)) {
+			this.unused()
+			return this.plain(o, 1, v, v, 1, this.dst.list([0]))
+		}
+		const at = this.emit(op.Taken, k)
+		this.info[at] = p.list([r, v])
+		this.drop(1)
 	}
 
 	/// Whether the code copied may use the private members of class c: its own, or a test's.
