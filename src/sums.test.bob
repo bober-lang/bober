@@ -1,0 +1,105 @@
+import { reserve } from "../builtin/string"
+import { indexOf } from "../std/algo"
+import { split, trim } from "../std/string"
+import * as decl from "./bc/decl"
+import { showCode } from "./bc/show"
+import { lower, readSource } from "./lower"
+import { mono } from "./mono"
+
+const making = ["concat", "sized", "append", "reserveInto", "concatInto", "finishInto"]
+
+/// The bytecode for f after lowering and monomorphization,
+/// with whole enabled for a release build.
+function emitted(body: string, whole = true): string {
+	const src = `import { chr } from "std/string"
+function g(s: string): string throws string { throw s }
+function f(s: string, n: i32): string {
+	let out = ""
+${body}
+	return out
+}
+function main() { print(f("abc", 3)) }`
+	const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+	const m = p.module("main.bob")
+	mono(p, m, true, 0, whole)
+	const d = p.decls.find(x => x.module == m && p.strings[x.name] == "f" && x.kind == decl.Function)!
+	return showCode(p, d.code()!)
+}
+
+function made(body: string, whole = true): string {
+	const calls: string[] = []
+	for (const line of split(emitted(body, whole), "\n")) {
+		const words = split(trim(line), " ")
+		if (words[0] == "Call" && making.includes(words[1])) {
+			calls.push(words[1])
+		}
+	}
+	return calls.join(", ")
+}
+
+test "a private destination for a fresh accumulator, independent of the piece" {
+	const want = "reserveInto, concatInto, finishInto"
+	assert made("for (const c of s) { out += chr(c) }") == want
+	assert made("for (const c of s) { if (c == 32) { continue }\nout += s }") == want
+	assert made("for (const c of s) { out += if (c == 0) \"\" else s }") == want
+}
+
+test "one destination across branches, chains and nested loops" {
+	const one = "reserveInto, concatInto, finishInto"
+	const two = "reserveInto, concatInto, concatInto, finishInto"
+	assert made("let i = 0\nwhile (i < n) { out += \"-\"\ni++ }") == one
+	assert made("for (const i of 0 ... n - 1) { out += chr(i as u8) }") == one
+	assert made("for (const c of s) { out += chr(c) + \", \" }") == two
+	assert made("for (const c of s) { if (c == 0) { out += s } else { out += chr(c) } }") == two
+	assert made("for (const c of s) { for (const d of s) { out += chr(d) }\nout += \"-\" }") == two
+	assert made("for (const c of s) { if (out.length > 0) { out += \",\" }\nout += chr(c) }") == two
+	assert made("for (const c of s) { if (c == 32) { return out }\nout += chr(c) }")
+		== "reserveInto, finishInto, concatInto, finishInto"
+	assert made("let b = \"\"\nfor (const c of s) { out += chr(c)\nb += s }\nprint(b)")
+		== "reserveInto, reserveInto, concatInto, concatInto, finishInto, finishInto"
+}
+
+test "observable, reassigned or captured accumulators use ordinary sums" {
+	assert made("out = s\nfor (const c of s) { out += chr(c) }") == "concat"
+	assert made("for (const c of s) { out += out }") == "concat"
+	assert made("for (const c of s) { out += s\nif (c == 0) { out = \"\" } }") == "concat"
+	assert made("for (const c of s) { out += s }\nconst read = () => out\nprint(read())") == "concat"
+	assert made("for (const c of s) { out += chr(c)\nprint(out) }") == "concat"
+	assert made("for (const c of s) { print(out)\nout += chr(c) }") == "concat"
+	assert made("for (const c of s) { out = chr(c) + out }") == "concat"
+	assert made("const f = () => out\nfor (const c of s) { out += chr(c) }\nprint(f())") == "concat"
+	assert made("try { for (const c of s) { out += chr(c) + g(s) } } catch (e: string) { print(out) }")
+		== "sized, append, append"
+}
+
+test "other sums, and all of a build that is not a release, are calls, one function for two strings" {
+	assert made("out = s + s") == "concat"
+	assert made("out = s + \"-\" + s") == "sized, append, append"
+	assert made("out = \"a\" + \"b\"") == ""
+	assert made("for (const c of s) { out += chr(c) }", false) == "concat"
+}
+
+test "copy sizes and write positions use full lengths, user length reads are masked" {
+	const code = emitted("for (const i of 1 ... n) { out += s\nprint(out.length) }")
+	assert indexOf(code, "Call byteCount") >= 0
+	assert indexOf(code, "Int i32 2147483647") >= 0
+	assert indexOf(code, "And") >= 0
+	const chain = emitted("out = s + s + s")
+	assert split(chain, "Call byteCount").length == 3
+}
+
+test "a buffered short prefix reused after append" {
+	const a = reserve("x", 16, false)
+	const b = a + "y"
+	const c = a + "z"
+	assert a == "x"
+	assert b == "xy" && c == "xz"
+	assert a + "z" + "!" == "xz!"
+	assert b == "xy"
+}
+
+test "a buffered short string on the right" {
+	const a = reserve("x", 16, false)
+	assert "!" + a == "!x"
+	assert "[" + a + "]" == "[x]"
+}

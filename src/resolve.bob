@@ -17,6 +17,7 @@ import { Code, Decl, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
 import { builtin } from "./root"
+import { Callees, Firsts, sums } from "./sums"
 
 /// A constant as the op that makes it, of its immediates.
 class Op {
@@ -110,6 +111,8 @@ export class Instances {
 	cur = -1
 	/// Whether to leave an instance to another compilation unit.
 	defer: ((k: i32) => bool) | null = null
+	/// What summing gives, once asked.
+	private callees: Callees | null = null
 	/// The decls src/mono.bob lowered, and whether their code too, which copying no longer reads.
 	wrote = new HashMap[i32, bool]()
 	/// What copy does with each instance once copied, given its info (Copy.info) and whether it may make facts
@@ -294,6 +297,20 @@ export class Instances {
 			throw bug(`${args.length} type arguments for ${qualified(this.p, d)}, which has ${this.p.identity(d).length}`)
 		}
 		return this.p.list(args)
+	}
+
+	/// What the sums of strings call (src/sums.bob), found once.
+	summing(): Callees throws CompileError {
+		if (this.callees == null) {
+			const p = this.p
+			const of = (name: string) => this.instance(p.lang(name), 0)
+			const words = p.type(kind.FixedArray, kind.U64, 4)
+			this.callees = { concat: of("concat"), sized: of("sized"), append: of("append"),
+				reserve: of("reserveInto"), into: of("concatInto"), finish: of("finishInto"), bytes: of("byteCount"),
+				ref: p.b(p.rawType(p.lang("reserveInto"))), words, env: p.list([words]),
+				zero: p.lang("zero"), addr: p.lang("addr") }
+		}
+		return this.callees
 	}
 
 	/// The env of the first n args of env.
@@ -938,6 +955,8 @@ class Copy {
 	info: i32[] = []
 	/// Whether it has an op src/mono.bob's scan may make a fact of.
 	facts = false
+	/// The first string each Concat is of (src/sums.bob).
+	private firsts: Firsts = new HashMap[i32, i32]()
 	private stack: Slot[] = []
 	/// The args more than its immediate says that the call after takes, as a spread into a rest param gave them.
 	private spreads = 0
@@ -989,6 +1008,7 @@ class Copy {
 			// Branch depths count enclosing blocks. As we discard untargeted blocks,
 			// remember the new depth of each old level, including the discarded ones.
 			const info: i32[] = []
+			const to: i32[] = []
 			const levels: i32[] = []
 			let depth = 0
 			const c = this.dst
@@ -1002,9 +1022,20 @@ class Copy {
 				} else if (o == op.Br || o == op.BrIf || o == op.BrNull) {
 					c.setImm(i, 0, depth - 1 - levels[levels.length - 1 - c.a(i)])
 				}
+				to.push(if (this.dead[i]) -1 else info.length)
 				if (!this.dead[i]) { info.push(this.info[i]) }
 				return !this.dead[i]
 			})
+			this.info = info
+			const firsts: Firsts = new HashMap[i32, i32]()
+			for (const [i, first] of this.firsts) {
+				if (to[i] >= 0) { firsts.set(to[i], if (first < 0) -1 else to[first]) }
+			}
+			this.firsts = firsts
+		}
+		if (this.firsts.size != 0 && !this.p.hostSums) {
+			const [c, info] = sums(this.p, this.dst, this.info, this.firsts, this.ins.summing(), this.ins.whole)
+			this.dst = c
 			this.info = info
 		}
 	}
@@ -1232,8 +1263,7 @@ class Copy {
 					this.known(v, this.type(s.locals[a].type))
 				} else {
 					const l = this.local(a)
-					this.emit(o, l)
-					this.push(this.dst.locals[l].type)
+					this.plain(o, 0, this.dst.locals[l].type, l)
 				}
 			case op.SetLocal: this.store(a)
 			case op.Fresh: this.fresh(a)
@@ -1381,7 +1411,7 @@ class Copy {
 				}
 			case op.Add:
 				const a = this.stack[this.stack.length - 2]
-				if (held(p, a.t) == kind.String) {
+				if (text(p, a.t)) {
 					this.concat(a)
 				} else {
 					this.plain(o, 2, a.t)
@@ -1975,9 +2005,9 @@ class Copy {
 	/// Copies an op that pops n values used at run time and pushes one of type t, none for None.
 	private plain(o: Opcode, n: i32, t: i32, a: i32 = 0, b: i32 = 0, c: i32 = 0) throws CompileError {
 		this.drop(n)
-		this.emit(o, a, b, c)
+		const at = this.emit(o, a, b, c)
 		if (t != kind.None) {
-			this.push(t)
+			this.push(t, null, at)
 		}
 	}
 
@@ -2037,8 +2067,8 @@ class Copy {
 		this.plain(op.Missing, 0, t, t)
 	}
 
-	/// A string Add: of two known strings, the one they make; else into one Concat with the Adds or Concats that made
-	/// its operands, a and the top, if they did.
+	/// A string Add: of two known strings, the one they make; else into one Concat with those that made its operands, a
+	/// and the top, if they did.
 	private concat(a: Slot) throws CompileError {
 		if (a.v?.op?.op == op.Str && this.top().v?.op?.op == op.Str) {
 			const b = this.p.strings[this.name(this.take())]
@@ -2047,17 +2077,21 @@ class Copy {
 		}
 		const n = this.pieces(a) + this.pieces(this.top())
 		this.drop(2)
-		this.push(a.t, null, if (n == 2) this.emit(op.Add) else this.emit(op.Concat, n))
+		const sum = this.emit(op.Concat, n)
+		this.firsts.set(sum, if (this.fused(a)) this.firsts.get(a.at)! else a.at)
+		this.push(if (literals(this.p, a.t)) kind.String else a.t, null, sum)
 	}
 
-	/// The strings s is made of, the op that concatenated them left out.
+	/// How many strings s is of, the Concat of them left out.
 	private pieces(s: Slot): i32 {
-		if (s.v != null || s.at < 0) {
+		if (!this.fused(s)) {
 			return 1
 		}
 		this.dead[s.at] = true
-		return if (this.dst.ops[s.at] == op.Concat) this.dst.a(s.at) else 2
+		return this.dst.a(s.at)
 	}
+
+	private fused(s: Slot): bool { return s.at >= 0 && this.dst.ops[s.at] == op.Concat }
 
 	private emit(o: Opcode, a: i32 = 0, b: i32 = 0, c: i32 = 0): i32 throws CompileError {
 		if (o == op.CallMethod || o == op.Field || o == op.SetField || o == op.Cast || o == op.Is || o == op.Array
@@ -2188,6 +2222,16 @@ function elem(p: Program, t: i32, i: i32): i32 {
 
 /// t as a value of it is held: a distinct type as its base (src/check.bob, [Type aliases]).
 function held(p: Program, t: i32): i32 { return if (p.kind(t) == kind.Alias) p.baseOf(t) else t }
+
+/// Whether each value of t is held as a string: of string, a distinct one, a string literal type, or a union of them.
+function text(p: Program, t: i32): bool {
+	const s = held(p, t)
+	return s == kind.String || switch (p.kind(s)) {
+		case kind.Literal: p.a(s) == kind.String
+		case kind.Union: p.items(s).every(m => text(p, m))
+		default: false
+	}
+}
 
 /// v as an integer of kind t holds it, the bits above t's width those of its sign if t is signed, else 0.
 function wrap(t: i32, v: i64): i64 {

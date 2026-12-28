@@ -1,0 +1,326 @@
+//! Sums of strings made calls of builtin/string.bob, once src/resolve.bob has folded those known and fused chains of
+//! them: before mono tells which functions each module copies, so that these are copied and inlined as any others.
+//!
+//! A release build can keep a fresh accumulator private for a loop. The buffer may grow, but the write position
+//! is always the sum of the lengths appended. LLVM can infer the stride after the piece producers inline.
+
+import { HashMap } from "../std/collections/hashmap"
+import * as kind from "./bc/kind"
+import * as op from "./bc/op"
+import { Code, Program } from "./bc/program"
+import { CompileError } from "./error"
+
+export type Callees = {
+	concat: i32,
+	sized: i32,
+	append: i32,
+	reserve: i32,
+	into: i32,
+	finish: i32,
+	bytes: i32,
+	ref: i32,
+	words: i32,
+	env: i32,
+	zero: i32,
+	addr: i32
+}
+
+type Destination = { local: i32, buf: i32, used: i32, space: i32 }
+
+/// Per Concat, by its op, the op that made the first string it is of, -1 if not one op did.
+export type Firsts = HashMap[i32, i32]
+
+export function sums(p: Program, c: Code, info: i32[], firsts: Firsts, to: Callees,
+	build: bool): [Code, i32[]] throws CompileError { return new Sums(p, c, info, firsts, to).run(build) }
+
+class Sums {
+	private p: Program
+	private c: Code
+	private info: i32[]
+	private firsts: Firsts
+	private to: Callees
+	private out = new Code()
+	private known: i32[] = []
+
+	constructor(p: Program, c: Code, info: i32[], firsts: Firsts, to: Callees) {
+		this.p = p
+		this.c = c
+		this.info = info
+		this.firsts = firsts
+		this.to = to
+		this.out.locals = c.locals
+		this.out.captures = c.captures
+		this.out.lists = c.lists
+	}
+
+	/// A loop may build several strings. Index only the operations being replaced,
+	/// so that ordinary sums, including those inside a piece, stay ordinary sums.
+	private skip: bool[] = []
+	private replace = new HashMap[i32, Destination]()
+	private ends = new HashMap[i32, Destination[]]()
+
+	run(build: bool): [Code, i32[]] throws CompileError {
+		const c = this.c
+		const eligible = build && !c.ops.includes(op.Try)
+		this.skip = new bool[](c.ops.length)
+		for (const i of 0 ... c.ops.length - 1) {
+			this.out.at = c.pos[i]
+			const o = c.ops[i]
+			if (eligible && o == op.Loop) {
+				this.start(i)
+			}
+			if (this.skip[i]) { continue }
+			const d = if (o == op.Local || o == op.Concat) this.replace.get(i) else null
+			if (d != null) {
+				if (o == op.Concat) {
+					for (const piece of this.held(c.a(i) - 1)) {
+						this.into(d, piece)
+					}
+				} else if (c.ops[i + 1] == op.Field) {
+					this.op(op.Local, d.used)
+					// Match the native string length projection (Emitter.strLen).
+					this.op(op.Cast, kind.I32)
+					this.op(op.Int, kind.I32, this.p.int(0x7fffffff))
+					this.op(op.And)
+					this.skip[i + 1] = true
+				} else {
+					this.finish(d)
+				}
+			} else if (o == op.Concat) {
+				this.sum(c.a(i))
+			} else {
+				this.out.add(o, c.a(i), c.b(i), c.c(i))
+				this.known.push(this.info[i])
+			}
+			if (o == op.End) {
+				const ds = this.ends.get(i)
+				if (ds == null) { continue }
+				this.op(op.End)
+				for (const dest of ds) {
+					this.finish(dest)
+					this.op(op.SetLocal, dest.local)
+				}
+			}
+		}
+		return [this.out, this.known]
+	}
+
+	/// Find empty string stores on the straight path into the loop, including
+	/// across the index setup. A later assignment always hides an earlier one.
+	private start(loop: i32) {
+		const c = this.c
+		const end = c.next(loop)
+		let beforeBlock = false
+		const seen: i32[] = []
+		const ds: Destination[] = []
+		let i = loop
+		while (i > 0) {
+			i--
+			const o = c.ops[i]
+			if (o == op.Block && c.a(i) == kind.None && c.next(i) == end + 1) {
+				beforeBlock = true
+			} else if (op.opens[o] || op.splits[o] || o == op.End) { break } else if (o == op.SetLocal
+				|| o == op.Fresh) {
+				const l = c.a(i)
+				if (c.locals[l].type != kind.String || seen.includes(l)) { continue }
+				seen.push(l)
+				if (beforeBlock && o == op.SetLocal && i > 0 && c.ops[i - 1] == op.Str && c.a(i - 1) == 0) {
+					const d = this.destination(l, loop, end)
+					if (d != null) {
+						ds.push(d)
+					}
+				}
+			}
+		}
+		if (ds.length == 0) {
+			return
+		}
+		const source = if (ds.length == 1) this.source(loop) else -1
+		for (const d of ds) {
+			this.reserve(d, source)
+		}
+		// Breaks now reach finish. A guard before the loop (e.g. an empty
+		// range) still skips the reservation and the finish together.
+		this.op(op.Block, kind.None)
+		this.ends.set(end, ds)
+	}
+
+	/// Only use a full input hint for a straight-line for-of. Other loops
+	/// may break early, filter most bytes or advance by more than one.
+	private source(loop: i32): i32 {
+		const c = this.c
+		const end = c.next(loop)
+		if (loop < 2 || end <= loop + 6
+			|| c.ops[loop - 2] != op.Int || this.p.ints[c.b(loop - 2)] != 0
+			|| c.ops[loop - 1] != op.SetLocal
+			|| c.ops[loop + 1] != op.Local || c.a(loop + 1) != c.a(loop - 1)
+			|| c.ops[loop + 2] != op.Local || c.ops[loop + 3] != op.Field
+			|| this.p.strings[c.a(loop + 3)] != "length"
+			|| c.ops[loop + 4] != op.Ge || c.ops[loop + 5] != op.BrIf
+			|| c.ops[end - 1] != op.Br || c.a(end - 1) != 0) {
+			return -1
+		}
+		const l = c.a(loop + 2)
+		if (c.locals[l].type != kind.String) { return -1 }
+		for (const i of loop + 6 ... end - 2) {
+			const o = c.ops[i]
+			if (o == op.If || o == op.Match || o == op.Loop || o == op.Br || o == op.BrIf || o == op.BrNull
+				|| o == op.Return || o == op.Throw) {
+				return -1
+			}
+		}
+		return l
+	}
+
+	/// Every use must be part of an append, a length read or a direct return.
+	/// A branch past the exit would leave the original local stale.
+	private destination(l: i32, loop: i32, end: i32): Destination | null {
+		const c = this.c
+		if (c.captures.includes(l)) {
+			return null
+		}
+		const sums: i32[] = []
+		const reads: i32[] = []
+		let load = -1
+		let depth = 0
+		for (const i of loop + 1 ... end - 1) {
+			const o = c.ops[i]
+			if (op.opens[o]) {
+				depth++
+			}
+			if (o == op.End) {
+				depth--
+			}
+			if ((o == op.Br || o == op.BrIf || o == op.BrNull) && c.a(i) > depth + 1) {
+				return null
+			}
+			const fields = op.shape[o]
+			for (const j of 0 ... fields.length - 1) {
+				if (fields[j] != op.LocalId || c.imm(i, j) != l) { continue }
+				if (o == op.Local
+					&& (c.ops[i + 1] == op.Return
+						|| c.ops[i + 1] == op.Field && this.p.strings[c.a(i + 1)] == "length")) {
+					reads.push(i)
+				} else if (o == op.Local && load < 0) {
+					load = i
+				} else if (o == op.SetLocal
+					&& load >= 0
+					&& c.ops[i - 1] == op.Concat
+					&& this.firsts.get(i - 1) == load) {
+					sums.push(i - 1)
+					load = -1
+				} else {
+					return null
+				}
+			}
+		}
+		if (load >= 0 || sums.length == 0) {
+			return null
+		}
+		for (const i of 0 ... c.ops.length - 1) {
+			if (c.ops[i] == op.Closure && c.items(c.c(i)).includes(l)) {
+				return null
+			}
+		}
+		const d: Destination = {
+			local: l,
+			buf: this.out.local(0, this.to.ref),
+			used: this.out.local(0, kind.I64),
+			space: this.out.local(0, kind.I64)
+		}
+		for (const sum of sums) {
+			this.skip[this.firsts.get(sum)!] = true
+			this.skip[sum + 1] = true
+			this.replace.set(sum, d)
+		}
+		for (const read of reads) {
+			this.replace.set(read, d)
+		}
+		return d
+	}
+
+	private finish(d: Destination) {
+		this.op(op.Local, d.buf)
+		this.op(op.Local, d.used)
+		this.op(op.Call, this.to.finish)
+	}
+
+	private reserve(d: Destination, source: i32) {
+		const scratch = this.out.local(0, this.to.words)
+		this.op(op.Call, this.to.zero, this.to.env)
+		this.op(op.SetLocal, scratch)
+		this.op(op.Int, kind.I64, this.p.int(0))
+		this.op(op.SetLocal, d.used)
+		if (source < 0) {
+			this.op(op.Int, kind.I64, this.p.int(0))
+		} else {
+			this.op(op.Local, source)
+			this.op(op.Field, this.p.intern("length"))
+			this.op(op.Cast, kind.I64)
+		}
+		this.op(op.SetLocal, d.space)
+		this.op(op.Local, d.space)
+		this.op(op.Local, scratch)
+		this.op(op.Call, this.to.addr, this.to.env)
+		this.op(op.Call, this.to.reserve)
+		this.op(op.SetLocal, d.buf)
+	}
+
+	/// The piece has already been evaluated. The write position advances by its
+	/// length independently of whether concatInto had to replace the buffer.
+	private into(d: Destination, piece: i32) {
+		this.op(op.Local, d.buf)
+		this.op(op.Local, d.used)
+		this.op(op.Local, d.space)
+		this.op(op.Local, piece)
+		this.op(op.Call, this.to.into)
+		this.op(op.SetLocal, d.buf)
+		this.op(op.Local, d.used)
+		this.bytes(piece)
+		this.op(op.Add)
+		this.op(op.SetLocal, d.used)
+	}
+
+	private op(o: op.Opcode, a: i32 = 0, b: i32 = 0) {
+		this.out.add(o, a, b)
+		this.known.push(-1)
+	}
+
+	/// The sum of the n strings on the stack: of more than two room made for all, then each after the first appended.
+	private sum(n: i32) {
+		if (n == 2) {
+			this.op(op.Call, this.to.concat)
+			return
+		}
+		const rest = this.held(n - 1)
+		for (const k of 0 ... rest.length - 1) {
+			this.bytes(rest[k])
+			if (k > 0) {
+				this.op(op.Add)
+			}
+		}
+		this.op(op.Call, this.to.sized)
+		for (const l of rest) {
+			this.op(op.Local, l)
+			this.op(op.Call, this.to.append)
+		}
+	}
+
+	/// The n strings on top of the stack moved to new locals in their original order.
+	private held(n: i32): i32[] {
+		const ls: i32[] = []
+		for (const _ of 1 ... n) {
+			ls.push(this.out.local(0, kind.String))
+		}
+		for (const k of 1 ... n) {
+			this.op(op.SetLocal, ls[n - k])
+		}
+		return ls
+	}
+
+	/// String storage may be larger than the i32 length exposed to a program.
+	private bytes(l: i32) {
+		this.op(op.Local, l)
+		this.op(op.Call, this.to.bytes)
+	}
+}

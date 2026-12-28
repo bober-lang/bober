@@ -9,7 +9,7 @@ stamp() {
 }
 ran() { # Of a run of the tests of $1, which ran, by the second line of its log, which a report kept leaves empty.
 	rm -f "build/tmp/$1.log"
-	"$bober" test -O1 "$1" || { echo "exit $?" && return; }
+	"$bober" test "${2:--O1}" "$1" || { echo "exit $?" && return; }
 	[ -s "build/tmp/$1.log" ] && sed -n 2p "build/tmp/$1.log" | sed 's/"[^"]*data.txt"/data.txt/' || echo kept
 }
 put() { # Writes $2 to $1 if it holds other.
@@ -32,6 +32,11 @@ rm written.test.bob
 put written.test.bob 'test "t" { assert 1 > 0 }'
 ran written.test.bob
 put written.test.bob 'test "t" { assert 2 > 0 }'
+ran written.test.bob
+
+# Switching to a whole-program build or back must run the tests again.
+ran written.test.bob -release
+ran written.test.bob -release
 ran written.test.bob
 
 put each.test.bob 'import { f, g } from "./each"

@@ -3,7 +3,7 @@
 //! their address if the ref is null.
 
 import { elements } from "./array"
-import { Cold } from "./hint"
+import { Cold, Inline, Outlined } from "./hint"
 import { Ref, addr, deref, get, load, memcmp, memcpy, set, store, strbuf, trap } from "./mem"
 import { BOBER_PAGE, bober_io_map, bober_io_read, bober_unallocated } from "../src/rt.h"
 
@@ -77,8 +77,12 @@ export function fromSlice(bytes: u8[], from: i32, to: i32): string {
 }
 
 /// The length of the string at p.
-export function lenAt(p: u64): i64 {
-	const h = load[u64](p)
+export function lenAt(p: u64): i64 { return storedLength(load[u64](p)) }
+
+/// Concatenation copies the full payload, including files mapped with an i64 size.
+function byteCount(s: string): i64 @Inline { return storedLength(get[u64, string](s, 0)) }
+
+function storedLength(h: u64): i64 @Inline {
 	return if ((h & 0xff) == 0xff) (h >> 8) as i64 else (h & 0xff) as i64
 }
 
@@ -110,47 +114,41 @@ export function shared(buf: Ref, at: u64, n: i64): string {
 	return load[string](addr(w))
 }
 
-/// a + b: by their words if both are held in place and fit, else in a's buffer if that has the room, else b if a is
-/// empty, else in place if they fit, else b appended to the buffer reserve gives a, with twice the room needed, so that
-/// a string grown by += takes amortized constant time per append.
+/// a + b: by their words if both are held in place and fit, as in place in a's buffer if a ends where that is used up
+/// to with 15 bytes free, else as append gives it.
 export function concat(a: string, b: string): string {
+	const bn = get[u64, string](b, 0) & 0xff
+	if ((get[u64, string](a, 0) & 0xff) + bn <= 15) {
+		return joined(a, b)
+	}
+	return if (bn < 0xff && after(a) >= 15 && last(a)) extended(a, b, 15) else append(a, b)
+}
+
+/// concat as a compiler of before src/sums.bob calls it for q += b. To go once the edge is of after.
+export function grown(a: string, b: string, l: Ref): string { return concat(a, b) }
+
+/// The general case of concat, also called for each piece after sized. A short
+/// string may still have a buffer, and another append may have used its room.
+export function append(a: string, b: string): string @Outlined {
 	if ((get[u64, string](a, 0) & 0xff) + (get[u64, string](b, 0) & 0xff) <= 15) {
 		return joined(a, b)
 	}
+	const bn = byteCount(b)
 	const r = room(a)
-	return if (r >= lenAt(addr(b))) extended(a, b, r)
-		else if (lenAt(addr(a)) == 0) b
-		else append(reserve(a, lenAt(addr(b)), true), b)
-}
-
-/// a + b as concat gives it, for a the local that q += b appends to, with l a ref to its room: how many bytes its
-/// buffer has after it (after), or 0 while not known, which the compiler keeps beside the local (src/emit.bob). By it a
-/// short b where 15 bytes fit takes one check of all that concat makes: that a still ends where its buffer is used up
-/// to, which another string of that buffer may have been appended to past.
-export function grown(a: string, b: string, l: Ref): string {
-	const r = get[i64, Ref](l, 0)
-	const bn = get[u8, string](b, 0)
-	if (r >= 15 && bn < 0xff && last(a)) {
-		set[i64, Ref](l, 0, r - (bn as i64))
+	if (r >= bn) {
 		return extended(a, b, r)
 	}
-	const s = concat(a, b)
-	set[i64, Ref](l, 0, after(s))
-	return s
-}
-
-/// a + b, with room after a in its buffer, or none if they fit in place.
-export function append(a: string, b: string): string {
-	const an = lenAt(addr(a))
-	const bn = lenAt(addr(b))
-	const r = room(a)
-	if (r < bn) {
-		let w: u8[15]
-		memcpy(addr(w), bytesAt(addr(a)), an as u64)
-		memcpy(addr(w) + (an as u64), bytesAt(addr(b)), bn as u64)
-		return copy(addr(w), an + bn)
+	const an = byteCount(a)
+	if (an == 0) {
+		return b
 	}
-	return extended(a, b, r)
+	if (an + bn > 15) {
+		return extended(reserve(a, bn, true), b, bn)
+	}
+	let w: u8[15]
+	memcpy(addr(w), bytesAt(addr(a)), an as u64)
+	memcpy(addr(w) + (an as u64), bytesAt(addr(b)), bn as u64)
+	return copy(addr(w), an + bn)
 }
 
 /// a + b in place, as both are and fit: b's two words stored after a's bytes, whose unused ones, 0, leave those of the
@@ -194,9 +192,16 @@ function extended(a: string, b: string, r: i64): string {
 }
 
 /// a, with room after it in its buffer for n more bytes unless a and they fit in place: a's own if it has the room,
-/// else a new one, of twice the room needed if twice or a ended its old one, else of just the room, as the compiler
-/// takes for a + b + c, appending b and c to it. A buffer is its capacity, how much is used and the bytes.
-export function reserve(a: string, n: i64, twice: bool): string {
+/// else one reserve gives it. For a + b + c, which the compiler makes a call of it for b's and c's length and then of
+/// append for each (src/sums.bob).
+export function sized(a: string, n: i64): string {
+	const an = (get[u64, string](a, 0) & 0xff) as i64
+	return if (an + n <= 15 || (after(a) >= n && last(a))) a else reserve(a, n, false)
+}
+
+/// sized's a, else in a new buffer, of twice the room needed if twice or a ended its old one, else of just the room.
+/// A buffer is its capacity, how much is used and the bytes.
+export function reserve(a: string, n: i64, twice: bool): string @Cold {
 	const an = lenAt(addr(a))
 	const r = room(a)
 	if (an + n <= 15 || r >= n) {
@@ -209,6 +214,47 @@ export function reserve(a: string, n: i64, twice: bool): string {
 	store[i64](q + 8, an)
 	memcpy(q + 16, bytesAt(addr(a)), an as u64) // where they are once allocating may have moved them
 	return shared(buf, 16, an)
+}
+
+/// Private storage for a fresh, unobserved string. Both forms have a 16-byte header
+/// so switching storage never changes the logical write position.
+function reserveInto(space: i64, scratch: u64): Ref @Outlined {
+	const buf = if (space <= 15) load[Ref](addr(scratch)) else strbuf(16 + space)
+	set[i64, Ref](buf, 0, if (space <= 15) 15 else space)
+	return buf
+}
+
+/// The original reservation remains a lower bound even after growth.
+function concatInto(buf: Ref, used: i64, space: i64, piece: string): Ref @Inline {
+	const n = byteCount(piece)
+	const end = used + n
+	const dst = if (end > space && end > get[i64, Ref](buf, 0)) growInto(buf, used, end) else buf
+	if (n == 1) {
+		set[u8, Ref](dst, 16 + used, piece[0])
+	} else if (n != 0) {
+		memcpy(deref(dst) + 16 + (used as u64), bytesAt(addr(piece)), n as u64)
+	}
+	return dst
+}
+
+function growInto(buf: Ref, used: i64, end: i64): Ref @Cold {
+	const capacity = end * 2
+	const next = strbuf(16 + capacity)
+	set[i64, Ref](next, 0, capacity)
+	memcpy(deref(next) + 16, deref(buf) + 16, used as u64)
+	return next
+}
+
+/// Only the completed value may escape. No caller observes a buffered short prefix.
+function finishInto(buf: Ref, used: i64): string @Inline {
+	if (used <= 15) {
+		return copy(deref(buf) + 16, used)
+	}
+	set[i64, Ref](buf, 8, used)
+	const s = shared(buf, 16, used)
+	// An unconditional append can still produce empty pieces. Limit spare
+	// space to the same factor as growth, even if the hint was much larger.
+	return if (get[i64, Ref](buf, 0) > 2 * used) s.copy() else s
 }
 
 /// How many bytes are free after a in its buffer if it ends where that is used up, else -1.
@@ -247,7 +293,10 @@ export function mapped(fd: i32, n: i64): string | i64 {
 	bober_unallocated(n - n / 1024) // the file's bytes take the heap's addresses, but none of its memory
 	const buf = full(at - 16 + n)
 	const r = bober_io_map(fd, deref(buf) + (at as u64), n as u64)
-	return if (r < 0) r else shared(buf, at as u64, n)
+	// A sum that fits inline expects every piece to be stored inline too.
+	return if (r < 0) r
+		else if (n <= 15) copy(deref(buf) + (at as u64), n)
+		else shared(buf, at as u64, n)
 }
 
 /// Reads up to n > 8176 bytes of fd directly into a full (non-moving, > 8 KiB) string buffer; or the failure, < 0.

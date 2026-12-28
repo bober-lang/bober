@@ -353,10 +353,6 @@ class Emitter {
 	private val = false
 	private out: Value = 0
 	private held: bool[] = []
-	/// Per local, where its room is kept if it is a string that a sum is stored to, as by q += e, else 0 (grown in
-	/// builtin/string.bob); and the value last loaded of it, which of one with a room is 0 once that is stored to.
-	private rooms: Value[] = []
-	private loaded: Value[] = []
 	/// The ref to the instance of a class held by value that a constructor or initializer initializes, else 0.
 	private self: Value = 0
 	/// Where each local is, or the value it holds if it is one (values), and for a Default's param, whether it was given.
@@ -897,16 +893,12 @@ class Emitter {
 		this.locals = []
 		this.given = []
 		const nLocals = c.locals.length
-		this.rooms = new Value[](nLocals)
-		this.loaded = new Value[](nLocals)
 		this.homes = null
 		this.words = null
 		b.personality(f, this.rts.get("personality")!)
-		// Per local, whether a closure captures its cell, whether a Fresh or Each makes that cell anew, and whether what
-		// is stored to it is an Add's or Concat's, as q += e's is.
+		// Per local, whether a closure captures its cell, and whether a Fresh or Each makes that cell anew.
 		const cells = new bool[](nLocals)
 		const fresh = new bool[](nLocals)
-		const grown = new bool[](nLocals)
 		// Per local, where it is first set, which the debugger takes for where it is declared.
 		const debugs = b.debugs()
 		const setAt: i32[] = if (debugs) c.locals.map(_ => -1) else []
@@ -923,8 +915,6 @@ class Emitter {
 				}
 			} else if (c.ops[i] == op.Fresh || c.ops[i] == op.Each) {
 				fresh[c.a(i)] = true
-			} else if (c.ops[i] == op.SetLocal && (c.ops[i - 1] == op.Add || c.ops[i - 1] == op.Concat)) {
-				grown[c.a(i)] = true
 			}
 		}
 		for (const l of 0 ... fresh.length - 1) {
@@ -1035,10 +1025,6 @@ class Emitter {
 						this.words = new HashMap[Value, Value]()
 					}
 					this.words.set(l, if (i >= np && sets[i] >= 0) w else this.keep(b.load(mem, l, false), w))
-					if (grown[i]) {
-						this.rooms[i] = b.alloca(this.i64, 0)
-						b.store(this.i64Const(0), this.rooms[i], false)
-					}
 				}
 				if (i < np && params[i + first] == mem) {
 					this.readable(p, l, t)
@@ -1069,8 +1055,8 @@ class Emitter {
 		}
 	}
 
-	/// Emits op i, and returns the last op it emitted: itself, the End of an Each it unrolled, or the SetLocal of a
-	/// q += e (grow).
+	/// Emits op i, and returns the last op it emitted: itself, the End of an Each it unrolled, or the SetLocal of what it
+	/// made in place.
 	private op(i: i32): i32 {
 		const c = this.code
 		const o = c.ops[i]
@@ -1079,9 +1065,6 @@ class Emitter {
 		const b = this.b
 		this.pos = c.pos[i]
 		this.locate()
-		if ((o == op.Add || o == op.Concat) && this.grow(i, if (o == op.Add) 2 else n)) {
-			return i + 1
-		}
 		if ((o == op.Const || o == op.Call) && c.ops[i + 1] == op.SetLocal && this.makes(i, c.a(i + 1))) {
 			return i + 1
 		}
@@ -1176,7 +1159,6 @@ class Emitter {
 					const moved = this.movedAt[n] == i && !this.stack.some(x => this.ownerOf(x.v) == n)
 					this.owned!.set(v, if (moved) -1 - n else n)
 				}
-				this.loaded[n] = v
 				this.push(v, t)
 			case op.SetLocal: this.setLocal(n, this.stack.pop())
 			case op.Fresh: this.renew(n)
@@ -1316,18 +1298,6 @@ class Emitter {
 				this.push(this.ir().binary("and", eq(0), eq(1)), kind.Bool)
 			case op.Add, op.Sub, op.Mul, op.Div, op.Rem, op.Pow, op.And, op.Or, op.Xor, op.Shl, op.Shr: this.arith(o)
 			case op.Neg: this.neg()
-			case op.Concat:
-				// Room for all made once, then each appended in it.
-				const xs = this.popN(n).map(x => this.cast(x, kind.String))
-				let room = this.i64Const(0)
-				for (const x of xs.slice(1, n)) {
-					room = this.ir().binary("add", room, this.strLen(x))
-				}
-				let r = this.langCall("reserve", [xs[0], room, this.bool(false)])
-				for (const x of xs.slice(1, n)) {
-					r = this.langCall("append", [r, x])
-				}
-				this.push(r, kind.String)
 			default: trap(`op ${o} is not one emit makes code of`)
 		}
 		return i
@@ -1342,8 +1312,7 @@ class Emitter {
 		}
 	}
 
-	/// Stores v, of type t, at q, the place of local n, marking its card if that is a cell, and forgets its room, which
-	/// was of what it held.
+	/// Stores v, of type t, at q, the place of local n, marking its card if that is a cell.
 	private putLocal(n: i32, q: Value, v: V, t: i32) {
 		if (this.values[n]) {
 			this.locals[n] = this.housed(this.cast(v, t), t)
@@ -1357,32 +1326,6 @@ class Emitter {
 		if (this.cells[n]) {
 			this.written(q, this.ll(t))
 		}
-		if (this.rooms[n] != 0) {
-			this.ir().store(this.i64Const(0), this.rooms[n], false)
-			this.loaded[n] = 0
-		}
-	}
-
-	/// Whether op i, which adds the k values on top of the stack, is the append of a q += e: the first is local q's
-	/// value as last loaded, a string with its room kept, and the next op stores the sum to q. It emits both then, each
-	/// piece appended by grown, in place, which keeps the room as it does so.
-	private grow(i: i32, k: i32): bool {
-		const c = this.code
-		const n = c.a(i + 1)
-		if (c.ops[i + 1] != op.SetLocal
-			|| this.rooms[n] == 0
-			|| this.loaded[n] != this.stack[this.stack.length - k].v) {
-			return false
-		}
-		const xs = this.popN(k)
-		let r = xs[0].v
-		for (const x of xs.slice(1, k)) {
-			r = this.langCall("grown", [r, this.cast(x, kind.String), this.gc(this.rooms[n])])
-			this.b.attr(r, -1, "alwaysinline", 0)
-		}
-		this.loaded[n] = 0
-		this.put(this.local(n), { v: r, t: kind.String }, kind.String)
-		return true
 	}
 
 	// Control flow.
@@ -4070,7 +4013,7 @@ class Emitter {
 		return this.ir().load(this.i1, r, false)
 	}
 
-	/// An arithmetic or bitwise op: LLVM's of its name, but for strings, float powers, shifts and integer division.
+	/// An arithmetic or bitwise op: LLVM's of its name, but for float powers, shifts and integer division.
 	private arith(o: Opcode) {
 		const b = this.pop()
 		const a = this.pop()
@@ -4081,10 +4024,7 @@ class Emitter {
 		const y = this.cast(b, t)
 		const name = mnemonic(o)
 		let r: Value = 0
-		if (k == kind.String) {
-			r = this.langCall("concat", [x, y])
-			this.b.attr(r, -1, "alwaysinline", 0) // in place it is a few instructions, which a string built up repeats
-		} else if (kind.isFloat(k)) {
+		if (kind.isFloat(k)) {
 			r = this.ir().binary(`f${name}` as Binary, x, y)
 		} else if ([op.Add, op.Sub, op.Mul, op.And, op.Or, op.Xor].includes(o)) {
 			r = this.ir().binary(name as Binary, x, y)

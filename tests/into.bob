@@ -1,0 +1,296 @@
+import { Ref, get } from "../builtin/mem"
+import * as fs from "../std/fs"
+import { os } from "../std/os"
+import { GC } from "../std/runtime"
+import { chr } from "../std/string"
+
+function piece(c: u8): string {
+	if (c == 0) {
+		return ""
+	}
+	if (c < 3) {
+		return chr(c)
+	}
+	if (c == 3) {
+		return "two"
+	}
+	return ("gc moving a long piece that must survive a growth " + chr(c)).copy()
+}
+
+function build(s: string): string {
+	let out = ""
+	for (const c of s) {
+		const p = piece(c)
+		if (os != "wasm") {
+			GC.collect("minor")
+		}
+		out += p
+	}
+	return out
+}
+
+function captured(s: string): string {
+	let out = ""
+	const save = () => out
+	let last = ""
+	for (const c of s) {
+		last = save()
+		out += chr(c)
+	}
+	return last
+}
+
+test "variable and empty pieces, repeated growth, GC and captured prefixes" {
+	for (const n of [0, 1, 2, 7, 14, 15, 16, 17, 31, 32, 127]) {
+		for (const k of 0 ... 5) {
+			const source: u8[] = []
+			const expected: u8[] = []
+			for (const i of 0 ... n - 1) {
+				const c = (if (k == 5) i % 5 else k) as u8
+				source.push(c)
+				expected.push(...piece(c))
+			}
+			const s = String.fromBytes(source)
+			const result = build(s)
+			const want = String.fromBytes(expected)
+			assert result == want
+			assert result + "!" == want + "!"
+			assert result + "?" == want + "?"
+			assert result == want
+			if (n > 0) {
+				assert captured(s) == s.slice(0, n - 1)
+			}
+		}
+	}
+}
+
+function generated(n: i32): string {
+	const bytes = new u8[](n)
+	for (const i of 0 ... n - 1) {
+		bytes[i] = (i * 193 + n * 79) as u8
+	}
+	return String.fromBytes(bytes)
+}
+
+function multiple(s: string): [string, string] {
+	let left = ""
+	let right = ""
+	let i = 0
+	while (i < s.length) {
+		const c = s[i]
+		i++
+		if (c == 91) { break }
+		if (c % 5 == 0) { continue }
+		if (left.length > 0) {
+			left += ","
+		}
+		left += chr(c) + chr(right.length as u8)
+		if (os != "wasm" && i % 7 == 0) {
+			GC.collect("minor")
+		}
+		if (c % 3 == 0) {
+			right += s.slice(0, i) + chr(left.length as u8)
+		} else {
+			right += "-"
+		}
+	}
+	return [left, right]
+}
+
+function rows(s: string): string {
+	let all = ""
+	for (const c of s) {
+		let row = ""
+		for (const j of 1 ... (c as i32) % 39) {
+			if (j == 5) { continue }
+			if (j == 32) { break }
+			row += chr(c) + chr(row.length as u8)
+		}
+		all += "[" + row + "]"
+	}
+	return all
+}
+
+function stop(s: string, n: i32): string {
+	let out = ""
+	for (const i of 0 ... s.length - 1) {
+		if (out.length == n) {
+			return out
+		}
+		out += chr(s[i])
+	}
+	return out
+}
+
+function mark(events: u8[], c: u8): string {
+	events.push(c)
+	return chr(c)
+}
+
+function order(s: string, events: u8[]): string {
+	let out = ""
+	for (const c of s) {
+		out += mark(events, c) + mark(events, (out.length as u8)) + mark(events, c + 1)
+	}
+	return out
+}
+
+test "multiple destinations, nested ranges, early returns and piece evaluation order" {
+	for (const n of [0, 1, 2, 7, 8, 14, 15, 16, 17, 29, 31, 32, 33, 63, 64, 127, 256, 511]) {
+		const s = generated(n)
+		const [left, right] = multiple(s)
+		const a: u8[] = []
+		const b: u8[] = []
+		for (const i of 0 ... n - 1) {
+			const c = s[i]
+			if (c == 91) { break }
+			if (c % 5 == 0) { continue }
+			if (a.length > 0) {
+				a.push(44)
+			}
+			a.push(c)
+			a.push(b.length as u8)
+			if (c % 3 == 0) {
+				b.push(...s.slice(0, i + 1))
+				b.push(a.length as u8)
+			} else {
+				b.push(45)
+			}
+		}
+		assert left == String.fromBytes(a)
+		assert right == String.fromBytes(b)
+		const grid: u8[] = []
+		for (const c of s) {
+			grid.push(91)
+			let k = 0
+			for (const j of 1 ... (c as i32) % 39) {
+				if (j == 5 || j >= 32) { continue }
+				grid.push(c)
+				grid.push(k as u8)
+				k += 2
+			}
+			grid.push(93)
+		}
+		assert rows(s) == String.fromBytes(grid)
+		for (const end of [0, 1, 15, 16, 17, 32, n, n + 1]) {
+			const piece = stop(s, end)
+			assert piece == s.slice(0, if (end < n) end else n)
+			assert piece + "!" == s.slice(0, piece.length) + "!"
+		}
+		const events: u8[] = []
+		const result = order(s, events)
+		assert result == String.fromBytes(events) && result.length == 3 * n
+		for (const i of 0 ... n - 1) {
+			assert result[3 * i] == s[i] && result[3 * i + 1] == ((3 * i) as u8) && result[3 * i + 2] == s[i] + 1
+		}
+	}
+}
+
+function saved(s: string, n: i32): [string, string] {
+	let out = ""
+	let prefix = ""
+	for (const c of s) {
+		out += chr(c)
+		if (out.length == n) {
+			prefix = out
+		}
+	}
+	return [out, prefix]
+}
+
+test "appending to a saved prefix preserves the completed string" {
+	const s = "abcdefghijklmnopqrstuvwxyz"
+	for (const n of 1 ... s.length - 1) {
+		const [out, prefix] = saved(s, n)
+		const expected = s.slice(0, n)
+		const after = prefix + "!"
+		assert out == s
+		assert after == expected + "!"
+		assert "?" + prefix == "?" + expected
+		assert prefix + "!" + "?" == expected + "!?"
+		assert "[" + prefix + "]" == "[" + expected + "]"
+		assert out == s && prefix == expected
+	}
+}
+
+function prefix(s: string, n: i32): string {
+	let out = ""
+	let i = 0
+	while (i < s.length) {
+		if (i == n) { break }
+		out += chr(s[i])
+		i++
+	}
+	return out
+}
+
+function keep(c: u8): string { return if (c == 0) "x" else "" }
+
+function filtered(s: string): string {
+	let out = ""
+	for (const c of s) {
+		out += keep(c)
+	}
+	return out
+}
+
+function firstBytes(s: string, n: i32): string {
+	let out = ""
+	for (const c of s) {
+		if (out.length == n) {
+			return out
+		}
+		out += chr(c)
+	}
+	return out
+}
+
+test "early exits and mostly empty pieces release excess capacity" {
+	if (os == "wasm") {
+		return
+	}
+	const s = generated(65536)
+	const a = prefix(s, 17)
+	const b = firstBytes(s, 16)
+	const c = filtered(s)
+	GC.collect()
+	assert a == s.slice(0, 17) && b == s.slice(0, 16)
+	assert c.length == 256 && !c.some(x => x != 120)
+	for (const result of [a, b, c]) {
+		const capacity = get[i64, Ref](get[Ref, string](result, 16), 0)
+		// Ordinary concat leaves up to another 16 bytes of slack.
+		assert capacity >= result.length && capacity <= 2 * result.length + 16
+		const withSuffix = result + "!"
+		assert withSuffix.slice(0, result.length) == result
+		assert result + "?" != withSuffix
+	}
+}
+
+function seeded(seed: string, suffix: string): string {
+	let out = seed
+	for (const c of suffix) {
+		out += chr(c)
+	}
+	return out
+}
+
+test "a small mapped file as the seed or a piece of a sum" {
+	if (os == "wasm") {
+		return
+	}
+	const root = fs.makeTempDir("bober-into-")
+	for (const n of [1, 13, 14, 15, 16]) {
+		const path = `${root}/${n}`
+		const s = generated(n)
+		fs.writeFile(path, s)
+		const f = fs.open(path)
+		const mapped = f.map()
+		f.close()
+		assert seeded(mapped, "!") == s + "!"
+		assert seeded(mapped, "xyz") == s + "xyz"
+		assert "!" + mapped == "!" + s
+		assert "[" + mapped + "]" == "[" + s + "]"
+		assert mapped == s
+	}
+	fs.removeAll(root)
+}
