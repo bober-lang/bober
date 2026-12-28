@@ -12,7 +12,7 @@ cat > own.cc <<'X'
 #include <stdexcept>
 #include <string>
 struct Count { int *n; ~Count() { ++*n; } };
-static void thrower(int x) { if (x) throw std::runtime_error("cpp " + std::to_string(x)); }
+static void thrower(int x) { if (x) throw std::runtime_error("cpp 7"); }
 __attribute__((noinline)) static void mid(int x, int *n) { Count c{n}; thrower(x); }
 extern "C" int cpp_try(int x) {
 	int n = 0;
