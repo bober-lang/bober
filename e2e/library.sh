@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
 X
 for kind in -shared -archive; do
 lib=$("$bober" build -release $kind $libc lib.bob 2> first) || { cat first; exit 1; }
-cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")"
+cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")" -lpthread -ldl -lm # which glibc before 2.34 has apart
 for what in pipe app called trap overflow; do
 	echo "$(basename "$lib" .$so) $what:"
 	status=0
