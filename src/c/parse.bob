@@ -77,6 +77,8 @@ class Attrs {
 	caution: string | null = null
 	/// The integer mode of the mode attribute, as intMode numbers it, or 0 for none.
 	mode = 0
+	/// The size in bytes the vector_size attribute gives, and where it is, or null for none.
+	vector: [i64, Tok] | null = null
 	/// Whether it has the transparent_union attribute.
 	transparent = false
 }
@@ -102,7 +104,7 @@ class Spec {
 	words: Word[] = []
 
 	/// The attributes of a declarator of the declaration: its alignment and mode carry over.
-	declaratorAttrs(): Attrs { return { ...new Attrs(), align: this.attrs.align, mode: this.attrs.mode } }
+	declaratorAttrs(): Attrs { return { ...new Attrs(), align: this.attrs.align, mode: this.attrs.mode, vector: this.attrs.vector } }
 }
 
 class Switch {
@@ -393,8 +395,7 @@ export class Parser {
 				this.expect(",")
 			}
 			const a = s.declaratorAttrs()
-			const [name, declared] = this.declarator(s.ty, a)
-			const ty = moded(declared, a.mode)
+			const [name, ty] = this.declarator(s.ty, a)
 			if (name == null) {
 				throw CError.at(this.peek(), "expected a name")
 			}
@@ -429,7 +430,7 @@ export class Parser {
 			const s = this.specs()
 			while (!this.eat(";")) {
 				this.eat(",")
-				const [name, declared] = this.declarator(s.ty, new Attrs())
+				const [name, declared] = this.declarator(s.ty, s.declaratorAttrs())
 				const ty = decay(declared)
 				for (const i of 0 ... ft.params.length - 1) {
 					if (ft.params[i][1] == name?.text) {
@@ -537,6 +538,9 @@ export class Parser {
 
 	/// A function definition: its body, with its parameters bound in a scope of its own.
 	private define(name: string, ty: Fn, s: Spec, a: Attrs) {
+		if (byVector(ty)) {
+			throw CError.at(this.peek(), `${name} takes or returns a vector, which is not supported`)
+		}
 		const g = this.declareGlobal(name, ty, s, a)
 		g.v.ty = ty
 		g.defined = true
@@ -726,7 +730,10 @@ export class Parser {
 				"assume_aligned", "fallthrough", "no_sanitize": if (this.is("(")) {
 				this.skipParens()
 			}
-			case "vector_size": throw CError.at(t, "vector types are not supported")
+			case "vector_size":
+				this.expect("(")
+				a.vector = [this.constant(), t]
+				this.expect(")")
 			case "mode":
 				this.expect("(")
 				a.mode = intMode(bare(this.next().text))
@@ -945,7 +952,7 @@ export class Parser {
 			while (true) {
 				const a = s.declaratorAttrs()
 				const [name, ty] = if (this.is(":")) [null, s.ty] else this.declarator(s.ty, a)
-				const f = new Field(name?.text ?? "", moded(ty, a.mode))
+				const f = new Field(name?.text ?? "", ty)
 				if (this.eat(":")) {
 					f.width = this.constant() as i32
 				}
@@ -1006,7 +1013,7 @@ export class Parser {
 	/// A declarator over base: its name, null if abstract, and its type.
 	private declarator(base: Type, a: Attrs): [Tok | null, Type] {
 		const [name, derive] = this.derivation(a)
-		return [name, derive(base)]
+		return [name, derive(attributed(base, a))]
 	}
 
 	/// A declarator: its name, and how it derives its type from the base type. The suffixes after a nested
@@ -1135,7 +1142,7 @@ export class Parser {
 			}
 			const s = this.specs()
 			this.paramSuffix = true
-			const [name, declared] = this.declarator(s.ty, new Attrs())
+			const [name, declared] = this.declarator(s.ty, s.declaratorAttrs())
 			const ty = decay(declared)
 			f.params.push([ty, name?.text ?? ""])
 			if (name != null) {
@@ -1148,7 +1155,7 @@ export class Parser {
 
 	private typeName(): Type {
 		const s = this.specs()
-		return this.declarator(s.ty, new Attrs())[1]
+		return this.declarator(s.ty, s.declaratorAttrs())[1]
 	}
 
 	// Initializers
@@ -1663,7 +1670,19 @@ export class Parser {
 		if ((part(x.ty) != null || part(y.ty) != null) && !["+", "-", "*", "/", "==", "!=", ","].includes(op)) {
 			throw CError.at(t, `\`${op}\` cannot be used on a _Complex`)
 		}
+		if (op != ",") {
+			this.scalars(t, x)
+			this.scalars(t, y)
+		}
 		return this.g.binary(op, x, y)
+	}
+
+	/// v, an operand of the operator t, which no struct, union or vector can be.
+	private scalars(t: Tok, v: Val): Val {
+		if (byAddress(v.ty)) {
+			throw CError.at(t, `\`${t.text}\` cannot be used on a ${if ((v.ty as Record).vector) "vector" else (v.ty as Record).kind}`)
+		}
+		return v
 	}
 
 	/// Binary operators binding at least as tightly as min.
@@ -1676,22 +1695,22 @@ export class Parser {
 				return x
 			}
 			const t = this.next()
-			x = if (op == "&&" || op == "||") this.logic(op, x, p)
+			x = if (op == "&&" || op == "||") this.logic(t, op, x, p)
 				else this.arithmetic(t, op, this.g.rv(x), this.g.rv(this.binary(p + 1)))
 		}
 	}
 
-	/// x && y or x || y, of precedence p, which evaluates y only if x does not decide.
-	private logic(op: string, x: Val, p: i32): Val {
+	/// x && y or x || y, of the operator t of precedence p, which evaluates y only if x does not decide.
+	private logic(t: Tok, op: string, x: Val, p: i32): Val {
 		const g = this.g
-		const xv = g.rv(x)
+		const xv = this.scalars(t, g.rv(x))
 		const known = g.truth(xv)
 		if (known != null) {
 			if (known == (op == "||")) {
 				this.discard(() => this.binary(p + 1).ty)
 				return int(if (known) 1 else 0, Int)
 			}
-			return g.cast(g.cast(g.rv(this.binary(p + 1)), Bool), Int)
+			return g.cast(g.cast(this.scalars(t, g.rv(this.binary(p + 1))), Bool), Int)
 		}
 		// The slot holds what x alone decides, until y says otherwise.
 		const slot = g.temp(Int)
@@ -1705,7 +1724,7 @@ export class Parser {
 			g.cbr(c, end, rhs)
 		}
 		g.start(rhs)
-		g.store(slot, g.cast(g.cast(g.rv(this.binary(p + 1)), Bool), Int))
+		g.store(slot, g.cast(g.cast(this.scalars(t, g.rv(this.binary(p + 1))), Bool), Int))
 		g.br(end)
 		g.start(end)
 		return g.rv(slot)
@@ -1793,7 +1812,7 @@ export class Parser {
 		if (op == "++" || op == "--") {
 			this.next()
 			const v = this.lvalue(t, this.unary(), true)
-			return g.store(v, g.binary(op.slice(0, 1), g.rv(v), int(1, Int)))
+			return g.store(v, this.arithmetic(t, op.slice(0, 1), g.rv(v), int(1, Int)))
 		}
 		if (op != "&" && op != "*" && op != "+" && op != "-" && op != "~" && op != "!") {
 			return this.postfix()
@@ -1806,8 +1825,8 @@ export class Parser {
 		return switch (op) {
 			case "&": g.addressOf(v)
 			case "*": g.deref(this.pointer(t, g.rv(v)))
-			case "+": if (isInt(v.ty)) g.cast(g.rv(v), promote(v.ty)) else g.rv(v)
-			default: g.unary(op, g.rv(v))
+			case "+": if (isInt(v.ty)) g.cast(g.rv(v), promote(v.ty)) else this.scalars(t, g.rv(v))
+			default: g.unary(op, this.scalars(t, g.rv(v)))
 		}
 	}
 
@@ -1844,6 +1863,9 @@ export class Parser {
 				if (ft.prototyped && (args.length < n || args.length > n && !ft.variadic)) {
 					throw CError.at(t, `${if (args.length < n) "too few" else "too many"} arguments to the function`)
 				}
+				if (byVector(ft) || args.some(a => holdsVector(a.ty))) {
+					throw CError.at(t, "a vector passed to or returned by a function is not supported")
+				}
 				v = g.call(v, args)
 			} else if (this.eat(".")) {
 				v = this.field(v)
@@ -1853,7 +1875,7 @@ export class Parser {
 				this.next()
 				const lv = this.lvalue(t, v, true)
 				const old = g.rv(lv)
-				g.store(lv, g.binary(t.text.slice(0, 1), old, int(1, Int)))
+				g.store(lv, this.arithmetic(t, t.text.slice(0, 1), old, int(1, Int)))
 				v = old
 			} else {
 				return v
@@ -2112,7 +2134,11 @@ export class Parser {
 		if (b == "va_arg") {
 			const ap = this.assign()
 			this.expect(",")
-			const v = g.vaArg(ap, this.typeName())
+			const ty = this.typeName()
+			if (holdsVector(ty)) {
+				throw CError.at(t, "a vector passed to or returned by a function is not supported")
+			}
+			const v = g.vaArg(ap, ty)
 			this.expect(")")
 			return v
 		}
@@ -2748,7 +2774,22 @@ function intMode(m: string): i32 {
 	}
 }
 
-/// The integer t made as wide as the mode attribute's mode says, if it says one.
+/// t as the mode and vector_size attributes of a make it.
+function attributed(t: Type, a: Attrs): Type throws CError {
+	const m = moded(t, a.mode)
+	const v = a.vector
+	if (v == null) {
+		return m
+	}
+	const [size, at] = v
+	const of = vector(m, size)
+	if (of == null) {
+		throw CError.at(at, `no vector of ${size} bytes can be made of this type`)
+	}
+	return of
+}
+
+/// t with the mode attribute's mode.
 function moded(t: Type, mode: i32): Type {
 	if (mode == 0 || t.kind != "int") {
 		return t
