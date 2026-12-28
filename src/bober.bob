@@ -29,7 +29,8 @@ import { isDigit, isLower } from "../std/ascii"
 import { combine, hash } from "../std/hash"
 import { File, stderr, stdin, stdout } from "../std/io"
 import { ParseError } from "../std/types"
-import { LinkKind, arch, cross, host, platformOf, sysroot, target, targetName, targets, triple } from "./target"
+import { LinkKind, arch, chosen, cross, host, place as placed, platformAt, platformOf, sysroot, target, targetName,
+	targets, triple } from "./target"
 import { chr, codePoint, lower as lowercase, parseInt, replace, split, trim, unquoted, utf8 } from "../std/string"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
@@ -37,7 +38,7 @@ import { Bodies, Reached, abi, header, locations, namesC, readFacts, readUnit, s
 	writeUnit } from "./bc/file"
 import { Module, Program } from "./bc/program"
 import { show } from "./bc/show"
-import { glue, includesOf } from "./c/bind"
+import { glue, includesOf, system } from "./c/bind"
 import { link, object } from "./c/bobcc"
 import { cache } from "./cache"
 import { decompile, doc, ls } from "./doc"
@@ -53,7 +54,7 @@ import { bober_lldb, bober_lldb_dap, bober_lldb_server } from "./backend/llvm/ll
 import { LLVM, options, shutdown } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
 import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched,
-	regularSource } from "./lift"
+	regularSource, stampOf } from "./lift"
 import { archive as appleArchive, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
 import { elf } from "./link/elf"
@@ -73,14 +74,15 @@ import { builtin, root, shown } from "./root"
 import { CLib, Identity, Package, builds, dir, given, here, isName, load, misnamed, nearest, out,
 	librarySources } from "./pkg"
 import { Add, Pkg, PkgCommand, Publish, pkg, pkgUsage } from "./registry"
-import { compile, compileMusl, foreignRoot, foreignTargets, runtimeSources } from "./sysroot"
+import { Unit, compile, compileMusl, foreignRoot, foreignTargets, networkDirs, networkSources, runtimeSources,
+	unwinder } from "./sysroot"
 import { notice, update, version } from "./update"
 import { wasm } from "./wasm"
 import * as process from "../std/process"
 // expect-lint: nondeterministic
 import { kill } from "signal.h"
 // expect-lint: nondeterministic
-import { atoi, setenv, unsetenv } from "stdlib.h"
+import { atoi, free, realpath, setenv, unsetenv } from "stdlib.h"
 // expect-lint: nondeterministic
 import { PRIO_PROCESS, setpriority } from "sys/resource.h"
 import { bober_jobs, bober_reserve } from "./rt.h"
@@ -109,6 +111,8 @@ type Builds = Run | Test | Build | Dbg
 class Headers @optarg.Cc {
 	/// add a C header directory
 	I: string[] @optarg.Verbose @optarg.Group @optarg.Value["<dir>"] = []
+	/// use the C library installed below this directory, e.g. / for the system's, not bober's own
+	sysroot: string @optarg.Verbose @optarg.Value["<dir>"] = ""
 }
 
 /// How a program is optimized. -O1 has TPDE compile each function, but links those LLVM compiled already; -O2 has LLVM
@@ -394,7 +398,7 @@ set(CMAKE_CXX_COMPILER_TARGET ${triple})
 set(CMAKE_ASM_COMPILER_TARGET ${triple})
 ${if (cross == "" || cross == host) "" else `set(CMAKE_SYSTEM_NAME ${target.system})
 set(CMAKE_SYSTEM_PROCESSOR ${if (arch == "arm64" && target.format == "elf") "aarch64" else arch})
-`}${target.cmake(under(cwd, sysroot))}
+`}${target.cmake(if (chosen == "") under(cwd, sysroot) else sysroot)}
 find_program(CCACHE ccache)
 if(CCACHE)
 	set(CMAKE_C_COMPILER_LAUNCHER \${CCACHE} "base_dir=${cwd}")
@@ -516,6 +520,44 @@ function main(): u8 {
 	}
 }
 
+/// The sysroot c is given, "" if none.
+function sysrootOf(c: Command): string {
+	return if (c instanceof Builds) c.compile.headers.sysroot
+		else if (c instanceof Check || c instanceof Lower || c instanceof Lsp || c instanceof Reconcile) c.headers.sysroot
+		else ""
+}
+
+/// The path of the directory at path without links, by which a sysroot is known, "" if there is none.
+function real(path: string): string {
+	const p = realpath(path, 0)
+	if (p == 0) {
+		return ""
+	}
+	const s = fromCString(p)
+	free(p)
+	return s
+}
+
+/// What run gives, which starts what is not bober's: without what bober tells its own processes, as a bober that may
+/// run is not of this target.
+function outside[T](run: () => T): T {
+	const names = ["BOBER_TARGET", "BOBER_SYSROOT", "BOBER_ROOT"]
+	const values = names.map(n => process.env(n))
+	for (const n of names) {
+		unsetenv(n)
+	}
+	try {
+		return run()
+	} finally {
+		for (const i of 0 ... names.length - 1) {
+			const v = values[i]
+			if (v != null) {
+				setenv(names[i], v, 1)
+			}
+		}
+	}
+}
+
 /// Does what argv, bober's arguments, ask, as command does; 2 if they ask nothing bober knows.
 function start(argv: string[]): i32 {
 	let f = new Flags()
@@ -556,40 +598,48 @@ function start(argv: string[]): i32 {
 		else if (c instanceof CompileUnit && c.args.length == 1) loweredFor(given(c.args[0]))
 		else cross
 	const wanted = if (c instanceof CompileUnit && asked == host) "" else asked
-	// Those of wanted, if another's, in a package (src/sysroot.bob); not for compile-unit, whose unit names builtin/ by
-	// bober's root.
+	const on = if (wanted == "") host else wanted
+	const p = platformOf(on)
+	if (p == null) {
+		complain(`bober: unknown target \`${on}\`; the targets are ${targets()}`)
+		return 2
+	}
+	const outer = c instanceof CompileUnit || c instanceof CompileSysroot
+	const libc = sysrootOf(c) // else that of the bober that runs this one, if any
+	let at = if (libc == "") chosen else real(given(libc))
+	if (at != "" && platformAt(on, at) == null || at == "" && libc != "") {
+		complain(`bober: cannot use the C library at ${if (at == "") libc else at}: it has none that programs for ${on
+			} can be built with, as its headers or its start files are missing${
+			if (p.format == "elf") "; on Debian and Ubuntu, for example, the package libc6-dev brings them" else ""}`)
+		return 2
+	}
+	// Those of wanted, if another's, or for the sysroot, in a package (src/sysroot.bob); not for compile-unit, whose unit
+	// names builtin/ by bober's root.
 	let files = ""
-	if (wanted != "") {
-		const p = platformOf(wanted)
-		if (p == null) {
-			complain(`bober: unknown target \`${wanted}\`; the targets are ${targets()}`)
+	if (!outer) {
+		if (wanted != "" && !((c instanceof Run || c instanceof Build) && c.compile.release)) {
+			complain("bober: building for another platform needs `-release`: bober build -release -target <target> <file>")
 			return 2
 		}
-		if (!(c instanceof CompileUnit || c instanceof CompileSysroot)) {
-			if (!((c instanceof Run || c instanceof Build) && c.compile.release)) {
-				complain("bober: building for another platform needs `-release`: bober build -release -target <target> <file>")
-				return 2
-			}
-			if (wanted != host) {
-				const pkg = parent(parent(process.executable()))
-				const at = p.sysroot(root, wanted)
-				if (packaged() && !foreignTargets(pkg).includes(wanted)) {
-					complain(`bober: cannot build for ${wanted}; this bober builds for ${
-						[host, ...foreignTargets(pkg).filter(t => t != host)].join(", ")}`)
-					return 2
-				} else if (!packaged() && !exists(at)) {
-					complain(`bober: cannot build for ${wanted}: its C library is not at ${at}${p.hint}`)
-					return 2
-				}
-				if (packaged()) {
-					setenv("BOBER_TARGET", wanted, 1) // whose C processes of bober compile
-					files = rooted(foreignRoot(pkg, wanted)) // as this starts over where bober was started
-				}
-			}
+		const pkg = parent(parent(process.executable()))
+		const own = p.sysroot(root, wanted)
+		if (packaged() && on != host && !foreignTargets(pkg).includes(on)) {
+			complain(`bober: cannot build for ${on}; this bober builds for ${
+				[host, ...foreignTargets(pkg).filter(t => t != host)].join(", ")}`)
+			return 2
+		} else if (!packaged() && at == "" && on != host && !exists(own)) {
+			complain(`bober: cannot build for ${on}: its C library is not at ${own}${p.hint}`)
+			return 2
+		}
+		if (packaged() && (on != host || at != "" && p.format == "elf")) {
+			setenv("BOBER_TARGET", wanted, 1) // whose C processes of bober compile
+			setenv("BOBER_SYSROOT", at, 1) // and with whose headers
+			files = rooted(foreignRoot(pkg, on, at)) // as this starts over where bober was started
 		}
 	}
-	if (wanted != cross || files != (process.env("BOBER_ROOT") ?? "")) {
+	if (wanted != cross || at != chosen || files != (process.env("BOBER_ROOT") ?? "")) {
 		setenv("BOBER_TARGET", wanted, 1) // which the target's consts take as bober starts (src/target.bob)
+		setenv("BOBER_SYSROOT", at, 1)
 		setenv("BOBER_ROOT", files, 1) // and root (src/root.bob)
 		chdir(here ?? ".")
 		exec([process.executable(), ...argv])
@@ -712,7 +762,8 @@ function command(c: Command): i32 {
 			if (c.compile.mllvm.length > 0) {
 				shutdown()
 			}
-			exec([...argv, ...c.args.slice(1, c.args.length)])
+			const all = [...argv, ...c.args.slice(1, c.args.length)]
+			outside(() => exec(all))
 		}
 		case Install: if (c.args.length == 1 || c.args.length == 0 && here != null) {
 			const n = if (c.args.length == 1) c.args[0] else load(".").name
@@ -1108,7 +1159,7 @@ export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
 			} else {
 				unsetenv("BOBER_EXPLAIN_CACHE")
 			}
-			const p = process.start([...cmd, ...args], `${dir}/tmp/${flat(h.main)}.log`)
+			const p = outside(() => process.start([...cmd, ...args], `${dir}/tmp/${flat(h.main)}.log`))
 			let r: [i32, string] | null = null
 			const wait = () => {
 				r ??= tested(p, h, code, files, tests, passed)
@@ -1377,16 +1428,6 @@ function hashOf(path: string, stamp: string, since: i64 = 0): string {
 			seen.set(`${path} ${stamp}`, h)
 		}
 		return h
-	} catch (e: IoError) {
-		return ""
-	}
-}
-
-/// The time and size of the file at path, "" if there is none.
-function stampOf(path: string): string {
-	try {
-		const s = found(path)
-		return if (s == null) "" else `${s.modified} ${s.size}`
 	} catch (e: IoError) {
 		return ""
 	}
@@ -2116,7 +2157,7 @@ export function ignored(c: Builds): string | null {
 	}
 	if (f.wasm || f.js) {
 		return first(`cannot be used with \`${if (f.js) "-js" else "-wasm"}\``,
-			[["-wasm", f.js && f.wasm], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
+			[["-wasm", f.js && f.wasm], ["-sysroot", f.headers.sysroot != ""], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
 				["-emit-llvm", ir], ...levels, mllvm])
 	}
 	const llvm = f.release || ir || !build || f.O2
@@ -2495,8 +2536,8 @@ function lowered(mains: string[], includes: string[], streams: HashMap[string, s
 /// The packages whose CMake projects lowered built, once in a process, as a test's builds or bober test's are many.
 let cmaked: string[] = []
 /// Where a bober not packaged keeps its run time's objects and launcher, which depend on its root only: its own build
-/// directory, for the target, which all packages' builds share.
-export let shared = join(root, "build", cross)
+/// directory, for the target and sysroot, which all packages' builds share.
+export let shared = join(root, "build", placed)
 
 /// Whether bober runs from its package, whose lib/ has the run time, the C of the bundle's modules and the launcher,
 /// compiled by pack.
@@ -2506,7 +2547,7 @@ function packaged(): bool { return exists(join(root, "lib/std.bobc")) }
 /// tests their network; and the versions of its packages' lists of C libraries (cObjects).
 function linked(p: Program, ms: i32[], tests: bool, includes: string[]): [string[], string[]] {
 	const [cs, lists] = cObjects(p, ms, includes)
-	return [[...cs, ...(if (packaged()) glob(join(root, "lib/*.[ao]")) else runtime(shared)),
+	return [[...cs, ...(if (packaged()) glob(join(root, "lib/*.[ao]")) else [...runtime(shared), ...support()]),
 		...(if (!tests) [] else if (packaged()) glob(join(root, "lib/net/*.o")) else network(shared))], lists]
 }
 
@@ -3589,7 +3630,7 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	const looked = new HashMap[string, bool]() // the directories nearest looked above
 	for (const m of ms.map(m => p.modules[m]).filter(m => m.source != 0)) {
 		const path = split(m.path, ": ")[0]
-		if (startsWith(path, `${sysroot}/`)) {
+		if (system.some(d => startsWith(path, `${d}/`))) {
 			continue
 		}
 		if (path != m.path) {
@@ -3681,39 +3722,43 @@ function pack(lib: string) {
 	save(join(lib, "target"), `${targetName}\n`)
 }
 
+/// The sources of LLVM's unwinder and the headers of it, in bober's checkout (src/backend/llvm/Makefile).
+let unwind = join(root, "build/musl/src")
+
 /// The run time's objects, src/rt.c's, src/gc.c's, src/fiber.c's and src/io.c's of bober's root, compiled by bobcc into
-/// out where older than their source or src/rt.h.
+/// out.
 export function runtime(out: string): string[] throws CompileError | IoError {
-	const objects: string[] = []
-	mkdirAll(out)
-	for (const c of runtimeSources) {
-		const o = `${out}/${c}.c.o`
-		const src = join(root, `src/${c}.c`)
-		const headers = [...["rt.h", "net.h", "ring.h"].map(h => join(root, "src", h)), ...glob(join(root, "src/os/*.[ch]"))]
-		if (c == "rt") {
-			headers.push(join(root, "src/trace.h"))
-		}
-		if (!newer(o, [src, ...headers])) {
-			object(sysroot, src, o, [])
-		}
-		objects.push(o)
-	}
-	return objects
+	return compiled(runtimeSources.map(c => ({
+		src: join(root, `src/${c}.c`),
+		out: `${out}/${c}.c.o`,
+		dirs: if (chosen == "") [] else [`${unwind}/libunwind/include`],
+		macros: [],
+		level: 2
+	} as Unit)))
 }
 
-/// The network of tests, src/net.c of bober's root on vendor/lwip, compiled by bobcc into out/net where older than their
-/// source or headers of src/.
+/// What the run time links that a given sysroot has not: LLVM's unwinder, built with its headers, and the builtins.
+function support(): string[] {
+	if (chosen == "" || target.format != "elf") {
+		return []
+	}
+	const a = join(shared, "libunwind.a")
+	const os = compiled(unwinder(unwind).map(u => ({ ...u, out: join(shared, u.out) } as Unit)))
+	if (!newer(a, os)) {
+		save(a, appleArchive(os.map(o => [base(o), readFile(o), []])))
+	}
+	return [a, join(root, "build", cross, "musl/usr/lib/libclang_rt.builtins.a")]
+}
+
+/// The network of tests, src/net.c of bober's root on vendor/lwip, compiled by bobcc into out/net.
 function network(out: string): string[] {
-	const lwip = join(root, "vendor/lwip/src")
-	const headers = ["src/rt.h", "src/net.h", "src/net/lwipopts.h", "src/net/arch/cc.h"].map(h => join(root, h))
-	mkdirAll(`${out}/net`)
-	return [join(root, "src/net.c"), ...glob(`${lwip}/core/**/*.c`)].map(src => {
-		const o = `${out}/net/${base(src)}.o`
-		if (!newer(o, [src, ...headers])) {
-			object(sysroot, src, o, [join(root, "src"), join(root, "src/net"), `${lwip}/include`])
-		}
-		return o
-	})
+	return compiled(networkSources(root).map(f => ({
+		src: f,
+		out: `${out}/net/${base(f)}.o`,
+		dirs: networkDirs(root),
+		macros: [],
+		level: 2
+	} as Unit)))
 }
 
 /// LLDB needs the launcher as its target to see the image load. On Linux let the kernel start musl via PT_INTERP
@@ -3724,7 +3769,7 @@ export function launchCommand(debug: bool): string[] throws CompileError | IoErr
 		return [rooted(launcher(dir, loader))]
 	}
 	return [...(if (loader == "") [] else [loader]),
-		rooted(if (packaged()) join(root, "lib/launch.c.exe") else launcher(shared))]
+		rooted(if (packaged() && chosen == "") join(root, "lib/launch.c.exe") else launcher(shared))]
 }
 
 /// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch/launch.c.o, not out/ as
@@ -3733,9 +3778,8 @@ export function launchCommand(debug: bool): string[] throws CompileError | IoErr
 function launcher(out: string, loader = ""): string {
 	const exe = if (loader == "") `${out}/launch.c.exe` else `${out}/dbg/${hash(loader)}/bober-dbg`
 	const o = `${if (packaged()) join(root, "lib") else out}/launch/launch.c.o`
-	if (!packaged() && !newer(o, [join(root, "src/launch.c")])) {
-		mkdirAll(parent(o))
-		object(sysroot, join(root, "src/launch.c"), o, [])
+	if (!packaged()) {
+		compiled([{ src: join(root, "src/launch.c"), out: o, dirs: [], macros: [], level: 2 }])
 	}
 	if (!newer(exe, [o])) {
 		mkdirAll(parent(exe))
@@ -3752,13 +3796,10 @@ function launcher(out: string, loader = ""): string {
 /// An object's stamp and the paths it depends on with their stamps (stampOf).
 type Dependencies = [string, [string, string][]]
 
-/// The archive out.a of c's sources, each compiled into out with c's private headers and those of includes.
-/// Each object keeps the files bobcc looked for, including quoted includes beside a source or another header,
-/// and paths it tried before finding one. A header added there can change which file it includes.
-function archive(c: CLib, out: string, pkg: string, includes: string[]): string {
-	const a = `${out}.a`
-	const dirs = [...c.private, ...includes]
-	const objects: string[] = []
+/// Compiles each of units where its object is not newer than its source and those of others, or a file bobcc looked for
+/// is not as it was: a header, or a path it tried before finding one, as a header added there can change which it
+/// includes. Beside each object, .d keeps these (Dependencies). Returns the objects.
+function compiled(units: Unit[], others: string[] = []): string[] throws CompileError | IoError {
 	const stamps = new HashMap[string, string]()
 	const stamp = (f: string) => {
 		if (!stamps.has(f)) {
@@ -3766,31 +3807,42 @@ function archive(c: CLib, out: string, pkg: string, includes: string[]): string 
 		}
 		return stamps.get(f)!
 	}
-	for (const s of librarySources(c)) {
-		const o = `${out}/${rel(c.src as string, s)!}.o`
-		const deps = `${o}.d`
+	for (const u of units) {
+		const deps = `${u.out}.d`
 		let current = false
-		if (newer(o, [pkg, s])) {
+		if (newer(u.out, [...others, u.src])) {
 			try {
 				const [version, reads] = decodeJson[Dependencies](readFile(deps))
-				current = version == stampOf(o) && reads.every(r => stamp(r[0]) == r[1])
+				current = version == stampOf(u.out) && reads.every(r => stamp(r[0]) == r[1])
 			} catch (e: IoError | ParseError) {}
 		}
 		if (!current) {
-			mkdirAll(parent(o))
+			mkdirAll(parent(u.out))
 			const reads: [string, string][] = []
-			object(sysroot, s, o, dirs, c.defines, f => {
-				if (f != s) {
+			object(sysroot, u.src, u.out, u.dirs, u.macros, f => {
+				if (f != u.src) {
 					reads.push([f, stamp(f)])
 				}
-			})
+			}, u.level)
 			const tmp = `${deps}.${getpid()}`
-			save(tmp, json([stampOf(o), reads] as Dependencies))
+			save(tmp, json([stampOf(u.out), reads] as Dependencies))
 			rename(tmp, deps)
 		}
-		objects.push(o)
 	}
 	made.push(...stamps.keys().toArray())
+	return units.map(u => u.out)
+}
+
+/// The archive out.a of c's sources, each compiled into out with c's private headers and those of includes.
+function archive(c: CLib, out: string, pkg: string, includes: string[]): string {
+	const a = `${out}.a`
+	const objects = compiled(librarySources(c).map(s => ({
+		src: s,
+		out: `${out}/${rel(c.src as string, s)!}.o`,
+		dirs: [...c.private, ...includes],
+		macros: c.defines,
+		level: 2
+	} as Unit)), [pkg])
 	if (!newer(a, objects)) {
 		if (exists(a)) {
 			remove(a)
