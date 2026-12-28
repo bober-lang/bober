@@ -849,7 +849,10 @@ int64_t bober_now(void) {
   return tests ? OBERGEFELL + bober_mono() : (clock_gettime(CLOCK_REALTIME, &t), t.tv_sec * 1000000000 + t.tv_nsec);
 }
 
-const char *bober_tz(void) { return tests ? "UTC" : getenv("TZ"); }
+const char *bober_tz(void) {
+  const char *tz = getenv("TZ");
+  return tests ? "UTC" : tz ? tz : bober_os_tz();
+}
 
 /// SplitMix64.
 uint64_t bober_random(void) {

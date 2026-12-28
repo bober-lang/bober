@@ -15,6 +15,9 @@
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -108,6 +111,15 @@ long bober_os_write(int fd, const void *buf, unsigned long n) {
 }
 
 const char *bober_os_exe(void) { return "/proc/self/exe"; }
+
+#ifdef __ANDROID__
+const char *bober_os_tz(void) {
+  static _Thread_local char name[PROP_VALUE_MAX];
+  return __system_property_get("persist.sys.timezone", name) > 0 ? name : 0;
+}
+#else
+const char *bober_os_tz(void) { return 0; }
+#endif
 
 int bober_os_threads(void) {
   char b[4096], *p;

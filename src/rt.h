@@ -152,7 +152,7 @@ uint64_t bober_hash(const void *p, uint64_t n, uint64_t seed);
 
 /// The time in ns since the epoch, in tests a fixed one plus bober_mono's logical time.
 int64_t bober_now(void);
-/// The local time zone as POSIX's TZ gives it, 0 if TZ is unset; in tests "UTC".
+/// The local time zone as POSIX's TZ gives it, else what the system calls it, 0 if only a file tells; in tests "UTC".
 const char *bober_tz(void);
 /// 64 random bits, not for keys; in tests the same ones in each test.
 uint64_t bober_random(void);

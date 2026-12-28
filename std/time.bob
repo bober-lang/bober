@@ -12,9 +12,10 @@ import { J, M, T, Z, colon, comma, dot, greater, isAlphabetic, isAlphanumeric, i
 import { env, now as wallNow } from "../builtin/io"
 import { monotonic as mono, tz as localTz } from "../builtin/sys"
 import * as encoding from "./encoding"
-import { open, readLink } from "./fs"
+import { exists, open, readFile, readLink } from "./fs"
 import { maxOf, minOf } from "./limits"
 import { abs, clamp, min } from "./math"
+import { os } from "./os"
 import { replace } from "./string"
 import { bober_io_sleep } from "../src/rt.h"
 import { ParseError } from "./types"
@@ -312,7 +313,15 @@ function offsetName(offset: i32): string {
 	return `${if (offset < 0) "-" else "+"}${hms(a, a % 60 != 0)}`
 }
 
-/// The zone of the tz database named name, as "Europe/Vienna", from TZDIR, else /usr/share/zoneinfo; "UTC" without it.
+/// Where the tz database is: directories of a file per zone, or on Android one file of all, the first that is updated apart
+/// from the system.
+const databases = if (os == "android") ["/apex/com.android.tzdata/etc/tz/tzdata", "/system/usr/share/zoneinfo/tzdata"]
+	else if (os == "ios") ["/var/db/timezone/zoneinfo", "/usr/share/zoneinfo"]
+	else ["/usr/share/zoneinfo"]
+/// Where the file of the system's own zone is.
+const localtime = if (os == "ios") ["/var/db/timezone/localtime", "/etc/localtime"] else ["/etc/localtime"]
+
+/// The zone of the tz database named name, as "Europe/Vienna", from TZDIR, else the system's; "UTC" without it.
 export function load(name: string): Zone throws IoError | ParseError {
 	if (name == "UTC") {
 		return utc
@@ -323,24 +332,55 @@ export function load(name: string): Zone throws IoError | ParseError {
 		throw new ParseError("syntax", if (up >= 0) up else 0)
 	}
 	const dir = env("TZDIR") ?? ""
-	return tzif(name, head(`${if (dir == "") "/usr/share/zoneinfo" else dir}/${name}`))
+	if (dir != "") {
+		return tzif(name, head(`${dir}/${name}`))
+	}
+	const at = databases.find(exists) ?? databases[0]
+	return tzif(name, if (os == "android") packed(readFile(at), name) else head(`${at}/${name}`))
+}
+
+/// The TZif file of the zone name in all, Android's file of them: after its version, in 12 bytes, 3 offsets, of the index,
+/// of the files and of the end; an entry of the index is a name in 40 bytes, its file's offset among the files and length,
+/// and 4 bytes more.
+function packed(all: string, name: string): string throws IoError | ParseError {
+	if (!startsWith(all, "tzdata") || all.length < 24) {
+		throw new ParseError("syntax", 0)
+	}
+	const [index, files] = [big(all, 12, 4), big(all, 16, 4)]
+	if (index < 24 || files < index || files > (all.length as i64)) {
+		throw new ParseError("syntax", 12)
+	}
+	let at = index as i32
+	while ((at as i64) + 52 <= files) {
+		if (startsWith(all.slice(at, at + 40), name + "\0")) {
+			const [start, length] = [files + big(all, at + 40, 4), big(all, at + 44, 4)]
+			if (start < files || length < 0 || start + length > (all.length as i64)) {
+				throw new ParseError("syntax", at + 40)
+			}
+			return all.slice(start as i32, (start + length) as i32)
+		}
+		at += 52
+	}
+	throw new IoError("NotFound", "open", name)
 }
 
 let localZone: Zone | null = null
 
 /// The zone of the system's wall clock: TZ's, a path to a TZif file after a :, a tz database name or a POSIX rule,
-/// else /etc/localtime's, named by the database's name for it where its path tells; UTC if neither loads, and in tests.
+/// else the system's, as /etc/localtime's, named by the database's name for it where its path tells; UTC if neither loads,
+/// and in tests.
 export function local(): Zone {
 	if (localZone == null) {
-		const tz = localTz() ?? ":/etc/localtime"
-		const path = if (startsWith(tz, ":")) tz.slice(1, tz.length) else tz
+		const tz = localTz()
 		try {
+			const at = tz ?? localtime.find(exists) ?? localtime[0]
+			const path = if (startsWith(at, ":")) at.slice(1, at.length) else at
 			localZone = if (startsWith(path, "/")) tzif(zoneName(path), head(path))
 				else if (tz == "") utc
 				else load(path)
 		} catch {
 			try {
-				localZone = posix(tz)
+				localZone = posix(tz ?? "")
 			} catch {
 				localZone = utc
 			}

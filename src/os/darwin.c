@@ -36,6 +36,8 @@ const char *bober_os_exe(void) {
   return _dyld_get_image_name(0);
 }
 
+const char *bober_os_tz(void) { return 0; }
+
 int bober_os_threads(void) {
   thread_act_array_t list;
   mach_msg_type_number_t n;

@@ -66,6 +66,8 @@ int64_t bober_os_copy(int fd, int to, int64_t at, int64_t end);
 const char *bober_os_exe(void);
 /// How many threads the process has, 0 if unknown.
 int bober_os_threads(void);
+/// The time zone's name in the tz database, where the system keeps that rather than a file of the zone, else 0.
+const char *bober_os_tz(void);
 /// Fills p's n bytes from the system's random source: 0, or -errno.
 long bober_os_entropy(void *p, long n);
 /// Where the ucontext_t a signal handler is given was: the instruction, the stack and frame pointers, and arm64's link
