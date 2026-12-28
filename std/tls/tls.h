@@ -9,6 +9,9 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -27,7 +30,9 @@ typedef struct {
   // refusing a renegotiation, has the read's deadline
   long until[2];
   size_t nip, nearly;
-  unsigned char ip[16];  // a client's host if an IP, its nip bytes, checked by bober_tls_ip
+  unsigned char ip[16];  // a client's host if an IP, its nip bytes, checked by bober_tls_verify
+  int system;              // whether the system decides whom to trust, not a chain
+  char *host;              // a client's, for that
   const unsigned char *early;  // what was read of the socket before, its nearly bytes left, which the BIO gives first
   const char *alpn[9];  // null-ended
 } bober_tls;
@@ -101,6 +106,57 @@ static void bober_tls_trust(void *ctx, void *chain) {
   if (chain) mbedtls_ssl_conf_ca_chain(&t->conf, chain, 0);
 }
 
+/// Checks the peer's certificate as the system's own programs do, with the roots its user has added or distrusted: 0 where
+/// a system has no such check but files of roots.
+static int bober_tls_system(void *ctx) {
+#ifdef __APPLE__
+  static mbedtls_x509_crt none;  // as Mbed TLS insists on a chain; all zeros is an empty one
+  bober_tls_trust(ctx, &none);
+  return ((bober_tls *)ctx)->system = 1;
+#else
+  return 0;
+#endif
+}
+
+#ifdef __APPLE__
+/// Whether Security trusts chain, of a server named host. It is loaded here, not linked, so that only programs that need it
+/// load it, and none needs Apple's SDK to be linked. The
+/// thread waits for its answer, which a process on this machine gives; what the chain lacks it may not fetch, as that takes
+/// longer.
+static int bober_tls_trusted(const mbedtls_x509_crt *chain, const char *host) {
+  void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+  void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+  if (!cf || !sec) return 0;
+  void (*release)(const void *) = dlsym(cf, "CFRelease");
+  void *(*data)(void *, const unsigned char *, long) = dlsym(cf, "CFDataCreate");
+  void *(*string)(void *, const char *, unsigned) = dlsym(cf, "CFStringCreateWithCString");
+  void *(*array)(void *, long, const void *) = dlsym(cf, "CFArrayCreateMutable");
+  void (*append)(void *, const void *) = dlsym(cf, "CFArrayAppendValue");
+  void *callbacks = dlsym(cf, "kCFTypeArrayCallBacks");
+  void *(*certificate)(void *, const void *) = dlsym(sec, "SecCertificateCreateWithData");
+  void *(*policy)(unsigned char, const void *) = dlsym(sec, "SecPolicyCreateSSL");
+  int (*create)(const void *, const void *, void **) = dlsym(sec, "SecTrustCreateWithCertificates");
+  int (*fetch)(void *, unsigned char) = dlsym(sec, "SecTrustSetNetworkFetchAllowed");
+  bool (*evaluate)(void *, void **) = dlsym(sec, "SecTrustEvaluateWithError");
+  if (!release || !data || !string || !array || !append || !callbacks || !certificate || !policy || !create || !fetch ||
+      !evaluate) return 0;
+  void *certs = array(0, 0, callbacks), *trust = 0;
+  int ok = certs != 0;
+  for (; ok && chain; chain = chain->next) {
+    void *der = data(0, chain->raw.p, chain->raw.len), *cert = der ? certificate(0, der) : 0;
+    if ((ok = cert != 0)) append(certs, cert), release(cert);
+    if (der) release(der);
+  }
+  void *name = string(0, host, 0x08000100), *ssl = name ? policy(1, name) : 0;  // kCFStringEncodingUTF8
+  ok = ok && ssl && !create(certs, ssl, &trust) && !fetch(trust, 0) && evaluate(trust, 0);
+  if (trust) release(trust);
+  if (ssl) release(ssl);
+  if (name) release(name);
+  if (certs) release(certs);
+  return ok;
+}
+#endif
+
 typedef struct {
   mbedtls_x509_crt chain;
   mbedtls_pk_context key;
@@ -136,10 +192,17 @@ static int bober_tls_alpn(void *ctx, const char *proto) {
   return mbedtls_ssl_conf_alpn_protocols(&t->conf, t->alpn);
 }
 
-/// Flags the peer's own certificate if no IP address of its names is t's.
-static int bober_tls_ip(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
+/// Flags the peer's own certificate if no IP address of its names is t's, and if the system decides and does not trust it,
+/// whatever Mbed TLS said of the chain, which it calls this for from the root down.
+static int bober_tls_verify(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
   bober_tls *t = ctx;
-  if (depth) return 0;
+#ifdef __APPLE__
+  if (t->system) {
+    *flags &= depth ? 0 : MBEDTLS_X509_BADCERT_CN_MISMATCH;
+    if (!depth && !bober_tls_trusted(crt, t->host)) *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+  }
+#endif
+  if (depth || !t->nip) return 0;
   for (const mbedtls_x509_sequence *s = &crt->subject_alt_names; s; s = s->next)
     if ((s->buf.tag & MBEDTLS_ASN1_TAG_VALUE_MASK) == MBEDTLS_X509_SAN_IP_ADDRESS && s->buf.len == t->nip &&
         !memcmp(s->buf.p, t->ip, t->nip)) return 0;
@@ -153,8 +216,10 @@ static int bober_tls_handshake(void *ctx, const char *host, long timeout, long b
   t->until[0] = t->until[1] = bober_tls_until(timeout, by);
   int r = mbedtls_ssl_setup(&t->ssl, &t->conf);
   if (!r && host) {
-    // SNI must not carry an IP, so bober_tls_ip checks one, and the null hostname skips Mbed TLS's check of names.
-    if ((t->nip = mbedtls_x509_crt_parse_cn_inet_pton(host, t->ip))) mbedtls_ssl_set_verify(&t->ssl, bober_tls_ip, t);
+    // SNI must not carry an IP, so bober_tls_verify checks one, and the null hostname skips Mbed TLS's check of names.
+    t->nip = mbedtls_x509_crt_parse_cn_inet_pton(host, t->ip);
+    if (!(t->host = strdup(host))) return MBEDTLS_ERR_SSL_ALLOC_FAILED;
+    if (t->nip || t->system) mbedtls_ssl_set_verify(&t->ssl, bober_tls_verify, t);
     r = mbedtls_ssl_set_hostname(&t->ssl, t->nip ? 0 : host);
   }
   while (!r && (r = mbedtls_ssl_handshake(&t->ssl)) == MBEDTLS_ERR_SSL_WANT_READ) {}
@@ -235,7 +300,7 @@ static void bober_tls_free(void *ctx) {
   bober_tls *t = ctx;
   mbedtls_ssl_free(&t->ssl), mbedtls_ssl_config_free(&t->conf);
   for (int i = 0; i < t->nalpn; i++) free((char *)t->alpn[i]);
-  free(t);
+  free(t->host), free(t);
 }
 
 /// What Mbed TLS's code means, until the next call.
