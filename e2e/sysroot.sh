@@ -82,6 +82,22 @@ echo "the debugger"
 grep -c 'stop reason = breakpoint' session
 grep -Fx '(i32) local = 2000' session
 
+echo "a library with compressed debug info, as the C library of Alpine Linux is"
+mkdir -p packed/own
+echo '{ "name": "@local/packed", "c": { "own": { "src": "own", "include": ["."], "flags": ["-L.", "-lpacked"] } } }' \
+	> packed/bober.pkg
+for i in $(seq 200); do echo "int packed$i(int number) { return number + $i; }"; done > packed.c
+cc -g -gz=zlib -c packed.c
+readelf -tW packed.o | grep -c ZLIB | sed 's/^[1-9].*/compressed/'
+ar rcs packed/own/libpacked.a packed.o
+echo 'int packed200(int number);' > packed/own/own.h
+cat > packed/main.bob <<'X'
+import { packed200 } from "./own/own.h"
+
+function main() { print(packed200(1)) }
+X
+(cd packed && "$bober" run main.bob && "$bober" run -release main.bob)
+
 echo "a directory without a C library"
 mkdir empty
 "$bober" run -sysroot empty main.bob 2>&1 | sed "s,$PWD,DIR,g; s,for [a-z0-9_]*-linux,for CPU-linux,; s,for $(uname -m)\, .*,for CPU,"
