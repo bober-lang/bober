@@ -78,5 +78,43 @@ cc app.c -o app -ldl
 ./app "$one" ./libtwo.$so
 cc linked.c -o linked "$one" -Wl,-rpath,"$(dirname "$one")"
 ./linked
+# What a library is made of may have an @ in its name, which the linker is not to take a symbol's version to follow.
+mkdir a@b
+printf embedded > a@b/a.txt
+cat > a@b/at.bob <<'X'
+import text from "./a.txt" @Embed
+
+class Box[X] {
+	static made: X[] = []
+	static "@boxes": string[] = ["none"]
+	constructor(x: X) { Box[X].made.push(x) }
+}
+
+export let boxes = 0
+
+export function box(): i32 {
+	boxes++
+	const t: { "@type": string } = { "@type": text }
+	new Box[{ "@type": string }](t)
+	print(`${Box[{ "@type": string }].made} ${Box[{ "%40type": string }].made}`)
+	return boxes
+}
+X
+cat > at.bob <<'X'
+import { box, boxes } from "./a@b/at"
+
+function main() { print(`${box()} ${boxes}`) }
+X
+at=$("$bober" build -release -shared $libc at.bob 2> first) || { cat first; exit 1; }
+cat > at.c <<'X'
+int bober_init(int argc, char **argv);
+int main(int argc, char **argv) { return bober_init(argc, argv); }
+X
+cc at.c -o at "$at" -Wl,-rpath,"$(dirname "$at")"
+./at
+cp at.bob at@2.bob # whose name those of the run time in its static library end in
+"$bober" build -release -archive $libc -o at.a at@2.bob 2> first || { cat first; exit 1; }
+nm at.a > symbols 2> /dev/null
+grep -q "bober_init" symbols && ! grep @ symbols && echo "no version"
 "$bober" build -shared one.bob 2>&1 | head -1
 "$bober" build -release -shared -archive one.bob 2>&1 | head -1

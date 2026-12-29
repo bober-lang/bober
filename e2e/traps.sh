@@ -54,3 +54,16 @@ if node --experimental-wasm-jspi -e 'process.exit(typeof WebAssembly.promising =
 			'nested.bob:2:19: trap: uncaught throw: <error displaying thrown value>' | diff - result
 	done
 fi
+# A trace names what it is of as written, though a release build's symbols have no @. On macOS it is of addresses, as ld64
+# leaves DWARF in the objects.
+cat > mail.test.bob <<'X'
+test "50% of me@example.com, not %40" {
+	const none: i32[] = []
+	print(`${none[1]}`)
+}
+X
+if [ "$(uname)" = Darwin ]; then
+	echo "    at test 50% of me@example.com, not %40 (mail.test.bob:3:15)"
+else
+	"$bober" test -release mail.test.bob 2>&1 | grep '  at '
+fi

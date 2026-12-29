@@ -126,9 +126,12 @@ static void trace_name(void *unused, uintptr_t start, const char *name) {
   }
 }
 
-/// Generic arguments can themselves be qualified symbols. Omit their module paths and world IDs.
-static const char *trace_arguments(const char *name, char *out, size_t capacity) {
-  if (!name || !strchr(name, '^') || strlen(name) >= capacity) return name;
+/// The name of a symbol trace_name found, as written. Generic arguments can themselves be qualified symbols: their module
+/// paths and world IDs are omitted. Those of world 0, a standalone program's, have %40 for @ and %25 for % (linkable in
+/// src/emit.bob).
+static const char *trace_written(const char *name, char *out, size_t capacity) {
+  if (!name || !strpbrk(name, "^%") || strlen(name) >= capacity) return name;
+  bool escaped = name[-3] == '^' && name[-2] == '0';
   char *result = out, *arg = out;
   while (*name) {
     if (*name == '^') {
@@ -138,6 +141,11 @@ static const char *trace_arguments(const char *name, char *out, size_t capacity)
         out = arg;
         continue;
       }
+    }
+    if (escaped && (!strncmp(name, "%40", 3) || !strncmp(name, "%25", 3))) {
+      *out++ = name[1] == '4' ? '@' : '%';
+      name += 3;
+      continue;
     }
     *out++ = *name;
     if (*name == '[' || *name == ',' || *name == '(' || *name == ':') arg = out;
@@ -373,7 +381,7 @@ static void format_trace(Trace *trace, void *origin, const char *what, char *mes
     const TraceFrame *frame = &trace->frames[index];
     if (!frame->file || (!frame->name && used == initial && site && frame->pc == site->pc)) continue;
     char buffer[1024];
-    const char *name = trace_arguments(frame->name, buffer, sizeof buffer);
+    const char *name = trace_written(frame->name, buffer, sizeof buffer);
     int added = snprintf(message + used, capacity - used, "\n  at %s%s%s%s%s:%u:%u%s",
         name ? name : "", name ? " (" : "", frame->dir, *frame->dir ? "/" : "",
         frame->file, frame->line, frame->column, name ? ")" : "");
