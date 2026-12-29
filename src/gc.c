@@ -254,6 +254,11 @@ void bober_gc_undumped(void) {
   bober_os_undumped((char *)marks + used / 128, (n - used) / 128);
 }
 
+_Noreturn void bober_abort(void) {
+  bober_gc_undumped();
+  abort();
+}
+
 char *bober_lets_base(void) { return h_.lets; }
 int bober_lets_started(void) { return h_.id != 0; }
 
@@ -434,7 +439,8 @@ __attribute__((noinline)) static void *trace(uintptr_t a, Page *g, uint32_t i) {
   if (g->kind == REST) i -= g->pages, g = &pages[i];
   char *p = heap + a, *h = slotAt(a, g, i);
   if (g->kind != YOUNG && (h_.minor && !g->new || bit(marks, cell(h)))) return p;
-  if (h_.verifying) fputs("internal error: gc: a young ref where a minor collection does not look\n", stderr), abort();
+  if (h_.verifying)
+    fputs("internal error: gc: a young ref where a minor collection does not look\n", stderr), bober_abort();
   intptr_t into = p - h;
   if (g->kind == YOUNG) {
     if (bit(marks, cell(h))) return *(char **)h + into;
@@ -450,7 +456,7 @@ __attribute__((noinline)) static void *trace(uintptr_t a, Page *g, uint32_t i) {
   if (!h_.minor || g->kind != YOUNG) put(marks, cell(h), 1);
   if (g->class < CLASSES) {
     if (h_.grays == h_.grayCap && !(h_.gray = realloc(h_.gray, (h_.grayCap = 2 * h_.grayCap + 1024) * sizeof *h_.gray)))
-      abort();
+      bober_abort();
     h_.gray[h_.grays++] = h;
   }
   return h + into;
@@ -600,7 +606,7 @@ static char *frame_top(struct Fn *f, void **fp) {
     // The step to a caller libunwind does not know, as main's in the C library, ends the stack (0) but is taken; this
     // frame it must know.
     if (unw_get_proc_info(&u, &info) || unw_step(&u) < 0)
-      fputs("internal error: gc: a stack frame libunwind does not know\n", stderr), abort();
+      fputs("internal error: gc: a stack frame libunwind does not know\n", stderr), bober_abort();
     unw_get_reg(&u, UNW_REG_SP, &top);
     f->above = (char *)top - (char *)*fp;
   }

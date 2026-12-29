@@ -263,7 +263,7 @@ static bool drain_wake(void) {
 
 bool bober_library;
 _Noreturn void bober_end(void) {
-  if (bober_library) abort();
+  if (bober_library) bober_abort();
   exit(1);
 }
 

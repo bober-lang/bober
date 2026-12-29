@@ -119,6 +119,8 @@ extern bool bober_library;
 /// Ends the process after what it cannot go on from was told: by exit status 1, an app's by SIGABRT, so that it is
 /// reported as the crash it is to the app and its code at exit does not run.
 _Noreturn void bober_end(void);
+/// abort, but a core dump leaves out what the heap never used of its address space (bober_gc_undumped).
+_Noreturn void bober_abort(void);
 /// pthread_create, of a thread of the run time's: in an app's process no signal comes to it but of its own faults, as
 /// the app's handlers may expect a thread of the app's.
 int bober_thread(pthread_t *t, const pthread_attr_t *attr, void *(*f)(void *), void *arg);

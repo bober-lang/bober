@@ -173,7 +173,7 @@ static pthread_key_t ours;             // set on a thread with a heap; read on a
 static void pass(int sig, siginfo_t *info, void *c) {
   struct sigaction *to = &before[sig == SIGBUS];
   // The flags alone do not tell: macOS keeps SA_SIGINFO past an exec, which resets the handler, as bober runs programs.
-  if (to->sa_handler == SIG_DFL || to->sa_handler == SIG_IGN) signal(sig, SIG_DFL), raise(sig);
+  if (to->sa_handler == SIG_DFL || to->sa_handler == SIG_IGN) bober_gc_undumped(), signal(sig, SIG_DFL), raise(sig);
   else if (to->sa_flags & SA_SIGINFO) to->sa_sigaction(sig, info, c);
   else to->sa_handler(sig);
 }
@@ -260,9 +260,9 @@ static void fault(int sig, siginfo_t *info, void *c) {
     size_t n = strlen(what);
     memcpy(msg, what, n + 1);
     if (trap_jmp) siglongjmp(*trap_jmp, 1);
-    put(saved[1], what, n), put(saved[1], "\n", 1), bober_library ? abort() : _exit(1);
+    put(saved[1], what, n), put(saved[1], "\n", 1), bober_library ? bober_abort() : _exit(1);
   }
-  if (overflow) put(saved[1], "trap: stack overflow\n", 21), bober_library ? abort() : _exit(1);
+  if (overflow) put(saved[1], "trap: stack overflow\n", 21), bober_library ? bober_abort() : _exit(1);
   for (by = 0; !__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); by = 0)
     poll(0, 0, 10);
   crash(sig, info, c);

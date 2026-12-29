@@ -1,7 +1,8 @@
 # A library, shared or static, leaves its app's process to the app: faults of the app's own code go to the app's
 # handler, those of code Bober called are told of and then go there; an app whose handler goes on after a fault is told of
 # each, and keeps its SIGALRM and alarm; an app's SIGPIPE stays as it was, though writes to what the peer closed fail;
-# and a trap, its place told, aborts. A name of its C is not the app's of the same name.
+# and a trap, its place told, aborts, on Linux with a core dump of what was used, not of the heap's 68 GiB. A name of
+# its C is not the app's of the same name.
 if [ "$(uname)" = Darwin ]; then
 	so=dylib libc=
 else
@@ -69,10 +70,22 @@ static sigjmp_buf back;
 static volatile sig_atomic_t alarmed;
 static void again(int sig) { siglongjmp(back, 1); }
 static void tick(int sig) { alarmed = 1; }
+/// Tells of an abort whose core dump would be over 4 GiB.
+static void dumped(int sig) {
+	FILE *f = fopen("/proc/self/smaps", "r");
+	char line[4096];
+	long size = 0, all = 0;
+	while (f && fgets(line, sizeof line, f)) {
+		sscanf(line, "Size: %ld", &size);
+		if (!strncmp(line, "VmFlags:", 8) && !strstr(line, " dd")) all += size;
+	}
+	if (all >> 22) printf("a core dump of %ld GiB\n", all >> 20);
+}
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	int recovers = !strcmp(argv[1], "recover");
 	signal(SIGSEGV, recovers ? again : reporter), signal(SIGBUS, recovers ? again : reporter), signal(SIGALRM, tick);
+	signal(SIGABRT, dumped);
 	signal(SIGPIPE, SIG_DFL); // which who runs the test may ignore
 	if (bober_init(argc, argv)) return 1;
 	struct sigaction a;
