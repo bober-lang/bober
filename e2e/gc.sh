@@ -388,3 +388,53 @@ function main() throws IoError {
 }
 X
 "$bober" run -O1 limit.bob "$(uname)"
+# A collection below an initializer that throws nothing, in a module of no other code: where the refs in its frame are,
+# its stack map alone says, whether or not it has an unwind table.
+cat > inner.bob <<'X'
+export class Node {
+	next: Node | null = null
+	n = 7
+}
+
+export class Inner {
+	node: Node | null = null
+
+	constructor(a: i32 = 9, b: i32 = 9, c: i32 = 9, d: i32 = 9, e: i32 = 9, f: i32 = 9, g: i32 = 9, h: i32 = 9) {
+		for (const n of [a, b, c, d, e, f, g, h]) {
+			for (const _ of 0 ... n) {
+				const node = new Node()
+				node.next = this.node
+				this.node = node
+			}
+		}
+	}
+}
+X
+cat > outer.bob <<'X'
+import { Inner } from "./inner"
+
+export class Outer {
+	inner: ...Inner
+}
+X
+cat > unthrown.bob <<'X'
+import { Outer } from "./outer"
+
+let last: Outer | null = null
+
+function main() {
+	let wrong = 0
+	for (const _ of 0 ... 1000000) {
+		last = new Outer()
+		let sum = 0
+		for (let n = last?.inner.node; n != null; n = n.next) {
+			sum += n.n
+		}
+		if (sum != 560) {
+			wrong++
+		}
+	}
+	print(`${wrong} wrong`)
+}
+X
+for level in -O1 -O2 -release; do "$bober" run $level unthrown.bob; done

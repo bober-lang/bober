@@ -9,8 +9,13 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/AsmPrinterHandler.h"
 #include "llvm/CodeGen/GCMetadataPrinter.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/StackMaps.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -33,6 +38,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Support/raw_ostream.h"
+#include <memory>
 #include <vector>
 
 LLD_HAS_DRIVER(elf)
@@ -100,8 +106,34 @@ struct Collected : GCStrategy {
 	std::optional<bool> isGCManagedPointer(const Type *t) const override { return t->getPointerAddressSpace() == 1; }
 };
 
+/// Notes in tops how far below its top the frame of each function printed has its frame pointer, which points to where
+/// the caller's is saved. The stack maps are written once all functions are printed, with their frames forgotten.
+struct Frames : AsmPrinterHandler {
+	AsmPrinter &ap;
+	DenseMap<const MCSymbol *, int64_t> &tops;
+
+	Frames(AsmPrinter &ap, DenseMap<const MCSymbol *, int64_t> &tops) : ap(ap), tops(tops) {}
+	void endModule() override {}
+	void beginFunction(const MachineFunction *) override {}
+	void endFunction(const MachineFunction *f) override {
+		const MCRegister fp = f->getSubtarget().getRegisterInfo()->getFrameRegister(*f).asMCReg();
+		const MachineFrameInfo &frame = f->getFrameInfo();
+		for (const CalleeSavedInfo &saved : frame.getCalleeSavedInfo()) {
+			if (saved.getReg() == fp && !saved.isSpilledToReg()) {
+				tops[ap.CurrentFnSym] = -frame.getObjectOffset(saved.getFrameIdx());
+			}
+		}
+	}
+};
+
 /// Writes the stack maps of a module's functions in section bober_maps (Map, src/gc.c).
 struct Maps : GCMetadataPrinter {
+	DenseMap<const MCSymbol *, int64_t> tops; // of Frames
+
+	void beginAssembly(Module &, GCModuleInfo &, AsmPrinter &ap) override {
+		ap.addAsmPrinterHandler(std::make_unique<Frames>(ap, tops));
+	}
+
 	struct Call {
 		const MCSymbol *ret; // where it returns to
 		SmallVector<int32_t, 8> refs; // where each ref is, from slot 0's register
@@ -124,8 +156,8 @@ struct Maps : GCMetadataPrinter {
 		return n - a.getOffset();
 	}
 
-	/// Writes a map of calls, whose slots are from first on, as Map::first says it.
-	static void write(MCStreamer &os, ArrayRef<Call> calls, int64_t base, bool top) {
+	/// Writes a map of calls, whose slots are base from the frame pointer, or if sp, from the stack pointer.
+	static void write(MCStreamer &os, ArrayRef<Call> calls, int64_t base, bool sp) {
 		int32_t low = INT32_MAX, high = INT32_MIN;
 		for (const Call &c : calls) {
 			for (int32_t at : c.refs) {
@@ -160,7 +192,7 @@ struct Maps : GCMetadataPrinter {
 		os.emitLabel(here);
 		os.emitValue(MCBinaryExpr::createSub(MCSymbolRefExpr::create(calls[0].ret, ctx),
 			MCSymbolRefExpr::create(here, ctx), ctx), 4);
-		os.emitInt32(uint32_t(int32_t(base + low)) | top);
+		os.emitInt32(uint32_t(int32_t(base + low)) | sp);
 		os.emitInt16(calls.size());
 		os.emitInt16(width);
 		os.emitInt16(shared ? index.size() : 0);
@@ -215,16 +247,25 @@ struct Maps : GCMetadataPrinter {
 					calls.push_back(std::move(c));
 				}
 			}
-			// The stack pointer is the frame's size below its top on arm64.
-			const int64_t base = arm && from == sp ? -int64_t(info.StackSize) : 0;
+			// Where the stack pointer is at a call, the collector knows on x86-64: right above the return address. On arm64
+			// only the function does, so slots are from the frame pointer: both are at a fixed distance from its top.
+			int64_t base = 0;
+			if (arm && from == sp) {
+				const auto top = tops.find(fn);
+				if (top == tops.end() || info.StackSize == UINT64_MAX) {
+					report_fatal_error("a ref in a frame of no fixed size");
+				}
+				base = top->second - int64_t(info.StackSize);
+			}
 			for (size_t i = 0, to; i < calls.size(); i = to) {
 				for (to = i + 1; to < calls.size() && to - i < UINT16_MAX && apart(*calls[i].ret, *calls[to].ret) <= UINT16_MAX;) {
 					to++;
 				}
-				write(os, ArrayRef(calls).slice(i, to - i), base, from == sp);
+				write(os, ArrayRef(calls).slice(i, to - i), base, !arm && from == sp);
 			}
 		}
 		maps.reset();
+		tops.clear();
 		return true;
 	}
 };

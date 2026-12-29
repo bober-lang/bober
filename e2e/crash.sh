@@ -41,6 +41,43 @@ X
 level=-release
 [ "$(uname)" = Darwin ] && level=-O2
 told run $level plain.bob
+# So have functions of Bober, though all of their module throw nothing: here an initializer too large to be inlined.
+cat > first.bob <<'X'
+class Node {
+	next: Node | null = null
+}
+
+export class First {
+	node: Node | null = null
+
+	constructor(a: i32 = 9, b: i32 = 9, c: i32 = 9, d: i32 = 9, e: i32 = 9, f: i32 = 9, g: i32 = 9, h: i32 = 9) {
+		const xs = [1]
+		for (const n of [a, b, c, d, e, f, g, h]) {
+			for (const i of 0 ... n) {
+				const node = new Node()
+				node.next = this.node
+				this.node = node
+				xs[i]++
+			}
+		}
+	}
+}
+X
+cat > outer.bob <<'X'
+import { First } from "./first"
+
+export class Outer {
+	first: ...First
+}
+X
+cat > quiet.bob <<'X'
+import { Outer } from "./outer"
+
+let last: Outer | null = null
+
+function main() { last = new Outer() }
+X
+for level in -O1 -O2 $level; do told run $level quiet.bob; done
 # So has the C library, in which printf's crash is some functions deep.
 cat > show.c <<'X'
 #include <stdio.h>

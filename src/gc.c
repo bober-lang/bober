@@ -539,9 +539,10 @@ void bober_parked(void (*visit)(void **), int all);
 
 /// The refs across a function's calls: where the first call returns to, from this word; the calls; the bytes of a set of
 /// slots; how many sets there are, 0 if each call has its own; and where slot 0 is, from the frame pointer, or if odd,
-/// less 1, from the stack pointer at the call on x86 and the frame's top on arm64. Then where each call returns to, from
-/// the first, in order; if there are sets, a byte for each call, its set; and the sets, a bit for each 8 bytes of the
-/// frame.
+/// less 1, from the stack pointer at the call on x86-64. On arm64 odd ones are from the frame's top: only the bober
+/// before this change writes them, which CI builds this one with (.github/workflows/ci.yml). Then where each call
+/// returns to, from the first, in order; if there are sets, a byte for each call, its set; and the sets, a bit for each
+/// 8 bytes of the frame.
 typedef struct { int32_t at, first; uint16_t calls, width, sets, ret[]; } Map;
 BOBER_CONSTS(const uint32_t, bober_maps);
 
