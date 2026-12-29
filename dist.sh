@@ -1,7 +1,8 @@
 #!/bin/sh
 # dist.sh: makes build/dist/bober.tar.gz, bober to unpack anywhere: bin/bober, built -release; lib/, the bundle of
-# builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, version, the line
-# naming the commit (src/update.bob), and target, that of all these but the bundle, which is of every target; skills/;
+# builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, on macOS its object
+# alone, version, the line naming the commit (src/update.bob), and target, that of all these but the bundle, which is of
+# every target; skills/;
 # spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers and libraries, with libc.so, which
 # loads images, both first compiled anew by bobcc, for the build's own programs too; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
 # target's of: musl, mimalloc, and of LLVM (src/backend/llvm/Makefile) the builtins and libunwind, with the host's

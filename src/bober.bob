@@ -85,7 +85,7 @@ import { atoi, setenv, unsetenv } from "stdlib.h"
 import { PRIO_PROCESS, setpriority } from "sys/resource.h"
 import { bober_jobs, bober_reserve } from "./rt.h"
 // expect-lint: nondeterministic
-import { chdir, execvp, getcwd, getpgid, getpid, isatty, link as hardLink, unlink } from "unistd.h"
+import { access, chdir, execvp, getcwd, getpgid, getpid, isatty, link as hardLink, unlink } from "unistd.h"
 import { args } from "../std/process"
 
 /// What a command line gives bober, spelled as a C compiler's: these options anywhere on it, a command's after the
@@ -3964,14 +3964,18 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 /// The bundle command, which dist.sh runs in the repo: writes the bundle of builtin/'s and std/'s modules, lowered
 /// from source, to lib/std.bobc (src/lift.bob), and so for WebAssembly to lib/wasm.bobc and for JavaScript to
 /// lib/js.bobc, which all must check for, with their host, lib/host.mjs; and compiles the C they link into lib: the run
-/// time's objects, the archive std.a of their glue, and their C libraries' archives. lib/target names what for.
+/// time's objects, the archive std.a of their glue, and their C libraries' archives; and the launcher's object, linked
+/// too but on macOS (launchCommand). lib/target names what for.
 function pack(lib: string) {
 	const paths = [...glob("std/**/*.bob"), ...glob("builtin/*.bob")].filter(f => !endsWith(f, ".test.bob"))
 	const p = lower(paths)
 	mkdirAll(lib)
 	runtime(lib)
 	network(lib)
-	launcher(lib)
+	launcherObject(lib)
+	if (sdk() == "") {
+		launcher(lib)
+	}
 	const cs = cObjects(p, program(p, paths.map(f => p.module(normal(f)))), [])[0]
 	run(["ar", "rcs", join(lib, "std.a"), ...cs.filter(c => endsWith(c, ".o"))])
 	for (const a of cs.filter(c => endsWith(c, ".a"))) {
@@ -4029,25 +4033,46 @@ function network(out: string): string[] {
 }
 
 /// LLDB needs the launcher as its target to see the image load. On Linux let the kernel start musl via PT_INTERP
-/// for dbg only, keeping the distributed launcher relocatable. On macOS the packaged launcher is hardened.
+/// for dbg only, keeping the distributed launcher relocatable. macOS treats a program as the SDK its executable is
+/// marked with did, so there no launcher is distributed: it is linked with the SDK that is here.
 export function launchCommand(debug: bool): string[] throws CompileError | IoError {
 	const loader = if (target.loader == "") "" else rooted(`${sysroot}/${target.loader}`)
 	if (debug) {
 		return [rooted(launcher(dir, loader))]
 	}
-	return [...(if (loader == "") [] else [loader]),
-		rooted(if (packaged() && chosen == "") join(root, "lib/launch.c.exe") else launcher(shared))]
+	const own = packaged() && chosen == "" && sdk() == ""
+	// A package has none made where the user may not write, as one that another user installed.
+	const out = if (packaged() && !writable(`${shared}/launch`)) dir else shared
+	return [...(if (loader == "") [] else [loader]), rooted(if (own) join(root, "lib/launch.c.exe") else launcher(out))]
 }
 
-/// The launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch/launch.c.o, not out/ as
-/// programs link lib/*.o, and linked into out/launch.c.exe, each where older than its source; a packaged bober, which
-/// has no src/, links the object of its lib/.
-function launcher(out: string, loader = ""): string {
-	const exe = if (loader == "") `${out}/launch.c.exe` else `${out}/dbg/${hash(loader)}/bober-dbg`
+/// Whether the user may write in the directory d, or make it.
+function writable(d: string): bool {
+	let at = d
+	while (!exists(at) && parent(at) != at) {
+		at = parent(at)
+	}
+	return access(at, 2) == 0
+}
+
+/// The object of the launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch, not out/ as
+/// programs link lib/*.o; of a packaged bober, which has no src/, that of its lib/.
+function launcherObject(out: string): string {
 	const o = `${if (packaged()) join(root, "lib") else out}/launch/launch.c.o`
 	if (!packaged()) {
 		compiled([{ src: join(root, "src/launch.c"), out: o, dirs: [], macros: [], level: 2 }])
 	}
+	return o
+}
+
+/// The launcher, linked into out/launch.c.exe where older than its object, or with an SDK into a directory of its
+/// version, as another marks it otherwise, and of the object, as that of a newer package may be older than the launcher
+/// that the last one linked.
+function launcher(out: string, loader = ""): string {
+	const o = launcherObject(out)
+	const exe = if (loader != "") `${out}/dbg/${hash(loader)}/bober-dbg`
+		else if (sdk() == "") `${out}/launch.c.exe`
+		else `${out}/launch/${sdk()}-${formatInt(hash(readFile(o)), 16)}/launch.c.exe`
 	if (!newer(exe, [o])) {
 		mkdirAll(parent(exe))
 		const tmp = `${exe}.${getpid()}` // its own, as another bober may be at it too

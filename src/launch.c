@@ -2,7 +2,8 @@
 //! args...` loads the image and returns what its entry returns, called as C's main with the args, the entry's name, and
 //! version if given, first, by which the program knows the code it runs (src/lift.bob's compilerId). Linux runs the
 //! distributed launcher as `<sysroot>/usr/lib/libc.so launch ...` to keep it relocatable. For dbg a local launcher
-//! names that loader in PT_INTERP, as each does for a given sysroot. macOS uses the system loader. An image named
+//! names that loader in PT_INTERP, as each does for a given sysroot. macOS uses the system loader, and the launcher is
+//! linked by the bober that runs it, as the system treats a program as the SDK its executable names did. An image named
 //! `*.run` is a run's own link to it, removed once loaded. The image is locked shared while it runs, as a build writes
 //! one in place only if none has it (src/bober.bob). With bober's own C library its malloc, mimalloc, is the images' and
 //! the C library's, as it exports it.
@@ -112,7 +113,7 @@ int main(int argc, char **argv) {
 	if (argc == 4 && !strcmp(argv[1], "-slow")) return slow(atoi(argv[2]), argv[3]);
 #endif
 	if (argc >= 3 && !strncmp(argv[2], "bober.tests.", 12)) fixed(argc, argv);
-	char path[PATH_MAX]; // absolute: the package's launcher, hardened on macOS (ci.yml), loads no relative path
+	char path[PATH_MAX]; // absolute, as a name without a slash is looked for among the system's libraries
 	int fd = argc < 3 ? -1 : open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) flock(fd, LOCK_SH);
 	const char *at = argc < 3 ? 0 : realpath(argv[1], path) ? path : argv[1];
