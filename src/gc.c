@@ -37,7 +37,6 @@
 
 #include "os/os.h"
 #include <errno.h>
-#include <libunwind.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -539,19 +538,16 @@ void bober_parked(void (*visit)(void **), int all);
 
 /// The refs across a function's calls: where the first call returns to, from this word; the calls; the bytes of a set of
 /// slots; how many sets there are, 0 if each call has its own; and where slot 0 is, from the frame pointer, or if odd,
-/// less 1, from the stack pointer at the call on x86-64. On arm64 odd ones are from the frame's top: only the bober
-/// before this change writes them, which CI builds this one with (.github/workflows/ci.yml). Then where each call
-/// returns to, from the first, in order; if there are sets, a byte for each call, its set; and the sets, a bit for each
-/// 8 bytes of the frame.
+/// less 1, from the stack pointer at the call, on x86-64 alone. Then where each call returns to, from
+/// the first, in order; if there are sets, a byte for each call, its set; and the sets, a bit for each 8 bytes of the
+/// frame.
 typedef struct { int32_t at, first; uint16_t calls, width, sets, ret[]; } Map;
 BOBER_CONSTS(const uint32_t, bober_maps);
 
-/// A Map, the address its calls' are from, 1 before the first's, and how far above its frame pointer its frame's top is,
-/// 0 until known; by address.
+/// A Map and the address its calls' are from, 1 before the first's; by address.
 static struct Fn {
   uintptr_t start;
   const Map *map;
-  int32_t above;
 } *fns;
 static uint64_t nfns;
 static pthread_once_t indexed = PTHREAD_ONCE_INIT;
@@ -571,6 +567,11 @@ static void records(void) {
         w++;
         continue;
       }
+#ifdef __aarch64__
+      // From the frame's top, as bobers before 2026-12-29 wrote them.
+      if (m->first & 1)
+        fputs("internal error: gc: compiled by a bober older than its runtime; update it\n", stderr), bober_abort();
+#endif
       if (pass) fns[nfns] = (struct Fn){(uintptr_t)w + m->at - 1, m};
       nfns++;
       uint64_t sets = m->sets ? m->calls + (uint64_t)m->sets * m->width : (uint64_t)m->calls * m->width;
@@ -592,29 +593,6 @@ static struct Fn *function(uintptr_t ret) {
   return lo ? &fns[lo - 1] : 0;
 }
 
-#if defined(__aarch64__)
-/// The top of the frame of f, whose callee's frame pointer is fp, which libunwind finds once for each function, as how
-/// far its frame pointer is below it only the function's prologue knows.
-static char *frame_top(struct Fn *f, void **fp) {
-  if (!f->above) {
-    unw_context_t ctx;
-    unw_cursor_t u;
-    unw_word_t top;
-    unw_proc_info_t info;
-    unw_getcontext(&ctx), unw_init_local(&u, &ctx);
-    // The return address less 1, in the call, which may end f.
-    unw_set_reg(&u, UNW_AARCH64_FP, (uintptr_t)*fp), unw_set_reg(&u, UNW_REG_IP, (uintptr_t)fp[1] - 1);
-    // The step to a caller libunwind does not know, as main's in the C library, ends the stack (0) but is taken; this
-    // frame it must know.
-    if (unw_get_proc_info(&u, &info) || unw_step(&u) < 0)
-      fputs("internal error: gc: a stack frame libunwind does not know\n", stderr), bober_abort();
-    unw_get_reg(&u, UNW_REG_SP, &top);
-    f->above = (char *)top - (char *)*fp;
-  }
-  return (char *)*fp + f->above;
-}
-#endif
-
 /// Traces the refs a frame of f holds across its call, which returns to at from the first; fp is the callee's frame
 /// pointer.
 static void mapped(struct Fn *f, void **fp, uintptr_t at) {
@@ -628,11 +606,7 @@ static void mapped(struct Fn *f, void **fp, uintptr_t at) {
   if (lo == m->calls || m->ret[lo] != at) return;
   const uint8_t *sets = (const uint8_t *)&m->ret[m->calls];
   const uint8_t *set = m->sets ? sets + m->calls + (uint64_t)sets[lo] * m->width : sets + (uint64_t)lo * m->width;
-#if defined(__aarch64__)
-  char *from = m->first & 1 ? frame_top(f, fp) : *fp;
-#else
   char *from = m->first & 1 ? (char *)(fp + 2) : *fp;
-#endif
   void **slots = (void **)(from + (m->first & ~1));
   for (uint32_t i = 0; i < m->width; i++)
     for (uint32_t bits = set[i]; bits; bits &= bits - 1) {
