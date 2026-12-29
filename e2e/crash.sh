@@ -77,7 +77,8 @@ let last: Outer | null = null
 
 function main() { last = new Outer() }
 X
-for level in -O1 -O2 $level; do told run $level quiet.bob; done
+# main may be inlined, and its frame then has no name.
+for level in -O1 -O2 $level; do told run $level quiet.bob | sed 's/at main (\(.*\))$/at \1/'; done
 # So has the C library, in which printf's crash is some functions deep.
 cat > show.c <<'X'
 #include <stdio.h>
