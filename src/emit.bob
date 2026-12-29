@@ -1802,13 +1802,7 @@ class Emitter {
 		if (have != 0) {
 			return have
 		}
-		const cft = new c.Fn(this.cType(ret, true))
-		for (const p of params) {
-			// a pointer param's string | T[] | u64, for cPtr, or a string, for cStr
-			const k = this.kindOf(p)
-			const pointer = k == kind.Union || k == kind.String
-			cft.params.push([if (pointer) c.ULong else this.cType(p, this.p.kind(p) == kind.Embed), ""])
-		}
+		const cft = this.cSignature(ret, params)
 		// Leave the C bridge unscoped so LLVM gives its inlined call the caller's location.
 		const f = b.function(sym, ft, true)
 		const here = b.here()
@@ -1869,19 +1863,28 @@ class Emitter {
 		return f
 	}
 
+	/// The C type of a function of bober's params and result ret, one it calls or one C calls ([C headers]): a class param
+	/// ...T and a class result are the struct, another class param a pointer to it, and a string or a pointer param's
+	/// string | T[] | u64 an address.
+	private cSignature(ret: i32, params: i32[]): c.Fn {
+		const crossing = (t: i32, held: bool) => {
+			const k = this.kindOf(t)
+			return if (k == kind.Union || k == kind.String) c.ULong else this.cType(t, held)
+		}
+		const f = new c.Fn(crossing(ret, true))
+		f.params = params.map(p => [crossing(p, this.p.kind(p) == kind.Embed), ""])
+		return f
+	}
+
 	/// The function C calls with C's ABI by the name function d is tagged with ([C headers]), which calls d: a class param
-	/// is the address of its struct, copied into a new instance and back once d returns; a class result the struct, copied
-	/// out; a string literal's a C string, made once, which comes back as a copy of its bytes. It begins a call from
-	/// outside Bober, as an app calls a library (bober_call_in), and a throw that leaves d is reported, a trap, never one
-	/// that unwinds into C's frames.
+	/// ...T is the struct, copied into a new instance; another the address of its struct, copied into one and back once
+	/// d returns; a class result the struct, copied out; a string literal's a C string, made once, which comes back as a
+	/// copy of its bytes. It begins a call from outside Bober, as an app calls a library (bober_call_in), and a throw that
+	/// leaves d is reported, a trap, never one that unwinds into C's frames.
 	private cExport(d: i32) {
 		const b = this.b
 		const f = this.callee(d)
-		const chars = new c.Ptr(c.Char)
-		const cOf = (t: i32, held: bool) => if (this.kindOf(t) == kind.String) chars else this.cType(t, held)
-		const cft = new c.Fn(cOf(f.ret, true))
-		const cts = f.params.map(t => cOf(t, false))
-		cft.params = cts.map(t => [t, ""])
+		const cft = this.cSignature(f.ret, f.params)
 		for (const t of [f.ret, ...f.params]) {
 			this.touch(t) // a class held by a ref, which C's copies cross through
 		}
@@ -1898,17 +1901,20 @@ class Emitter {
 		this.unwind = this.label()
 		const back: [Value, Value, i64][] = []
 		const args: Value[] = []
-		for (const i of 0 ... cts.length - 1) {
-			const ct = cts[i]
-			const v = b.load(heldAs(b, ct), at[i], false)
-			if (ct instanceof c.Ptr && ct.base instanceof c.Record) {
-				const o = this.alloc(this.struct(f.params[i]))
-				b.copy(o, v, ct.base.size)
-				back.push([v, o, ct.base.size])
+		for (const i of 0 ... at.length - 1) {
+			const ct = cft.params[i][0]
+			const r = if (ct instanceof c.Ptr) ct.base else ct
+			const v = if (ct instanceof c.Record) at[i] else b.load(heldAs(b, ct), at[i], false)
+			if (r instanceof c.Record) {
+				const o = this.alloc(this.struct(this.norm(f.params[i])))
+				b.copy(o, v, r.size)
+				if (r != ct) {
+					back.push([v, o, r.size])
+				}
 				args.push(o)
 			} else {
 				args.push(if (ct.kind == "bool") b.icmp("ne", v, b.constInt(b.int(8), 0))
-					else if (ct instanceof c.Ptr) this.langCall("fromC", [b.cast("ptrtoint", v, this.i64)])
+					else if (this.kindOf(f.params[i]) == kind.String) this.langCall("fromC", [v])
 					else v)
 			}
 		}
@@ -1920,7 +1926,7 @@ class Emitter {
 			r = this.raw(r)
 		} else if (cft.result.kind == "bool") {
 			r = b.cast("zext", r, b.int(8))
-		} else if (cft.result instanceof c.Ptr) {
+		} else if (this.kindOf(f.ret) == kind.String) {
 			let s = b.constZero(b.ptr())
 			// a C function lists no errors, so its exact type is never a Throws
 			for (const m of this.p.members(this.p.b(this.p.decls[d].exact))) {
@@ -1928,7 +1934,7 @@ class Emitter {
 				const lit = this.p.strings[this.p.b(m)]
 				s = b.select(this.langCall("strEq", [r, this.str(lit)]), this.cstr(lit), s)
 			}
-			r = s
+			r = b.cast("ptrtoint", s, this.i64)
 		}
 		this.rt("call_out", [was], false)
 		cRet(b, frame, fn, cft, r)
@@ -1967,20 +1973,9 @@ class Emitter {
 		}
 		const s: c.Type | null = switch (k) {
 			case kind.None, kind.Null: c.Void
-			case kind.Bool: c.Bool
-			case kind.I8: c.SChar
-			case kind.I16: c.Short
-			case kind.I32: c.Int
-			case kind.I64: c.Long
-			case kind.U8: c.UChar
-			case kind.U16: c.UShort
-			case kind.U32: c.UInt
-			case kind.U64: c.ULong
-			case kind.F32: c.Float
-			case kind.F64: c.Double
 			case kind.FixedArray: if (held) new c.Arr(this.cType(this.p.a(n), false), this.p.b(n))
 				else new c.Ptr(this.cType(this.p.a(n), false))
-			default: null
+			default: c.scalar(showType(this.p, n))
 		}
 		if (s == null) {
 			throw bug(`no C type for the type ${showType(this.p, n)}`)

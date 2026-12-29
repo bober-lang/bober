@@ -175,6 +175,8 @@ A package lists its own C libraries in `bober.pkg`. Bober compiles C sources its
 function add(a: i32, b: i32): i32 @C["add"] { return a + b }
 ```
 
+In a function tagged `@C`, a parameter of a class `Point` is a pointer to its struct, and `p: ...Point` is the struct by value. If a C file the program imports from declares the function, Bober checks its parameters and result against that and refuses a mismatch. Without such a declaration it cannot tell.
+
 The program calls `int bober_init(int argc, char **argv)` once, then the functions tagged `@C`, all on the same thread. A library exports only those, `bober_init` and the `bober_host_` functions of [rt.h](src/rt.h), by which a native event loop drives async work. A program can load several shared libraries with `dlopen`, each with its own runtime, but link only one. A program that links a static library names `-lpthread -ldl -lm` too on glibc before 2.34, and `-Wl,--eh-frame-hdr` if it is itself linked with `-static`.
 
 When targeting JavaScript (`-js`, highly experimental), imports tagged `@TypeScript` read `.d.ts` typings directly ([src/dts.bob](src/dts.bob)) and automatically await `Promise`-returning functions:

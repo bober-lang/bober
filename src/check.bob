@@ -4,6 +4,7 @@
 import { endsWith, indexOf, lastIndexOf, stableSort, startsWith } from "../std/algo"
 import { minus } from "../std/ascii"
 import { HashMap } from "../std/collections/hashmap"
+import { HashSet } from "../std/collections/hashset"
 import { ScopedMap } from "../std/collections/scopedmap"
 import { Set } from "../std/collections/set"
 import * as hint from "../std/compiler/hint"
@@ -18,6 +19,8 @@ import * as op from "./bc/op"
 import * as number from "./bc/number"
 import { Program } from "./bc/program"
 import { bind, located } from "./c/bind"
+import { Functions, Place } from "./c/prototype"
+import * as ctype from "./c/type"
 import * as dts from "./dts"
 import { CompileError } from "./error"
 import { Kind, Loc, SyntaxError, Tok } from "./lex"
@@ -51,11 +54,12 @@ function readOpt(p: string): string | null {
 /// The errors of the modules at paths and of those they import, each checked once and handed on to next, after
 /// builtin/'s lowered ones, so that those are done before lift compares a module's ABI hash, which may reach them; one
 /// lift's bundle or cache holds is made from its decls instead. Without errors, then those of the paths more gives.
+/// The programs are those of roots, in each of which C calls bober's functions as declared (Modules.calledByC).
 /// Unless keep, none is kept for the next check (kept), nor what it leaves, so that their trees are garbage once
 /// handed on.
 export function check(paths: string[], includes: string[] = [],
 	read: (path: string) => string | null = readOpt, next: Checked = new Ignore(), lift = new Lift(),
-	more: () => string[] = () => [], keep = true): TypeError[] throws IoError | ParseError {
+	more: () => string[] = () => [], keep = true, roots = paths): TypeError[] throws IoError | ParseError {
 	info = new HashMap[i32, HashMap[string, Member]]()
 	fills = new HashMap[i32, () => void]()
 	fillWith(t => {
@@ -83,6 +87,9 @@ export function check(paths: string[], includes: string[] = [],
 	load([...lowered, ...paths])
 	if (ms.errors.every(e => e.warning)) {
 		load(more())
+	}
+	if (ms.errors.every(e => e.warning)) {
+		ms.calledByC(roots.map(p => normal(p)))
 	}
 	if (!keep) {
 		// What is left to fill in, known of members, or put off, which holds checkers and their trees.
@@ -664,8 +671,10 @@ class Modules {
 				|| !cached.current(includes, p => hash(this.read(p)))) {
 				const b = new Bound(includes)
 				const structs: [string, string][] = []
+				const declared: string[] = []
 				b.src = if (ts) dts.bind(at, names, b.reader(this.read))
-					else bind(importer, spec, names, this.includes, b.reader(this.read), structs)
+					else bind(importer, spec, names, this.includes, b.reader(this.read), structs, declared)
+				b.functions = declared.join("")
 				for (const [id, src] of structs) {
 					const path = `${at}: ${id}`
 					const prior = this.loaded.get(path) ?? this.bundled(path) ?? this.reused(path)
@@ -685,6 +694,61 @@ class Modules {
 			return this.checked(key, bound.get(key)!.src, true)
 		} catch (e: CompileError) {
 			return e.msg
+		}
+	}
+
+	/// Reports each function C calls that is not as a C file declares it which a program of one of roots with it imports
+	/// from ([C headers]), of whatever module, checked now or before.
+	calledByC(roots: string[]) {
+		const own = new HashMap[string, Functions]()
+		const files = new HashMap[string, Functions]()
+		const imports = new HashMap[string, string[]]()
+		const queue = [...roots]
+		while (queue.length > 0) {
+			const path = queue.pop()
+			if (imports.has(path)) {
+				continue
+			}
+			const m = this.loaded.get(path)
+			const next = [...(m?.imports ?? []).map(i => i.path), ...this.linked.imports(path)]
+			imports.set(path, next)
+			queue.push(...next)
+			const bytes = bound.get(path)?.functions ?? ""
+			if (bytes != "" && !ofC(path)) {
+				own.set(path, Functions.of(bytes))
+			}
+		}
+		if (own.size == 0) {
+			return
+		}
+		const told = new HashSet[string]()
+		for (const root of roots) {
+			const reached = [root]
+			const seen = new HashSet[string]()
+			seen.add(root)
+			for (let i = 0; i < reached.length; i++) {
+				reached.push(...imports.get(reached[i])!.filter(p => seen.add(p)))
+			}
+			for (const path of reached.filter(p => own.has(p))) {
+				for (const file of reached.filter(p => ofC(p) && (bound.get(p)?.functions ?? "") != "")) {
+					if (!told.add(`${path}\n${file}`)) {
+						continue
+					}
+					if (!files.has(file)) {
+						files.set(file, Functions.of(bound.get(file)!.functions))
+					}
+					for (const e of files.get(file)!.mismatches(own.get(path)!)) {
+						const at = file.slice(0, indexOf(file, ": "))
+						const loc = Loc.at(e.place.pos, e.place.len)
+						const t = new TypeError(path, loc, `${at} declares \`${e.symbol}\` to ${e.msg}`)
+						if (told.add(`${path} ${loc.pos} ${t.msg}`)) {
+							t.line = e.place.line
+							t.col = e.place.col
+							this.errors.push(t)
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -891,6 +955,10 @@ class Modules {
 		const c = new Checker(m, src, p, this)
 		const init = c.check()
 		c.expected()
+		const called = c.cByName.bytes()
+		if (called != "") {
+			this.user(path).functions = called
+		}
 		m.done = true
 		this.handOn(path, n => n.done(path, p, init))
 		stableSort(c.errors, (a, b) => a.loc.pos < b.loc.pos)
@@ -969,6 +1037,9 @@ class Linked {
 		this.lift = lift
 		this.p = lift.prog
 	}
+
+	/// The modules the one at path imports, if the cache holds it.
+	imports(path: string): string[] { return this.lift.heads.get(path)?.paths ?? [] }
 
 	/// The module at path, of its top-level decls but tests, done, bound once imported (Module.bound) but builtin/'s;
 	/// null if lift has none, loading those it uses by load (Lift.module).
@@ -1522,6 +1593,8 @@ class Checker {
 	private tests = new Set[string]()
 	/// C exports in this module. The linker checks names shared by different modules.
 	private cExports = new Set[string]()
+	/// Those exports, as C calls them.
+	cByName = new Functions()
 	private vars: Decl[] = []
 	private memberDecls: Decl[] = []
 	/// Uses of a let in a module already initialized, directly or through one of its declarations.
@@ -2721,7 +2794,7 @@ class Checker {
 	/// ```grammar
 	/// Function = "function" Ident [TypeParams] Params [":" Type] [Throws] {Tag} Block
 	/// Params   = "(" [Param {"," Param} [","]] ")"
-	/// Param    = ["..."] Pattern [":" Type] ["=" Expr]
+	/// Param    = ["..."] Pattern [":" ["..."] Type] ["=" Expr]
 	/// Throws   = "throws" ["|"] Ident {"|" Ident}
 	/// ```
 	///
@@ -2777,6 +2850,15 @@ class Checker {
 		}
 		const body = bodyOf(n)
 		this.arrayRest(params)
+		if (!top || tags(n).length == 0) {
+			this.noStructs(n) // else once its tags are typed (cTagged)
+		}
+		for (const [p, t] of if (this.ofC) [] else this.structs(n)) {
+			if (p.type!.kind != "class" && p.type != Empty) {
+				const of = this.source(t.parts![0])
+				this.report(start(t), `\`${of}\` is not a class, which \`...\` takes the struct of by value; write \`${of}\``)
+			}
+		}
 		const result = if (ann != null) this.result(ann) else if (n.kind == "method" || body == null) Null else null
 		if (result != null && b != null) {
 			b.type = returning(sig, result, ps, thrown)
@@ -2873,6 +2955,19 @@ class Checker {
 		const p = n.parts!.find(q => q.parts![0].kind == "unary")
 		if (p != null && p.type!.kind != "array" && p.type != Empty) {
 			this.report(start(p), `a rest parameter must be an array, got \`${show(p.type!)}\``)
+		}
+	}
+
+	/// The types T of the params of function n typed `...T`, each with its param.
+	private structs(n: Node): [Node, Node][] {
+		const ps = child(n, "params")!.parts!.map(p => [p, after(p, ":")] as [Node, Node | null])
+		return ps.filter(p => p[1]?.t.kind == "...").map(p => [p[0], p[1]!])
+	}
+
+	/// Reports the params of function n, which C does not call, that are typed `...T` ([C headers]).
+	private noStructs(n: Node) {
+		for (const [_, t] of if (this.ofC) [] else this.structs(n)) {
+			this.report(start(t), `only a function tagged \`@C\` takes a struct by value; write \`${this.source(t.parts![0])}\``)
 		}
 	}
 
@@ -3300,17 +3395,22 @@ class Checker {
 
 	/// Checks the tag `@C["name"]` of function n, if it has it: C calls the function by that name (src/c/bind.bob), so it
 	/// is neither generic nor throws, and each param and its result crosses to C as a C type, copied: a number or bool;
-	/// a class of only such fields, embedded ones, of a `T[n]` too, as a pointer to its struct, a result as the struct;
-	/// a union of literals of one number type as that type, of strings as a C string.
+	/// a class of only such fields, embedded ones, of a `T[n]` too, as a pointer to its struct, or `...T`, as a result,
+	/// as the struct; a union of literals of one number type as that type, of strings as a C string. Whether C declares
+	/// it so is known once all modules are checked (Modules.calledByC).
 	///
 	/// ```
-	/// function area(r: Rect, unit: "m" | "cm"): f64 @C["rect_area"] { … }
+	/// function area(r: Rect, unit: "m" | "cm"): f64 @C["rect_area"] { … }   // double rect_area(Rect *, const char *)
+	/// function sum(p: ...Point): f64 @C["point_sum"] { … }                  // double point_sum(Point)
 	/// function parse(s: string): i32 @C["parse"] { … }   // error: `string` cannot be passed to C
 	/// ```
 	private cTagged(n: Node) {
 		const c = tagTypes.get("C")
 		const i = if (c == null) -1 else (n.tags ?? []).map(t => t.generic).indexOf(c)
 		if (i < 0) {
+			if (tags(n).length > 0 && n.kind == "function") {
+				this.noStructs(n)
+			}
 			return
 		}
 		const at = start(tags(n)[i])
@@ -3328,18 +3428,37 @@ class Checker {
 				else `have a ${if (t.rest) "rest" else "default"} parameter`}`)
 		}
 		const name = n.tags![i].params![0]
+		let symbol = ""
 		if (name.kind != "literal" || name.base != String) {
 			this.report(at, "`@C` takes a single name, as in `@C[\"area\"]`")
 		} else {
-			const symbol = unquoted(name.text)
+			symbol = unquoted(name.text)
 			if (symbol == "" || indexOf(symbol, "\x00") >= 0) {
 				this.report(at, "a C name cannot be empty or contain a NUL character")
 			} else if (!this.cExports.add(symbol)) {
 				this.report(at, `another function is already exported to C as ${name.text}`)
 			}
 		}
-		for (const p of [...t.types ?? noTypes, ...(if (t.base == Null) [] else [t.base!])].filter(p => !crossesToC(p))) {
+		const ps = t.types ?? noTypes
+		const none = [...ps, ...(if (t.base == Null) [] else [t.base!])].filter(p => !crossesToC(p))
+		for (const p of none) {
 			this.report(at, `\`${show(p)}\` cannot be passed to or from C`)
+		}
+		if (none.length == 0 && symbol != "") {
+			const f = new ctype.Fn(cType(t.base!, true))
+			const place = (o: Node | null, shown: string) => {
+				const l = if (o == null) at else start(o)
+				const [line, col] = this.p.lineCol(l.pos)
+				return { pos: l.pos, len: l.len, line, col, shown }
+			}
+			const places = [place(null, "")]
+			for (const k of 0 ... ps.length - 1) {
+				const o = after(child(n, "params")!.parts![k], ":")
+				f.params.push([cType(ps[k], o?.t.kind == "..."), ""])
+				places.push(place(o, show(ps[k])))
+			}
+			places.push(place(after(n, ":"), show(t.base!)))
+			this.cByName.add(symbol, f, places)
 		}
 	}
 
@@ -8172,6 +8291,24 @@ function crossesToC(t: Type): bool {
 	return cHeld(t)
 		|| t.kind == "class" && cWhole(t)
 		|| ms.every(m => m.kind == "literal" && m.base == ms[0].base)
+}
+
+/// The C type a value of t crosses to C as (crossesToC): a class as its struct if held, else as a pointer to it.
+function cType(t: Type, held: bool): ctype.Type {
+	const n = t.alternatives()[0]
+	const s = if (n.kind == "literal") n.base! else n
+	switch (s.kind) {
+		case "class":
+			const r = new ctype.Record("struct")
+			const own = fields(s).filter(f => !about(s, f.name).method)
+			try {
+				ctype.layout(r, own.map(f => new ctype.Field(f.name, cType(f.type, f.embedded))), 0)
+			} catch (e: ctype.LayoutError) {} // only a bitfield has none
+			return if (held) r else new ctype.Ptr(r)
+		case "fixed": return new ctype.Arr(cType(s.base!, false), s.n)
+		case "string": return new ctype.Ptr(ctype.Char)
+		default: return ctype.scalar(show(s)) ?? ctype.Void
+	}
 }
 
 /// Whether a value of t is a number or bool.

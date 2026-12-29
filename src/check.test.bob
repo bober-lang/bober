@@ -7,11 +7,12 @@ import { replace, split } from "../std/string"
 import { head, write } from "./bc/file"
 import { show as shown } from "./bc/show"
 import { cache } from "./cache"
-import { Binding, Checked, Initialization, TypeError, check, show } from "./check"
+import { Binding, Checked, Ignore, Initialization, TypeError, check, show } from "./check"
 import { CompileError } from "./error"
 import { Bound, Lift, bound, bundle, compilerId, hash, unbundle } from "./lift"
 import { Lower, lower } from "./lower"
 import { Node, Parser } from "./parse"
+import { target } from "./target"
 
 /// The errors of main.bob of source src, as pos: msg separated by "; ", where it imports the modules of files, each
 /// a path and its source.
@@ -1913,6 +1914,138 @@ test "a function tagged @C is neither generic nor throws, and each param and its
 	assert errors(p + "class Q { ps: P[2] = [new P(), new P()]; m(): i32 @C[\"m\"] { return 1 } }\n"
 		+ "function f(q: Q): i32 @C[\"f\"] { return 1 }")
 		== "148: only a top-level function can be tagged `@C`; 193: `Q` cannot be passed to or from C"
+}
+
+test "only a function tagged @C takes a struct by value" {
+	const p = "class P { x: i32 = 0 }\n"
+	assert errors(p + "function f(p: ...P, { x }: ...P): i32 @C[\"f\"] { return p.x + x }\nconst n = f(new P(), new P())") == ""
+	assert errors(p + "function f(p: ...P): i32 { return p.x }")
+		== "37: only a function tagged `@C` takes a struct by value; write `P`"
+	assert errors(p + "class Q { m(p: ...P) {} }\nfunction g() { function h(p: ...P) {} }")
+		== "38: only a function tagged `@C` takes a struct by value; write `P`; "
+			+ "78: only a function tagged `@C` takes a struct by value; write `P`"
+	assert errors("function f(n: ...i32) @C[\"f\"] {}")
+		== "14: `i32` is not a class, which `...` takes the struct of by value; write `i32`"
+	assert errors(p + "function f(p: ...P) @Experimental {}")
+		== "37: only a function tagged `@C` takes a struct by value; write `P`"
+	assert errors("import * as tag from \"builtin/tag\"\n" + p + "function f(p: ...P): i32 @tag.C[\"f\"] { return p.x }") == ""
+	assert errors("function f(a: i32: string) {}") == "17: expected `,` or `)`, got `:`"
+}
+
+test "a function tagged @C is what a C file declares" {
+	const h = `struct p { double x, y; }; enum e { A, B }; struct late;
+int one(void);
+double by_value(struct p a); double by_pointer(struct p *a); void opaque(struct late *a, void *b, unsigned long c);
+int scalars(int a, unsigned char b, unsigned c, enum e d, const char *e); struct p result(void); void none(void);
+static int own(struct p a) { return 0; }
+int old();`
+	const said = (f: string) => replace(errors(`import { one } from "./p.h" @Deterministic
+class P { a = 0.0; b = 0.0 }
+class F { a: f32 = 0.0; b: f32 = 0.0 }
+function f${f}`, ["p.h", h]), "p.h declares ", "")
+	assert said("(a: ...P): f64 @C[\"by_value\"] { return a.a }") == ""
+	assert said("(a: P): f64 @C[\"by_value\"] { return a.a }")
+		== "125: `by_value` to take a struct by value; write `...P`"
+	assert said("(a: ...F): f64 @C[\"by_value\"] { return a.a }")
+		== "125: `by_value` to take a struct laid out otherwise than `F`"
+	assert said("(a: P): f64 @C[\"by_pointer\"] { return a.a }") == ""
+	assert said("(a: u64): f64 @C[\"by_pointer\"] { return 1.0 }") == ""
+	assert said("(a: ...P): f64 @C[\"by_pointer\"] { return a.a }")
+		== "125: `by_pointer` to take a pointer; write `P`, without the `...`"
+	assert said("(a: F): f64 @C[\"by_pointer\"] { return a.a }")
+		== "125: `by_pointer` to take a pointer to a struct laid out otherwise than `F`"
+	assert said("(a: P, b: F, c: i64) @C[\"opaque\"] {}") == ""
+	assert said("(a: i32, b: u8, c: i32, d: 0 | 1, e: \"a\" | \"b\"): i32 @C[\"scalars\"] { return 1 }") == ""
+	assert said("(a: i64, b: i8, c: f32, d: i32, e: \"a\" | \"b\") @C[\"scalars\"] {}")
+		== "125: `scalars` to take `i32`, not `i64`; 133: `scalars` to take `u8`, not `i8`; "
+			+ "140: `scalars` to take `u32`, not `f32`; 168: `scalars` to return `i32`, not nothing"
+	assert said("(a: i32): i32 @C[\"scalars\"] { return a }") == "136: `scalars` to take 5 parameters, not 1"
+	assert said("(): P @C[\"result\"] { return new P() }") == ""
+	assert said("(): i32 @C[\"none\"] { return 1 }") == "125: `none` to return nothing, not `i32`"
+	assert said("(a: f32): i32 @C[\"own\"] { return 1 }") == ""
+	assert said("(a: f32): i32 @C[\"old\"] { return 1 }") == ""
+	assert said("(a: f32): i32 @C[\"undeclared\"] { return 1 }") == ""
+}
+
+test "a function tagged @C takes what C passes, whatever C calls it" {
+	const h = `int one(void); typedef struct { double x, y; } P; union u { int i; float f; };
+struct bits { unsigned a : 3, b : 7; short c; }; struct __attribute__((packed)) wire { char tag; int n; };
+struct over { int n; } __attribute__((aligned(16))); typedef union { int *i; long *l; } any __attribute__((transparent_union));
+struct big { unsigned char tag; unsigned char data[100000000]; };
+union u pick(struct bits b); void wired(struct wire *w, struct over *o, any a, struct big *g); int at_once(struct over o);
+void pointers(P **ps, float *fs, int *ns, void (*f)(void)); int old() ; struct wire packed(void);
+int renamed(int) __asm__("SYM"); static inline void calls(void) { extern int inner(long); inner(1); }`
+	const said = (f: string) => replace(errors(`import { one } from "./p.h" @Deterministic
+class P { a = 0.0; b = 0.0 }
+class F { a: f32 = 0.0; b: f32 = 0.0 }
+class I { a: i32 = 0 }
+class B { a: u16 = 0; c: i16 = 0 }
+class Q { a: u8 = 0; b: i32 = 0 }
+class W { tag: i8 = 0; n: ...i8[4] = [0, 0, 0, 0] }
+class O { n: i32 = 0; rest: ...u8[12] }
+class G { all: ...u8[100000001] }
+class N { p: u64 = 0 }
+function f${f}`, ["p.h", replace(h, "SYM", `${target.label}other`)]), "p.h declares ", "")
+	const at: i32 = 362
+	assert said("(b: ...B): I @C[\"pick\"] { return new I() }") == ""
+	assert said("(b: ...B): F @C[\"pick\"] { return new F() }") == `${at + 11}: \`pick\` to return a union laid out otherwise than \`F\``
+	assert said("(w: W, o: O, a: u64, g: G) @C[\"wired\"] {}") == ""
+	assert said("(w: Q, o: O, a: I, g: u64) @C[\"wired\"] {}") == `${at + 4}: \`wired\` to take a pointer to a struct laid out otherwise than \`Q\``
+	assert said("(ps: N, fs: F, ns: I, f: u64) @C[\"pointers\"] {}") == ""
+	assert said("(ps: P, fs: P, ns: \"a\", f: I) @C[\"pointers\"] {}")
+		== `${at + 5}: \`pointers\` to take a pointer to a pointer, which \`P\` does not begin with; `
+			+ `${at + 12}: \`pointers\` to take a pointer to \`f32\`, which \`P\` does not begin with; `
+			+ `${at + 19}: \`pointers\` to take a pointer to \`i32\`, not \`"a"\`; `
+			+ `${at + 27}: \`pointers\` to take a pointer to a function, not \`I\``
+	assert said("(a: f32): i32 @C[\"renamed\"] { return 1 }") == ""
+	assert said("(a: f32): i32 @C[\"other\"] { return 1 }") == `${at + 4}: \`other\` to take \`i32\`, not \`f32\``
+	assert said("(a: i32): i32 @C[\"inner\"] { return 1 }") == `${at + 4}: \`inner\` to take \`i64\`, not \`i32\``
+	assert said("(a: i32, b: P): f64 @C[\"old\"] { return 1.0 }") == `${at + 16}: \`old\` to return \`i32\`, not \`f64\``
+}
+
+test "a function tagged @C is what a C file declares that another module of the program imports from" {
+	const p = ["p.h", "typedef struct { double x, y; } P;\nint one(void); double sum(P p);",
+		"a.bob", "import { P } from \"./p.h\"\nexport function f(p: P): f64 @C[\"sum\"] { return p.x }",
+		"b.bob", "import { one } from \"./p.h\" @Deterministic\nexport function g(): i32 { return one() }",
+		"c.bob", "export function f(p: i32): f64 @C[\"sum\"] { return 1.0 }",
+		"q.h", "int two(void); double sum(int);",
+		"d.bob", "import { two } from \"./q.h\" @Deterministic\nexport function g(): i32 { return two() }"]
+	const said = "p.h declares `sum` to take a struct by value; write `...P`"
+	assert errors("import \"./a\"", p) == `a.bob:47: ${said}`
+	assert errors("import \"./c\"", p) == ""
+	assert errors("import \"./b\"\nimport \"./c\"", p) == "c.bob:21: p.h declares `sum` to take a struct, not `i32`"
+	assert errors("import \"./c\"\nimport \"./d\"", p) == ""
+	assert errors("import \"./a\"\nimport \"./d\"", p) == `a.bob:47: ${said}; a.bob:47: q.h declares \`sum\` to take \`i32\`, not \`P\``
+	// Programs apart may each have C call a function of that name.
+	const of = (path: string) => source(path, "import \"./b\"", p)
+	assert check(["main.bob", "c.bob"], [], of).length == 0
+	assert check(["main.bob", "c.bob"], [], of, new Ignore(), new Lift(), () => ["main.bob"]).length == 0
+	// Modules kept from a check before, and those of either changed since.
+	const both = "import \"./b\"\nimport \"./c\""
+	assert errors(both, p) != ""
+	const fixed = [...p]
+	fixed[1] = "int one(void); double sum(int);"
+	assert errors(both, fixed) == "" && errors(both, p) != "" && errors(both, fixed) == ""
+	// Those an image holds, of which only one or neither is checked.
+	const main = (n: i32) => `import { g } from "./b"\nimport "./c"\nexport function main(): u8 { return (g() + ${n}) as u8 }`
+	const [_, fine, image] = built(main(1), fixed)
+	assert fine.length == 0
+	const [checked, still, next] = built(main(2), fixed, image)
+	assert checked.join(" ") == "main.bob" && still.length == 0
+	assert built(main(2), p, next)[1].join("; ") == "c.bob:21: p.h declares `sum` to take a struct, not `i32`"
+	fixed[7] = "export function f(p: i64): f64 @C[\"sum\"] { return 1.0 }"
+	assert built(main(2), fixed, next)[1].join("; ") == "c.bob:21: p.h declares `sum` to take `i32`, not `i64`"
+}
+
+test "a module is checked anew when a C file changes what its function tagged @C is" {
+	const main = `import { one } from "./p.h" @Deterministic
+function f(n: i32): i32 @C["f"] { return n + one() }
+export function main(): u8 { return f(1) as u8 }`
+	const h = (t: string) => ["p.h", `int one(void);\n#include "f.h"\n`, "f.h", `int f(${t});\n`]
+	const [_, fine, image] = built(main, h("int n"))
+	assert fine.length == 0
+	assert built(main, h("int n"), image)[0].length == 0
+	assert built(main, h("long n"), image)[1].join("; ") == "57: p.h declares `f` to take `i64`, not `i32`"
 }
 
 test "two C exports must have different names after decoding escapes" {

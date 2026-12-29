@@ -1,0 +1,363 @@
+//! What the functions a C file declares, and those bober tags `@C` for C to call (src/check.bob), take and give, as C
+//! passes it. Each module keeps its own (src/lift.bob), so that a build can tell whether C calls bober's as they are
+//! ([C headers]): it calls them as the file it is compiled with declares them, whichever module imports that, and one
+//! that takes or gives anything else gets garbage.
+
+import { startsWith } from "../../std/algo"
+import { HashMap } from "../../std/collections/hashmap"
+import { Reader, Writer } from "../../std/encoding/binary"
+import { min } from "../../std/math"
+import { ParseError } from "../../std/types"
+import { passed } from "../backend/abi"
+import { Fn, Record, Type, byVector, decay, format, isUnsigned, part } from "./type"
+
+/// n scalars of size bytes and a kind, one after another from off: "int", a float's format, or "?" for bytes of which
+/// only C knows what they are, a union's or a bitfield's.
+type Run = { off: i32, kind: string, size: i32, n: i32 }
+
+/// The most runs told apart of a struct; what follows them is "?".
+const most = 256
+
+/// A struct or union with members: how it is passed by value (passed), and the scalars in it, those of nested structs
+/// and of arrays in their place.
+type Struct = { kind: string, size: i32, passed: string, runs: Run[] }
+
+/// Where bober's source writes a function's tag, a param's type or its result's, or its tag where it writes none, and
+/// the type, "" of the tag; its line and column from 1.
+export type Place = { pos: i32, len: i32, line: i32, col: i32, shown: string }
+
+/// A function: its symbol, its result, its params, null if it is declared without their types, and if it is bober's
+/// the places of its tag, params and result.
+type Func = { symbol: string, result: string, params: string[] | null, places: Place[] }
+
+/// Functions, each value they take or give as a word: "v" for none; "i4" and "u4" for an int of 4 bytes, "double" for a
+/// float by its format; "S2" for struct 2 of structs; and "*" for a pointer, with the word of what it points to: "o"
+/// for a struct the file does not define, "f" for a function, "p" for another pointer.
+export class Functions {
+	private structs: Struct[] = []
+	private all: Func[] = []
+	/// The struct of each Record by its index.
+	private known = new HashMap[i32, string]()
+
+	/// Adds the function of type f, called symbol in C, bober's at places, unless it takes or gives a vector, which no
+	/// class is.
+	add(symbol: string, f: Fn, places: Place[] = []) {
+		if (byVector(f)) {
+			return
+		}
+		const params = f.params.map(p => {
+			const t = p[0]
+			return this.word(if (t instanceof Record && t.transparent) t.fields![0].ty else t)
+		})
+		this.all.push({ symbol, result: this.word(f.result), params: if (f.prototyped) params else null, places })
+	}
+
+	private word(of: Type): string {
+		const t = decay(of)
+		if (t.kind == "ptr") {
+			const w = if (t.base.kind == "func") "f" else this.word(t.base)
+			return if (startsWith(w, "*")) "*p" else `*${w}`
+		} else if (t instanceof Record) {
+			return this.struct(t)
+		}
+		return switch (t.kind) {
+			case "bool": "u1"
+			case "int": `${if (isUnsigned(t)) "u" else "i"}${t.size}`
+			case "float": format(t)!
+			default: "v"
+		}
+	}
+
+	private struct(t: Record): string {
+		const have = this.known.get(t.index)
+		if (t.fields == null || have != null) {
+			return have ?? "o"
+		}
+		const runs: Run[] = []
+		gather(t, 0, runs)
+		const w = `S${this.structs.length}`
+		this.structs.push({ kind: if (part(t) != null) "_Complex" else t.kind, size: t.size, passed: passed(t), runs })
+		if (t.index >= 0) {
+			this.known.set(t.index, w)
+		}
+		return w
+	}
+
+	/// These as bytes, "" if none.
+	bytes(): string {
+		const w = new Writer()
+		const s = (x: string) => {
+			w.uleb(x.length as u64)
+			w.raw(x)
+		}
+		if (this.all.length > 0) {
+			w.uleb(this.structs.length as u64)
+		}
+		for (const t of this.structs) {
+			s(t.kind)
+			s(t.passed)
+			for (const n of [t.size, t.runs.length]) {
+				w.uleb(n as u64)
+			}
+			for (const r of t.runs) {
+				s(r.kind)
+				for (const n of [r.off, r.size, r.n]) {
+					w.uleb(n as u64)
+				}
+			}
+		}
+		for (const f of this.all) {
+			s(f.symbol)
+			s(f.result)
+			w.uleb((if (f.params == null) 0 else f.params.length + 1) as u64)
+			for (const p of f.params ?? []) {
+				s(p)
+			}
+			w.uleb(f.places.length as u64)
+			for (const p of f.places) {
+				for (const n of [p.pos, p.len, p.line, p.col]) {
+					w.uleb(n as u64)
+				}
+				s(p.shown)
+			}
+		}
+		return w.bytes
+	}
+
+	/// Those bytes gives.
+	static of(bytes: string): Functions throws ParseError {
+		const f = new Functions()
+		const r = new Reader(bytes)
+		const n = () => r.uleb() as i32
+		const s = () => r.raw(n())
+		for (const _ of 1 ... if (bytes == "") 0 else n()) {
+			const [kind, passed] = [s(), s()]
+			const [size, count] = [n(), n()]
+			const runs: Run[] = []
+			for (const _ of 1 ... count) {
+				runs.push({ kind: s(), off: n(), size: n(), n: n() })
+			}
+			f.structs.push({ kind, size, passed, runs })
+		}
+		while (r.pos < bytes.length) {
+			const [symbol, result] = [s(), s()]
+			const count = n()
+			const params: string[] = []
+			for (const _ of 1 ... count - 1) {
+				params.push(s())
+			}
+			const places: Place[] = []
+			for (const _ of 1 ... n()) {
+				places.push({ pos: n(), len: n(), line: n(), col: n(), shown: s() })
+			}
+			f.all.push({ symbol, result, params: if (count == 0) null else params, places })
+		}
+		return f
+	}
+
+	/// Where one of own, bober's, is not what the function of its name here is declared to be.
+	mismatches(own: Functions): Mismatch[] {
+		const out: Mismatch[] = []
+		for (const f of own.all) {
+			const ps = f.params!
+			for (const c of this.all.filter(c => c.symbol == f.symbol)) {
+				const add = (place: Place, msg: string) => {
+					out.push({ symbol: f.symbol, place, msg })
+				}
+				const cs = c.params ?? []
+				const n = c.params?.length ?? ps.length
+				if (n != ps.length) {
+					add(f.places[0], `take ${n} parameter${if (n == 1) "" else "s"}, not ${ps.length}`)
+				} else {
+					for (const i of 0 ... cs.length - 1) {
+						const at = f.places[i + 1]
+						const why = this.unlike(cs[i], own, ps[i], at.shown, true)
+						if (why != "") {
+							add(at, `take ${why}`)
+						}
+					}
+				}
+				const at = f.places[ps.length + 1]
+				const why = this.unlike(c.result, own, f.result, at.shown, false)
+				if (why != "") {
+					add(at, `return ${why}`)
+				}
+			}
+		}
+		return out
+	}
+
+	/// What C passes for t, and how x of own, which bober writes as shown, is not passed alike; "" if it is.
+	///
+	/// Types are alike whose bytes are the same and in the same places, whatever they are called: C's `enum` is an `i32`
+	/// or a `u32`, its pointer a `u64`. Only a type narrower than an int is told apart by its sign, which says how it is
+	/// widened.
+	private unlike(t: string, own: Functions, x: string, shown: string, param: bool): string {
+		const [a, b] = [this.structOf(t), own.structOf(x)]
+		if (a != null && b != null) {
+			return if (a.size != b.size || !covers(a, b)) `${this.named(t)} laid out otherwise than \`${shown}\``
+				else if (a.passed != b.passed) `${this.named(t)}, which C passes otherwise than \`${shown}\``
+				else ""
+		}
+		const [ptr, owns] = [startsWith(t, "*"), startsWith(x, "*")]
+		if (ptr && owns) {
+			return this.apart(t.slice(1, t.length), own, x.slice(1, x.length), shown)
+		} else if (a != null && owns && own.structOf(x.slice(1, x.length)) != null) {
+			return `${this.named(t)} by value${if (param) `; write \`...${shown}\`` else ""}`
+		} else if (ptr && b != null) {
+			return if (param) `a pointer; write \`${shown}\`, without the \`...\`` else `a pointer, not \`${shown}\``
+		}
+		const [p, q] = [if (ptr) "u8" else t, if (owns) "u8" else x]
+		return if (p == q || p == "i4" && q == "u4" || p == "u4" && q == "i4" || p == "i8" && q == "u8" || p == "u8" && q == "i8") ""
+			else `${this.named(t)}, not ${if (x == "v") "nothing" else `\`${shown}\``}`
+	}
+
+	/// How what C has a pointer to, t, is not what bober takes one to for shown, x of own: a class's struct or a string's
+	/// bytes; "" if it may be. One to a scalar may be to several, which a class can be of; one to bytes, to any.
+	private apart(t: string, own: Functions, x: string, shown: string): string {
+		const [a, b] = [this.structOf(t), own.structOf(x)]
+		const to = `a pointer to ${if (t == "o") "a struct" else this.named(t)}`
+		if (t == "v" || t == "i1" || t == "u1" || t == "o" && b != null) {
+			return ""
+		} else if (t == "f" || b == null) {
+			return `${to}, not \`${shown}\``
+		} else if (a != null) {
+			return if (a.size == b.size && covers(a, b)) "" else `${to} laid out otherwise than \`${shown}\``
+		}
+		const r = b.runs.at(0)
+		const one = if (t == "p") "u8" else t
+		return if (r == null || loose(r) || (if (r.kind == "int") one == `i${r.size}` || one == `u${r.size}` else one == r.kind)) ""
+			else `${to}, which \`${shown}\` does not begin with`
+	}
+
+	private structOf(w: string): Struct | null {
+		if (!startsWith(w, "S")) {
+			return null
+		}
+		let i = 0
+		for (const c of w.slice(1, w.length)) {
+			i = i * 10 + ((c - "0"[0]) as i32)
+		}
+		return this.structs[i]
+	}
+
+	/// w as a message names it: as bober does a scalar it has.
+	private named(w: string): string {
+		const s = this.structOf(w)
+		return if (s != null) (if (s.kind == "_Complex") "a `_Complex`" else `a ${s.kind}`)
+			else if (startsWith(w, "*")) "a pointer"
+			else switch (w) {
+				case "v": "nothing"
+				case "f": "a function"
+				case "p": "a pointer"
+				case "o": "a struct it does not define"
+				case "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8": `\`${w.slice(0, 1)}${bits(w)}\``
+				case "single": "`f32`"
+				case "double": "`f64`"
+				case "i16", "u16": "a 128-bit integer"
+				default: `a float of the format ${w}`
+			}
+	}
+}
+
+/// How bober's function symbol, at place, is not as C declares it.
+export type Mismatch = { symbol: string, place: Place, msg: string }
+
+function bits(w: string): i32 {
+	return switch (w.slice(1, w.length)) { case "1": 8; case "2": 16; case "4": 32; default: 64 }
+}
+
+/// Whether r's bytes may be read as any type.
+function loose(r: Run): bool { return r.kind == "?" || r.size == 1 }
+
+/// Whether each scalar of C's struct a and of bober's b is the same one in the other, or bytes there. Bytes of b may be
+/// where a has nothing: a class has no other way to have the size of a struct aligned to more than its members are.
+function covers(a: Struct, b: Struct): bool {
+	return within(a.runs, b.runs) && within(b.runs.filter(r => r.size > 1), a.runs)
+}
+
+function within(xs: Run[], ys: Run[]): bool {
+	let j = 0
+	for (const x of xs.filter(x => x.kind != "?")) {
+		const end = x.off + x.size * x.n
+		let at = x.off
+		while (at < end) {
+			while (j < ys.length && ys[j].off + ys[j].size * ys[j].n <= at) {
+				j++
+			}
+			if (j == ys.length || ys[j].off > at) {
+				return false
+			}
+			const y = ys[j]
+			if (!loose(x) && !loose(y) && (x.kind != y.kind || x.size != y.size
+				|| (at - x.off) % x.size != 0 || (at - y.off) % y.size != 0)) {
+				return false
+			}
+			at = min(end, y.off + y.size * y.n)
+		}
+	}
+	return true
+}
+
+/// Adds the scalars of t, at off, to runs, which those end before or in "?".
+function gather(t: Type, off: i32, runs: Run[]): null {
+	if (runs.length >= most) {
+		put(runs, { off, kind: "?", size: 1, n: t.size })
+	} else if (t instanceof Record && t.kind == "struct" && !t.vector) {
+		for (const f of (t.fields ?? []).filter(f => f.width != 0)) {
+			if (f.width > 0) {
+				put(runs, { off: off + f.off, kind: "?", size: 1, n: min(f.ty.size, t.size - f.off) })
+			} else {
+				gather(f.ty, off + f.off, runs)
+			}
+		}
+	} else if (t instanceof Record) {
+		put(runs, { off, kind: "?", size: 1, n: t.size })
+	} else if (t.kind == "array") {
+		const n = t.len ?? 0
+		const one: Run[] = []
+		if (n > 0) {
+			gather(t.base, 0, one)
+		}
+		if (one.length == 0) {
+			return
+		} else if (one.length == 1 && one[0].size * one[0].n == t.base.size) {
+			put(runs, { ...one[0], off, n: one[0].n * n }) // a long array of scalars at once
+			return
+		}
+		for (const i of 0 ... n - 1) {
+			if (runs.length >= most) {
+				put(runs, { off: off + i * t.base.size, kind: "?", size: 1, n: (n - i) * t.base.size })
+				return
+			}
+			gather(t.base, off + i * t.base.size, runs)
+		}
+	} else {
+		put(runs, { off, kind: format(t) ?? "int", size: t.size, n: 1 })
+	}
+}
+
+/// Adds r to runs, joined to the last where it goes on; of a "?" that overlaps another, as a bitfield's unit does the
+/// next's or a member it shares its bytes with, only the bytes the other does not have.
+function put(runs: Run[], r: Run) {
+	let x = r
+	const last = runs.at(runs.length - 1)
+	if (last != null) {
+		const end = last.off + last.size * last.n
+		if (x.off < end && x.kind == "?") {
+			x = { ...x, off: end, n: x.n - (end - x.off) }
+		} else if (x.off < end) {
+			last.n = x.off - last.off
+		}
+		if (last.n > 0 && last.kind == x.kind && last.size == x.size && last.off + last.size * last.n == x.off && x.n > 0) {
+			last.n += x.n
+			return
+		}
+	}
+	if (last?.n == 0) {
+		runs.pop()
+	}
+	if (x.n > 0) {
+		runs.push(x)
+	}
+}
