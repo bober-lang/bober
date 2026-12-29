@@ -33,8 +33,9 @@ void bober_os_renew(void *p, size_t size) {
     return;
   }
 #endif
-  fprintf(stderr, "gc: could not clear freed memory: %s\n", strerror(errno));
-  bober_abort();
+  char why[256];
+  snprintf(why, sizeof why, "gc: could not clear freed memory: %s", strerror(errno));
+  bober_die(why);
 }
 void bober_os_release(void *p, size_t size) { munmap(p, size); }
 static int64_t physical(void) {

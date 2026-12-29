@@ -88,9 +88,11 @@ typedef struct { const uint8_t *bytes; size_t size; } bober_data;
 typedef struct {
   bober_data lines, strings;
   uintptr_t slide;
-  // Standalone Mach-O images have no linked DWARF. Identify their PCs for offline symbolication.
+  // Of an image without lines, as a Mach-O file, whose DWARF is not linked in, or a stripped ELF one: its loaded code,
+  // whose PCs a trace has then, less base, to look up by the unstripped one; and which image that is.
   bober_data text;
-  char uuid[37];
+  uintptr_t base;
+  char image[128];
 } bober_debug;
 
 static inline bober_data bober_slice(bober_data data, size_t offset, size_t size) {
@@ -105,8 +107,9 @@ static inline const char *bober_text(bober_data data, size_t offset) {
 
 /// Given to, a symbol of a function: its address as loaded, and its name, 0 if malformed.
 typedef void bober_symbol(void *to, uintptr_t start, const char *name);
-/// The file of the program or library this is linked in, to map for its traces, or NULL to read what is loaded.
-const char *bober_os_debug_path(void);
+/// Opens the file of the program or library this is linked in, to map for its traces, and sets at to where it starts in
+/// there, as a library may lie in an app's package: -1 to read what is loaded.
+int bober_os_debug_open(size_t *at);
 /// Where the DWARF lines and their strings are in image, the running program's file or the image's this is linked in,
 /// and how far it is loaded from its addresses; calls found with to and each function's symbol.
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to);
@@ -116,11 +119,14 @@ long bober_os_write(int fd, const void *buf, unsigned long n);
 
 /// Whether this is a library's run time, in a process that is an app's (src/io.c); set by bober_init before all else.
 extern bool bober_library;
-/// Ends the process after what it cannot go on from was told: by exit status 1, an app's by SIGABRT, so that it is
-/// reported as the crash it is to the app and its code at exit does not run.
-_Noreturn void bober_end(void);
-/// abort, but a core dump leaves out what the heap never used of its address space (bober_gc_undumped).
-_Noreturn void bober_abort(void);
+/// Tells why the process cannot go on, on stderr, and ends it (src/rt.c): by exit status 1, or an app's by SIGABRT, so
+/// that the system reports it as the crash it is, with why, and the app's code at exit does not run.
+_Noreturn void bober_die(const char *why);
+/// bober_die of what could not be done, and errno's reason.
+_Noreturn void bober_die_errno(const char *what);
+/// Gives the system why the process is about to end by a signal, for its report of the crash, as an app's stderr goes
+/// nowhere: once, as Android keeps the first why given. It takes no memory of malloc, as a fault may have been in there.
+void bober_os_report(const char *why);
 /// pthread_create, of a thread of the run time's: in an app's process no signal comes to it but of its own faults, as
 /// the app's handlers may expect a thread of the app's.
 int bober_thread(pthread_t *t, const pthread_attr_t *attr, void *(*f)(void *), void *arg);

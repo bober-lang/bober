@@ -16,10 +16,17 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #ifdef __ANDROID__
+#include <android/set_abort_message.h>
 #include <sys/system_properties.h>
 #endif
 #include <sys/ucontext.h>
 #include <unistd.h>
+
+#ifdef __ANDROID__
+void bober_os_report(const char *why) { android_set_abort_message(why); }  // which logcat shows with the crash, too
+#else
+void bober_os_report(const char *why) {}  // stderr it is
+#endif
 
 int bober_os_queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
 

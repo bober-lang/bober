@@ -262,10 +262,6 @@ static bool drain_wake(void) {
 #include "ring.h"
 
 bool bober_library;
-_Noreturn void bober_end(void) {
-  if (bober_library) bober_abort();
-  exit(1);
-}
 
 int bober_thread(pthread_t *t, const pthread_attr_t *attr, void *(*f)(void *), void *arg) {
   if (!bober_library) return pthread_create(t, attr, f, arg);
@@ -283,7 +279,7 @@ int bober_thread(pthread_t *t, const pthread_attr_t *attr, void *(*f)(void *), v
 static void kernel_events(long ms) {
   bober_event e[256];
   int n = bober_os_wait(io.q, e, 256, ms);
-  if (n < 0) perror("cannot wait for I/O"), bober_end();
+  if (n < 0) bober_die_errno("cannot wait for I/O");
   for (int i = 0; i < n; i++) {
     int id = e[i].id;
     if (e[i].what == ENDED) check_children(id);
@@ -424,7 +420,7 @@ void bober_io_forked(void) {
   io.wake[0] = io.wake[1] = -1, io.q = bober_os_queue();
   for (long i = 0; i < io.nfds; i++)
     if (io.fds[i].watched) watch(i, ADD);
-  if ((mine || io.jobs) && bober_io_wake_fd() < 0) perror("cannot create a pipe"), bober_end();
+  if ((mine || io.jobs) && bober_io_wake_fd() < 0) bober_die_errno("cannot create a pipe");
   if (io.jobs) {
     for (Job *j = io.jobs; j; j = j->next)
       if (!j->done) j->result = -ECANCELED, j->done = true;
@@ -436,7 +432,7 @@ void bober_io_forked(void) {
 static void *fit(void *p, long *n, long i, size_t size) {
   long m = i < 32 ? 64 : 2 * i;
   if (i < *n) return p;
-  if (!(p = realloc(p, m * size))) fputs("out of memory\n", stderr), bober_end();
+  if (!(p = realloc(p, m * size))) bober_die("out of memory");
   return memset((char *)p + *n * size, 0, (m - *n) * size), *n = m, p;
 }
 
@@ -807,7 +803,7 @@ static void expire(void) {
 /// fiber, which leaves fewer than before waiting, unless a spawn ended since it looked: 0 if it was stalled with no
 /// fiber ready.
 static int idle(long until, long before) {
-  if (bober_io_wake_fd() < 0) perror("cannot create a pipe"), bober_end();
+  if (bober_io_wake_fd() < 0) bober_die_errno("cannot create a pipe");
   pthread_mutex_lock(&test_mu);
   if ((io.idle = !drain_wake())) {
     io.until = until, io.next = idlers, idlers = &io;

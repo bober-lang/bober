@@ -102,7 +102,10 @@ void bober_os_undumped(void *p, size_t size) {}  // it dumps no core by default
 
 void bober_os_huge(void *p, size_t size, bool huge) {}  // it pages the heap as it will
 
-const char *bober_os_debug_path(void) { return NULL; }
+int bober_os_debug_open(size_t *at) { return -1; }
+
+/// Nothing: a crash report has the system's own texts only, not even Swift's of a fatalError, as of macOS 27.
+void bober_os_report(const char *why) {}
 
 bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   bober_debug debug = {0};
@@ -113,6 +116,7 @@ bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
   const bool loaded = !image.bytes;
   if (loaded) {
     const struct mach_header_64 *base = info.dli_fbase;
+    snprintf(debug.image, sizeof debug.image, "%p", info.dli_fbase);
     image = (bober_data){(const uint8_t *)base, sizeof *base + base->sizeofcmds};
   }
   const struct mach_header_64 *header = (const struct mach_header_64 *)image.bytes;
@@ -140,7 +144,9 @@ bober_debug bober_os_debug(bober_data image, bober_symbol *found, void *to) {
         if (!strncmp(section->sectname, "__debug_line_str", 16)) debug.strings = bytes;
       }
     } else if (loaded && command->cmd == LC_UUID && data.size >= sizeof(struct uuid_command)) {
-      uuid_unparse_lower(((const struct uuid_command *)command)->uuid, debug.uuid);
+      uuid_string_t uuid;
+      uuid_unparse_lower(((const struct uuid_command *)command)->uuid, uuid);
+      snprintf(debug.image, sizeof debug.image, "%p UUID %s", info.dli_fbase, uuid);
     } else if (!loaded && command->cmd == LC_SYMTAB && data.size >= sizeof(struct symtab_command)) {
       const struct symtab_command *table = (const struct symtab_command *)data.bytes;
       bober_data strings = bober_slice(image, table->stroff, table->strsize);

@@ -1,8 +1,10 @@
 # A library, shared or static, leaves its app's process to the app: faults of the app's own code go to the app's
-# handler, those of code Bober called are told of and then go there; an app whose handler goes on after a fault is told of
-# each, and keeps its SIGALRM and alarm; an app's SIGPIPE stays as it was, though writes to what the peer closed fail;
-# and a trap, its place told, aborts, on Linux with a core dump of what was used, not of the heap's 68 GiB. A name of
-# its C is not the app's of the same name.
+# handler, those of code Bober called are told of and then go there; an app whose handler goes on after a fault is told
+# of each, and keeps its SIGALRM and alarm; an app's SIGPIPE stays as it was, though writes to what the peer closed
+# fail; and a trap, its place told, aborts, though nobody reads its stderr, on Linux with a core dump of what was used,
+# not of the heap's 68 GiB. A name of its C is not the app's of the same name. Stripped, as an app ships it, its trap
+# tells which build it is, and the addresses at which the unstripped one has the functions, and lines, which binutils of
+# old cannot read.
 if [ "$(uname)" = Darwin ]; then
 	so=dylib libc=
 else
@@ -100,14 +102,18 @@ int main(int argc, char **argv) {
 		while (!alarmed) usleep(10000);
 		puts("alarmed");
 	}
-	if (!strcmp(what, "trap")) return lib_trap(1);
+	if (!strcmp(what, "unheard")) { // whose stderr nobody reads any more
+		int p[2];
+		if (pipe(p) || close(p[0]) || dup2(p[1], 2) < 0) return 1;
+	}
+	if (!strcmp(what, "trap") || !strcmp(what, "unheard")) return lib_trap(1);
 	if (!strcmp(what, "overflow")) return lib_overflow();
 }
 X
 for kind in -shared -archive; do
 lib=$("$bober" build -release $kind $libc lib.bob 2> first) || { cat first; exit 1; }
 cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")" -lpthread -ldl -lm # which glibc before 2.34 has apart
-for what in pipe app called recover trap overflow; do
+for what in pipe app called recover trap unheard overflow; do
 	echo "$(basename "$lib" .$so) $what:"
 	status=0
 	./app $what > out 2>&1 || status=$?
@@ -119,3 +125,16 @@ for what in pipe app called recover trap overflow; do
 	echo "exit $status"
 done 2> /dev/null
 done
+echo "stripped:"
+if [ -n "$libc" ]; then
+	lib=$("$bober" build -release -shared $libc lib.bob 2> first) || { cat first; exit 1; }
+	cp "$lib" whole.so
+	strip "$lib"
+	cc app.c -o app "$lib" -Wl,-rpath,"$(dirname "$lib")" -lpthread -ldl -lm
+	./app trap > out 2>&1 || true
+	id=$(readelf -n whole.so | sed -n 's/.*Build ID: //p')
+	grep -q "^  image liblib.so BuildId $id\$" out || { echo "not told as build $id"; cat out; }
+	addr2line -f -e whole.so $(sed -n 's/^  at //p' out) > lines < /dev/null
+	grep -q '^lib_trap$' lines || cat out lines
+fi 2> /dev/null
+echo told

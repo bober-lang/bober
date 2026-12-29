@@ -25,16 +25,19 @@ printf 'import { at } from "./lib"\nfunction main() { at([]) }\n' > main.bob
 printf '\nexport function at(xs: i32[]): i32 { return xs[1] }\n' > lib.bob
 "$bober" run -O2 main.bob || echo "exit $?"
 # An isolate that cannot be started says which call failed, and why.
-# With no descriptors left the runtime cannot open the executable for its DWARF.
+# With no descriptors left the runtime cannot open the executable for its DWARF, so that the trace is of addresses.
 cat > isolate.bob <<'X'
 function work(): i32 { return 1 }
 function main() { print(`${await spawn work()}`) }
 X
 "$bober" build -release -o isolate isolate.bob
 if [ "$(uname)" = Linux ]; then
-	(ulimit -n 4 && ./isolate) || echo "exit $?"
+	(ulimit -n 4 && ./isolate) 2> err || status=$?
+	sed 's/ BuildId [0-9a-f]*$/ BuildId ID/; /^  at 0x/d' err
+	grep -q '^  at 0x' err && echo "exit $status"
 else
 	echo "trap: cannot start an isolate: cannot create a pipe: No file descriptors available"
+	echo "  image isolate BuildId ID"
 	echo "exit 1"
 fi
 # An uncaught throw shows the value by its toString, and says so if that throws too; the JS and Wasm host as well.

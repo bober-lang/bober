@@ -207,7 +207,7 @@ static void *reap_ring(void *saved) {
   if (saved) ring = *(Ring *)saved, free(saved);
   while (ring.busy) {
     if (syscall(SYS_io_uring_enter, ring.fd, 0, 1, IORING_ENTER_GETEVENTS, 0, 0) < 0 && errno != EINTR)
-      perror("cannot wait for I/O"), bober_end();
+      bober_die_errno("cannot wait for I/O");
     drain_ring(true);
   }
   unmap_ring();

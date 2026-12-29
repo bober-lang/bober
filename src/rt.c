@@ -114,10 +114,34 @@ void bober_set_lets_init(LetInit fn) {
   init_lets();
 }
 
+/// Writes the n bytes at p to where the errors go, on this thread: put may have another write them, and the fiber wait.
+static void tell(const char *p, size_t n) {
+  for (ssize_t w; n > 0;) {
+    if ((w = write(saved[1], p, n)) > 0) p += w, n -= w;
+    else if (w < 0 && errno == EAGAIN) poll(&(struct pollfd){saved[1], POLLOUT}, 1, -1);
+    else if (w == 0 || errno != EINTR) return;
+  }
+}
+
+_Noreturn void bober_die(const char *why) {
+  if (bober_library) signal(SIGPIPE, SIG_IGN);  // or it ends the app in place of the abort, if nobody reads stderr
+  tell(why, strlen(why)), tell("\n", 1);
+  if (!bober_library) exit(1);
+  bober_os_report(why);
+  bober_gc_undumped();
+  abort();
+}
+
+_Noreturn void bober_die_errno(const char *what) {
+  char why[256];
+  snprintf(why, sizeof why, "%s: %s", what, strerror(errno));
+  bober_die(why);
+}
+
 void *bober_malloc(uint64_t n) { return bober_realloc(0, n); }
 
 void *bober_realloc(void *p, uint64_t n) {
-  if (!(p = realloc(p, n ? n : 1))) fputs("out of memory\n", stderr), bober_end();
+  if (!(p = realloc(p, n ? n : 1))) bober_die("out of memory");
   return p;
 }
 
@@ -132,8 +156,7 @@ static bool put(int fd, const char *p, int64_t n) {
 
 static _Noreturn void finish_trap(void) {
   if (trap_jmp) siglongjmp(*trap_jmp, 1);
-  put(saved[1], msg, strlen(msg)), put(saved[1], "\n", 1);
-  bober_end();
+  bober_die(msg);
 }
 
 static _Noreturn void trap_at(const char *what, void *pc) {
@@ -164,9 +187,11 @@ static void altStack(void) {
 
 static volatile sig_atomic_t crashed;  // the signal crash tells of
 static pthread_t crasher;              // the thread that crash runs on, once one does
+static const char *crash_msg;          // what it told so far, in that thread's msg
 static struct sigaction before[2];     // what SIGSEGV and SIGBUS did before bober_start: in an app, maybe its reporter's
 static struct sigaction alarmed;      // what SIGALRM did before crash, and the alarm there was: an app's
 static struct itimerval alarming;
+static struct sigaction piped;        // and what SIGPIPE did, which telling of the crash must not end the process by
 static pthread_key_t ours;             // set on a thread with a heap; read on any without allocating, as _Thread_local may
 
 /// Has a fault do what it did before bober_start, by default ending the process once the handler returned.
@@ -181,23 +206,17 @@ static void pass(int sig, siginfo_t *info, void *c) {
 /// Ends the process as the crash would have, once telling of it takes too long: on whichever thread the alarm came to.
 static void crash_late(int sig) {
   sigset_t set;
+  bober_os_report(crash_msg);
   sigemptyset(&set), sigaddset(&set, crashed);
   signal(crashed, SIG_DFL), pthread_sigmask(SIG_UNBLOCK, &set, 0);
   raise(crashed);
 }
 
-/// Leaves SIGALRM and its timer to the app again, once told of the crash.
+/// Leaves SIGALRM, its timer and SIGPIPE to the app again; and has the system's report say what was told of the crash,
+/// once, as Android keeps the first message only: that of a later trap too, if the app goes on after this.
 static void told(void) {
-  setitimer(ITIMER_REAL, &alarming, 0), sigaction(SIGALRM, &alarmed, 0);
-}
-
-/// Writes the n bytes at p to where the errors go, on this thread: put may have another write them, and the fiber wait.
-static void tell(const char *p, size_t n) {
-  for (ssize_t w; n > 0;) {
-    if ((w = write(saved[1], p, n)) > 0) p += w, n -= w;
-    else if (w < 0 && errno == EAGAIN) poll(&(struct pollfd){saved[1], POLLOUT}, 1, -1);
-    else if (w == 0 || errno != EINTR) return;
-  }
+  setitimer(ITIMER_REAL, &alarming, 0), sigaction(SIGALRM, &alarmed, 0), sigaction(SIGPIPE, &piped, 0);
+  bober_os_report(crash_msg);
 }
 
 /// Tells of a fault that is a bug of the compiler, the run time or C code: first what the kernel said, which takes no
@@ -210,6 +229,7 @@ static void crash(int sig, siginfo_t *info, void *c) {
   sigemptyset(&set), sigaddset(&set, SIGALRM), sigaddset(&set, SIGSEGV), sigaddset(&set, SIGBUS);
   sigaction(SIGALRM, &(struct sigaction){.sa_handler = crash_late}, &alarmed);
   setitimer(ITIMER_REAL, &(struct itimerval){.it_value.tv_sec = 5}, &alarming);
+  sigaction(SIGPIPE, &(struct sigaction){.sa_handler = SIG_IGN}, &piped);
   pthread_sigmask(SIG_UNBLOCK, &set, &old);
   bober_at at = bober_os_at(c);
   bool known = info->si_code > 0 && info->si_code != SI_USER;  // else a process sent it, and there is no address
@@ -217,17 +237,20 @@ static void crash(int sig, siginfo_t *info, void *c) {
   known = known && info->si_code != SI_KERNEL;  // as x86-64 has of an address no pointer can be
 #endif
   const char *name = sig == SIGSEGV ? "SIGSEGV" : "SIGBUS";
-  char line[128];
-  int n = snprintf(line, sizeof line, "crash: %s", name);
-  if (known) n += snprintf(line + n, sizeof line - n, " at address 0x%lx", (long)info->si_addr);
-  n += snprintf(line + n, sizeof line - n, ", pc 0x%lx\n", (long)at.pc);
-  tell(line, n);
+  int n = snprintf(msg, sizeof msg, "crash: %s", name);
+  if (known) n += snprintf(msg + n, sizeof msg - n, " at address 0x%lx", (long)info->si_addr);
+  n += snprintf(msg + n, sizeof msg - n, ", pc 0x%lx", (long)at.pc);
+  crash_msg = msg;
+  msg[n++] = '\n', msg[n] = 0;
+  tell(msg, n);
   bober_gc_undumped();
 
   Trace *trace = trace_interrupted(at);
   if (trace) {
-    format_trace(trace, 0, name, msg, sizeof msg - 1);
-    if (strchr(msg, '\n')) strcat(msg, "\n"), tell(msg, strlen(msg));
+    char *more = msg + n;
+    format_trace(trace, 0, name, more, sizeof msg - n - 1);
+    if (strchr(more, '\n')) strcat(more, "\n"), tell(more, strlen(more));
+    else *more = 0;
   }
   told();
   pthread_sigmask(SIG_SETMASK, &old, 0);  // sig again waits for fault to return, so that a core dump is of the fault
@@ -237,6 +260,13 @@ static void crash(int sig, siginfo_t *info, void *c) {
 static void pass_on(int sig, siginfo_t *info, void *c) {
   if (bober_library) __atomic_store_n(&crasher, 0, __ATOMIC_RELEASE);
   pass(sig, info, c);
+}
+
+/// bober_die in a signal handler, where exit is not safe.
+static _Noreturn void die_in_fault(const char *why) {
+  if (bober_library) bober_die(why);
+  tell(why, strlen(why)), tell("\n", 1);
+  _exit(1);
 }
 
 /// Traps on a write to a frozen value; ends the process as an uncaught trap on a fault by a frame stepping off the end
@@ -257,12 +287,11 @@ static void fault(int sig, siginfo_t *info, void *c) {
   bool overflow = at - sp + (1 << 16) < 1 << 17;  // within a frame of sp
   if (bober_frozen((void *)at) || bober_os_denied(sig, info) && !overflow) {  // a T[n] const's elements are read-only data
     const char *what = "trap: cannot change the data of a top-level `const`; it is read-only";
-    size_t n = strlen(what);
-    memcpy(msg, what, n + 1);
+    strcpy(msg, what);
     if (trap_jmp) siglongjmp(*trap_jmp, 1);
-    put(saved[1], what, n), put(saved[1], "\n", 1), bober_library ? bober_abort() : _exit(1);
+    die_in_fault(what);
   }
-  if (overflow) put(saved[1], "trap: stack overflow\n", 21), bober_library ? bober_abort() : _exit(1);
+  if (overflow) die_in_fault("trap: stack overflow");
   for (by = 0; !__atomic_compare_exchange_n(&crasher, &by, pthread_self(), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); by = 0)
     poll(0, 0, 10);
   crash(sig, info, c);

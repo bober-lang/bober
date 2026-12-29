@@ -33,6 +33,7 @@ built "$exe"
 grep -c /system/bin/linker64 "$exe"
 lib=$("$bober" build -release -shared -target arm64-android app.bob 2> err) || cat err
 built "$lib"
+grep -qa android_set_abort_message "$lib" || echo "a trap in an app is not in the report of its crash"
 unset ANDROID_NDK
 [ "$("$bober" build -release -target arm64-android -sysroot "$root" app.bob)" = "$exe" ] && echo "the same"
 echo "with a C++ library CMake builds, whose C++ runtime is linked in, as no device has one; not on arm64 Linux, for which the NDK

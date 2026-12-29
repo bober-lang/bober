@@ -47,7 +47,7 @@ Garbage collection is kept behind a narrow compiler-runtime boundary so that the
 
 Native builds resolve traps and uncaught throws from DWARF line tables without reading the source files. The first trap builds an address index shared by all isolates. TPDE emits line tables for call sites. LLVM also emits debugger information. Use `bober run -Og main.bob` to see the stack without optimization. Inlined and tail-called functions may be missing in optimized builds.
 
-ELF executables retain line tables at `-release`. On macOS, incremental builds retain DWARF in the linked image. Standalone macOS executables, and libraries for macOS and iOS, leave DWARF in the object files. Their trap reports include the load address, image UUID when available, and instruction addresses in that image for offline symbolication. Bober does not generate a dSYM. Stack overflow and writes to frozen data use a separate signal handler that reports only the error message.
+ELF executables retain line tables at `-release`. On macOS, incremental builds retain DWARF in the linked image. Standalone macOS executables, and libraries for macOS and iOS, leave DWARF in the object files. Their trap reports include the load address, image UUID when available, and instruction addresses in that image for offline symbolication. Bober does not generate a dSYM. A stripped ELF file's name the file, its build ID and the addresses, which `llvm-symbolizer` finds in the unstripped one. Stack overflow and writes to frozen data use a separate signal handler that reports only the error message.
 
 The compiler and [standard library](std/) are written in Bober and [bootstrapped](boot/README.md).
 

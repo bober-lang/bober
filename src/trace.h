@@ -280,17 +280,16 @@ static int trace_by_start(const void *a, const void *b) {
 
 static bober_data trace_file(void) {
   int fd = trace_image;
-  if (fd < 0) {
-    const char *path = bober_os_debug_path();
-    if (path) fd = open(path, O_RDONLY | O_CLOEXEC);
-  }
+  size_t at = 0;
+  if (fd < 0) fd = bober_os_debug_open(&at);
   if (fd < 0) return (bober_data){0};
   struct stat status;
   void *mapped = MAP_FAILED;
-  if (!fstat(fd, &status) && status.st_size > 0) mapped = mmap(0, status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (!fstat(fd, &status) && status.st_size > (off_t)at)
+    mapped = mmap(0, status.st_size - at, PROT_READ, MAP_PRIVATE, fd, at);
   if (fd != trace_image) close(fd);
   if (mapped == MAP_FAILED) return (bober_data){0};
-  return (bober_data){mapped, status.st_size};
+  return (bober_data){mapped, status.st_size - at};
 }
 
 static void trace_load(void) {
@@ -325,12 +324,11 @@ static void trace_resolve(TraceFrame *frame) {
   }
 }
 
-// Only list PCs in this image. The load address and UUID identify them even with ASLR.
+// Only list PCs in this image, which debug->image identifies.
 static void trace_addresses(Trace *trace, void *origin, char *message, size_t capacity) {
   const bober_debug *debug = &trace_index.debug;
   size_t used = strlen(message);
-  int added = snprintf(message + used, capacity - used, "\n  image %p%s%s", (void *)debug->text.bytes,
-                       *debug->uuid ? " UUID " : "", debug->uuid);
+  int added = snprintf(message + used, capacity - used, "\n  image %s", debug->image);
   if (added < 0 || (size_t)added >= capacity - used) {
     message[used] = 0;
     return;
@@ -341,7 +339,7 @@ static void trace_addresses(Trace *trace, void *origin, char *message, size_t ca
   for (int i = origin ? -1 : 0; i < (int)trace->count; i++) {
     uintptr_t pc = i < 0 ? site : trace->frames[i].pc;
     if ((i >= 0 && pc == site) || pc - (uintptr_t)debug->text.bytes >= debug->text.size) continue;
-    added = snprintf(message + used, capacity - used, "\n  at %p", (void *)pc);
+    added = snprintf(message + used, capacity - used, "\n  at 0x%lx", (long)(pc - debug->base));
     if (added < 0 || (size_t)added >= capacity - used) {
       message[used] = 0;
       trace->truncated = true;
