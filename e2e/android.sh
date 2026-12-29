@@ -91,6 +91,8 @@ E
 		cpp=$(tail -1 log)
 		built "$cpp" || cat log
 		if grep -qa "libc++_shared" "$cpp"; then echo "it loads libc++_shared.so"; fi
+		# whose unwinder crashes on Android 11
+		if "$(dirname "$root")"/bin/llvm-readelf --dyn-syms "$cpp" | grep "_Unwind_"; then echo "it unwinds by libc.so"; fi
 	fi
 else
 	echo main
