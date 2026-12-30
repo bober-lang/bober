@@ -36,6 +36,17 @@ built "$lib"
 grep -qa android_set_abort_message "$lib" || echo "a trap in an app is not in the report of its crash"
 unset ANDROID_NDK
 [ "$("$bober" build -release -target arm64-android -sysroot "$root" app.bob)" = "$exe" ] && echo "the same"
+mkdir logs
+echo '{ "name": "@example.com/logs" }' > logs/bober.pkg
+cat > logs/main.bob <<'E'
+import { info } from "std/log"
+
+function main() { info("started") }
+E
+echo "std/log writes to Android's log, whose library a program need not link"
+logs=$(cd logs && ANDROID_NDK_HOME="$ndk" "$bober" build -release -target arm64-android main.bob 2> ../err) || cat err
+grep -qa __android_log_write "$logs" || echo "it writes elsewhere"
+if "$(dirname "$root")"/bin/llvm-readelf -d "$logs" 2> /dev/null | grep "liblog"; then echo "it links it"; fi
 echo "with a C++ library CMake builds, whose C++ runtime is linked in, as no device has one; not on arm64 Linux, for which the NDK
 has no compilers"
 if command -v cmake > /dev/null && command -v ninja > /dev/null; then
