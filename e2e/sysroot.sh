@@ -98,6 +98,41 @@ function main() { print(packed200(1)) }
 X
 (cd packed && "$bober" run main.bob && "$bober" run -release main.bob)
 
+echo "libraries that call C functions of the program, one of its package's and the C library, which allocates by its malloc"
+mkdir -p back/own
+echo '{ "name": "@local/back", "c": { "own": { "src": "own", "include": ["."], "flags": ["-L.", "-lback"] } } }' \
+	> back/bober.pkg
+printf 'int callback(void);\nint answer(void) { return callback(); }\n' > back.c
+cc -shared -fPIC "-Wl,-soname,$PWD/back/own/libback.so" -o back/own/libback.so back.c
+echo 'int answer(void);' > back/own/own.h
+cat > back/program.c <<'X'
+#include "own/own.h"
+#include <stdlib.h>
+#include <string.h>
+static _Alignas(16) char heap[1 << 24];
+static size_t used;
+static int calls;
+void *malloc(size_t size) {
+	__atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED);
+	return heap + __atomic_fetch_add(&used, (size + 15) & ~(size_t)15, __ATOMIC_RELAXED);
+}
+void free(void *p) {}
+int callback(void) { return 42; }
+int copied(void) {
+	int before = calls;
+	char *(*volatile copy)(const char *) = strdup;
+	copy("text");
+	return calls - before;
+}
+X
+cat > back/main.bob <<'X'
+import { answer } from "./own/own.h"
+import { copied } from "./program.c"
+
+function main() { print(`${answer()} ${copied()}`) }
+X
+(cd back && "$bober" run -release -sysroot / main.bob)
+
 echo "a directory without a C library"
 mkdir empty
 "$bober" run -sysroot empty main.bob 2>&1 | sed "s,$PWD,DIR,g; s,for [a-z0-9_]*-linux,for CPU-linux,; s,for $(uname -m)\, .*,for CPU,"

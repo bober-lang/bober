@@ -74,6 +74,10 @@ basename "$one" .$so
 "$bober" build -release -shared $libc -o libtwo.$so two.bob
 nm ${libc:+-D} -g "$one" | awk '$2 == "T" { sub(/^_/, "", $3); print $3 }' | sort
 nm ${libc:+-D} -g "$one" | awk 'NF == 3 && $2 != "T"'
+# A program that loads its C library exports the same but its start.
+exe=$("$bober" build -release $libc one.bob)
+nm ${libc:+-D} -g "$exe" | awk 'NF == 3 && $2 != "U" { sub(/^_/, "", $3); print $3 }' | sort
+"$exe"
 cc app.c -o app -ldl
 ./app "$one" ./libtwo.$so
 cc linked.c -o linked "$one" -Wl,-rpath,"$(dirname "$one")"
