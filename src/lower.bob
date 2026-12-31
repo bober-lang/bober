@@ -24,7 +24,7 @@ import { Access, Binding, Checked, Initialization, Iteration, Selection, after, 
 	choices, compared, copiedFields, deflation, element, fieldParameter, functional, has, heldAs, holds, holdsFields,
 	inlineType, isDistinct, isLink, isTok, isTypeValue, mayEmbed, methodsOf, numeral, open, operandType, operands,
 	optional, promotion, segment, selfOf, shadowable, sharing, show as showType, sourceOf, standsFor, supers, symbolOf,
-	tags, thisBinding, typeInfoBinding, typeName, unparen, writes } from "./check"
+	tags, testMembers, thisBinding, typeInfoBinding, typeName, unparen, writes } from "./check"
 import { CompileError, bug } from "./error"
 import { Tok } from "./lex"
 import { Lift, bundleName, hashed } from "./lift"
@@ -257,6 +257,8 @@ class Unit {
 	private owners = new HashMap[i32, i32]()
 	/// By checker type id, the type params of the code a local class or interface is in, which its decl's owners have.
 	private outer = new HashMap[i32, Type[]]()
+	/// Type arguments of the enclosing function while lowering a local class's deferred members.
+	private enclosing: HashMap[i32, i32] | null = null
 
 	constructor(l: Lower, path: string) {
 		this.l = l
@@ -355,18 +357,29 @@ class Unit {
 
 	/// Declares class or interface n, of the checker's symbol if top-level, else in owner of type params outer, and its
 	/// members, and returns its decl.
-	klass(n: Node, symbol: string, name: string, mods: i32, owner: i32, outer: Type[] = []): i32 {
+	klass(n: Node, symbol: string, name: string, mods: i32, owner: i32, outer: Gen | null = null): i32 {
 		const t = n.type!
-		this.outer.set(t.id, outer)
 		const k: decl.Kind = if (n.t.kind == "class") decl.Class else decl.Interface
 		// A local one is new, never declared ahead, though its function may have another of its name.
 		const d = if (owner < 0) this.entry(symbol, owner, name, k, mods, t, n)
 			else this.l.newDecl(this.m, owner, name, k, mods, t)
 		this.owners.set(n.t.loc.pos, d)
+		const previous = this.enclosing
+		if (outer != null) {
+			const bindings = new HashMap[i32, i32]()
+			for (const param of outer.typeParams) {
+				const arg = outer.held(param) ?? previous?.get(param.id)
+				if (arg != null) { bindings.set(param.id, arg) }
+			}
+			const local = outer.reflected([n])
+			for (const param of local) { bindings.set(param.id, this.captureType(d)) }
+			this.outer.set(t.id, [...outer.typeParams, ...local])
+			this.enclosing = bindings
+		}
 		if (this.l.lift.nominals.get(t.id) == null) {
 			// not declared ahead
 			this.l.lift.nominals.set(t.id, d)
-			this.generic(t.params ?? noTypes, d)
+			this.generic(t.params ?? noTypes, d, this.prog.decls[d].params.length)
 		}
 		for (const p of child(n, "members")!.parts!) {
 			this.member(p, t, d, mods)
@@ -374,7 +387,7 @@ class Unit {
 		this.later(() => {
 			this.at = n.t.loc.pos
 			const x = this.prog.decls[d]
-			x.params = this.typeParams(t.params ?? noTypes)
+			x.params.append(this.typeParams(t.params ?? noTypes))
 			const s = supers(n)
 			x.supers = this.prog.list(s.map(u => this.ty(u.type!)))
 			this.tagged(d, n)
@@ -385,6 +398,7 @@ class Unit {
 				x.exact = this.ty(t.base ?? s[0].type!, true, null, true)
 			}
 		})
+		this.enclosing = previous
 		return d
 	}
 
@@ -691,7 +705,7 @@ class Unit {
 	/// The type type param t stands for: in code g, the Type a local of it holds; a param a static branch narrows
 	/// ([Reflection]) is that param, and one standing for a member of another, as its result, that one's Member.
 	private param(t: Type, g: Gen | null): i32 {
-		const known = g?.held(t) ?? this.l.lift.params.get(t.id)
+		const known = g?.held(t) ?? this.enclosing?.get(t.id) ?? this.l.lift.params.get(t.id)
 		if (known != null) {
 			return known
 		}
@@ -754,9 +768,9 @@ class Unit {
 	}
 
 	/// Has ps, the type params of decl d, stand for its Params.
-	private generic(ps: Type[], d: i32) {
+	private generic(ps: Type[], d: i32, offset = 0) {
 		for (const i of 0 ... ps.length - 1) {
-			this.l.lift.params.set(ps[i].id, this.prog.type(kind.Param, d, i))
+			this.l.lift.params.set(ps[i].id, this.prog.type(kind.Param, d, offset + i))
 		}
 	}
 
@@ -793,7 +807,25 @@ class Unit {
 		return d
 	}
 
-	private later(job: () => void throws CompileError) { this.jobs.push(job) }
+	private later(job: () => void throws CompileError) {
+		const outer = this.enclosing
+		if (outer == null) {
+			this.jobs.push(job)
+			return
+		}
+		this.jobs.push(() => {
+			this.enclosing = outer
+			try { job() } finally { this.enclosing = null }
+		})
+	}
+
+	/// A reflected type used by a nested declaration is an argument of each specialization.
+	captureType(d: i32): i32 {
+		const ps = this.prog.decls[d].params
+		const r = this.prog.type(kind.Param, d, ps.length)
+		ps.push({ name: 0, constraint: 0, fallback: 0, exactConstraint: 0, exactFallback: 0 })
+		return r
+	}
 
 	private define(d: i32, t: i32, code: Code | null) {
 		this.prog.decls[d].type = t
@@ -975,8 +1007,10 @@ class Gen {
 	private capturedHere: i32[] = []
 	/// The params' locals.
 	private paramLocals: i32[] = []
-	/// The Of of each type param a local holds, by its checker id.
+	/// The Of of each type param a local holds, or its Param inside a closure, by its checker id.
 	private holds: ...HashMap[i32, i32]
+	/// The checker type for each Of here, also when nested in a captured value's type.
+	private heldTypes: ...HashMap[i32, Type]
 	/// The local of each name declared here, by its checker binding.
 	private slots: ...HashMap[Binding, i32, Identity[Binding]]
 	/// How many blocks are open, and how deep in the innermost one the code is unreachable, 0 if it is not.
@@ -1084,7 +1118,7 @@ class Gen {
 			this.slots.set(b, l)
 			if (b.reflected == b) {
 				const held = standsFor(b.type!.member("type")!)!
-				this.holds.set(held.id, this.prog.type(kind.Of, l, this.prog.intern("type")))
+				this.hold(held, l, this.prog.intern("type"))
 			}
 		}
 		return l
@@ -1125,26 +1159,74 @@ class Gen {
 		}
 		const o = this.outer!
 		const x = o.code.locals[at]
-		const c = this.code.local(x.name, retarget(this.prog, x.type, l => this.capture(l)), x.mods & ~decl.Shared)
+		const c = this.code.local(x.name, this.captureType(x.type), x.mods & ~decl.Shared)
 		this.captured.set(at, c)
 		this.captures.push(at)
 		this.code.captures.push(c)
 		return c
 	}
 
-	/// The Of of the local that holds the Type type param t stands for, here or captured from the code around, if one does.
+	private hold(t: Type, local: i32, member = 0) {
+		const of = this.prog.type(kind.Of, local, member)
+		this.holds.set(t.id, of)
+		this.heldTypes.set(of, t)
+	}
+
+	/// Substitute reflected parts of a captured value's type just as in the closure's signature.
+	/// Only the value has a runtime slot. Its type arguments belong to the specialization.
+	private captureType(t: i32): i32 {
+		const p = this.prog
+		if (!p.reflected(t)) { return t }
+		return if (p.kind(t) == kind.Of) this.held(this.outer!.heldTypes.get(t)!)!
+			else p.map(t, x => this.captureType(x))
+	}
+
+	/// The type a local holds here or in the code around. A closure needs the type of the current
+	/// iteration as a type argument. The local holding its descriptor has no run-time slot to capture.
 	held(t: Type): i32 | null {
 		const h = this.holds.get(t.id)
 		if (h != null || this.outer == null) {
 			return h
 		}
 		const o = this.outer.held(t)
-		if (o == null) {
-			return null
+		if (o == null || this.prog.kind(o) == kind.Param) {
+			return o
 		}
-		const r = retarget(this.prog, o, l => this.capture(l))
+		const r = this.u.captureType(this.owner)
+		this.typeParams = [...this.typeParams, t]
 		this.holds.set(t.id, r)
 		return r
+	}
+
+	/// The local types a nested declaration uses, including those in its children. The entire
+	/// environment must be bound before the first child inherits it.
+	reflected(nodes: Node[]): Type[] {
+		if (this.holds.size == 0) { return noTypes }
+		const found: Type[] = []
+		const seen = new HashMap[i32, bool]()
+		const visit: (t: Type) => void = (t: Type) => {
+			if (seen.has(t.id)) { return }
+			seen.set(t.id, true)
+			const h = this.holds.get(t.id)
+			if (h != null) {
+				if (this.prog.kind(h) == kind.Of) { found.push(t) }
+				return
+			}
+			const parts = if (t.kind == "param") t.params ?? noTypes
+				else if (t.kind == "class" || t.kind == "interface") this.u.args(t) else t.parts()
+			for (const part of parts) { visit(part) }
+		}
+		for (const node of nodes) {
+			within(node, n => {
+				if (n.type != null) { visit(n.type) }
+				// A closure captures the whole slot even where the use has narrowed away
+				// the alternative carrying a reflected argument.
+				const b = n.ref
+				if (b instanceof Binding && b.type != null) { visit(b.type) }
+				for (const a of n.targs ?? noTypes) { visit(a) }
+			})
+		}
+		return found
 	}
 
 	/// Binds params n of function t, each a local in order, then lowers their defaults and patterns.
@@ -1232,7 +1314,7 @@ class Gen {
 			if (hi - lo >= chunk && open < hi) {
 				const part = ps.slice(lo, hi)
 				const pos = part[0].t.loc.pos
-				this.nested("", Type.function([], Null), decl.Outlined, pos, g => g.stmts(part))
+				this.nested("", Type.function([], Null), decl.Outlined, pos, part, g => g.stmts(part))
 				this.op(op.CallRef, 0)
 				this.op(op.Drop)
 			} else {
@@ -1257,12 +1339,22 @@ class Gen {
 	/// Pushes the value of p, of its type.
 	expr(p: Node) {
 		const pos = this.at(p)
-		this.narrow(this.raw(p), this.ty(p.type!))
+		// A read narrowed to one string literal needs its spelling. A local already declared
+		// as that literal holds it as a string, and reading it is not another checked cast.
+		const from = this.raw(p)
+		if (p.kind == "token" || p.kind == "member" || p.kind == "prop") { this.coverage(p) }
+		const t = p.type!
+		const exact = t.kind == "literal" && t.base == String
+			&& (p.t.kind == "ident" && declared(p) != t || p.kind == "member")
+			&& (!this.prog.closed(from) || this.prog.members(from).includes(kind.String) || this.prog.kind(from) == kind.Alias)
+		this.narrow(from, this.u.ty(t, exact, this))
 		if (p.kind == "binary" && p.t.kind == "as") {
 			this.mark(op.As, this.written(p.parts![1]))
 		}
+		// Only evaluated expressions can supply assertion diagnostics. The syntax
+		// walk also visits type arguments, whose alias parameters are out of scope here.
 		const i = this.shown.indexOf(p)
-		if (i >= 0) {
+		if (i >= 0 && !holdsType(this.prog, this.ty(t))) {
 			if (this.kept[i] < 0) {
 				this.kept[i] = this.code.local(0, this.ty(p.type!), decl.Watched)
 			}
@@ -1349,7 +1441,7 @@ class Gen {
 				this.open(op.If, to)
 			}
 			this.op(op.Local, tmp)
-			this.cast(u, parts[k])
+			this.known(u, parts[k])
 			each(k)
 			if (k < tested) {
 				this.op(op.Else)
@@ -1357,7 +1449,7 @@ class Gen {
 		}
 		if (rest != 0) {
 			this.op(op.Local, tmp)
-			this.cast(u, rest)
+			this.known(u, rest)
 			other()
 		}
 		for (const _ of 0 ... tested - 1) {
@@ -1377,12 +1469,19 @@ class Gen {
 	}
 
 	/// Casts the value of type a on the stack to to, which the checker knows it is of there, but not that a fits, as one
-	/// of the two has a type the other has not. Primitives do not count, as nothing is mixed into one.
+	/// of the two has a type the other has not. A string narrowed to literals must also become the one it spells.
 	private known(a: i32, to: i32) {
-		const as = this.prog.members(a).filter(m => !kind.isPrimitive(m))
+		if (a == to) { return }
+		const from = this.prog.members(a)
+		const as = from.filter(m => !kind.isPrimitive(m))
 		const ts = this.prog.members(to).filter(m => !kind.isPrimitive(m))
-		if (ts.some(t => !as.includes(t)) || ts.length > 0 && as.some(m => !ts.includes(m))) {
-			this.op(op.Narrow)
+		// The enclosing class may still be under construction. Its checker parameters
+		// already carry the constraints that a narrowing must preserve.
+		const set = this.prog.kind(a) == kind.Param
+			&& this.typeParams.some(m => m.kind == "param" && testMembers(m) != m && this.ty(m) == a)
+		if (set || ts.some(t => !as.includes(t))
+			|| ts.length > 0 && (as.some(m => !ts.includes(m)) || from.includes(kind.String))) {
+			this.op(op.Narrow, a)
 		}
 		this.cast(a, to)
 	}
@@ -1437,7 +1536,7 @@ class Gen {
 				const l = this.declare(name, this.ty(name.type!))
 				this.closure(this.text(name), name.type!, child(p, "params")!, bodyOf(p)!, p)
 				this.op(op.SetLocal, l)
-			case "class": this.u.klass(p, "", this.text(operands(p)[0]), 0, this.owner, this.typeParams)
+			case "class": this.u.klass(p, "", this.text(operands(p)[0]), 0, this.owner, this)
 			case "type": return
 			case "assign": this.assign(p)
 			case "if":
@@ -1576,7 +1675,7 @@ class Gen {
 			const l = this.local(this.text(pattern), this.ty(pattern.type!), if (ro) decl.Readonly else 0, pattern.ref as Binding)
 			const held = standsFor(pattern.type!)
 			if (held?.kind == "param") {
-				this.holds.set(held!.id, this.prog.type(kind.Of, l))
+				this.hold(held!, l)
 			}
 			this.loop(p.parts![3], exit, this.open(op.Each, l))
 		} else {
@@ -1634,6 +1733,7 @@ class Gen {
 		const subject = this.code.local(0, this.ty(s.type!), decl.Readonly)
 		this.expr(s)
 		this.op(op.SetLocal, subject)
+		this.coverage(p)
 		this.mark(op.Switch)
 		let fallback: Node | null = null
 		let depth = 0
@@ -1665,12 +1765,37 @@ class Gen {
 		}
 	}
 
+	/// Only uses of the complement and exhaustive switches depend on coverage.
+	private coverage(p: Node) {
+		if (p.coverage == null) { return }
+		for (const proof of p.coverage) {
+			const m = proof.parameter
+			this.op(op.Coverage, this.ty(m), this.ty(testMembers(m)), this.ty(proof.tested))
+		}
+	}
+
+	/// Tests the value on top as the checker saw it, before specialization may hide its constraint.
+	private testType(source: Type, target: Type) {
+		const set = testMembers(source)
+		const t = this.u.ty(target, true, this)
+		if (set == source) {
+			this.op(op.Is, t)
+		} else {
+			const pairs: i32[] = []
+			for (const m of source.alternatives()) {
+				pairs.push(this.ty(m))
+				pairs.push(this.ty(testMembers(m)))
+			}
+			this.op(op.IsIn, t, this.prog.list(pairs))
+		}
+	}
+
 	/// Pushes whether case label l matches the subject, of type st, in local s ([switch]), marked a Case.
 	private match(l: Node, st: Type, s: i32) {
 		const named = if (l.type == null) null else standsFor(l.type) // a range has no type
 		if (isTok(l, "null") || !isTypeValue(st) && named != null) {
 			this.op(op.Local, s)
-			this.op(op.Is, this.u.ty(named ?? l.type!, true, this))
+			this.testType(st, named ?? l.type!)
 			return this.mark(op.Case, this.written(l))
 		}
 		if (l.kind == "binary" && l.t.kind == "...") {
@@ -1729,20 +1854,9 @@ class Gen {
 
 	/// Pushes whether string p spells one of string literal types t: its words compared with those of each literal of
 	/// up to 15 bytes, a chain on the first that LLVM makes a compare tree, then its length with those of the longer
-	/// ones and a binary search of those of that length; where p is a local or a member, the one it spells is stored
-	/// there, so that p narrowed to t holds the program's one value of it ([Literal types]); a local so stored to is
-	/// not Readonly, lest mono take the last for what it holds.
+	/// ones and a binary search of those of that length. Narrowed reads convert the value (Copy.cast).
 	private spelled(p: Node, t: Type): i32 {
-		const local = p.kind == "token" && this.localOf(p) != null
-		const at = if (local || p.kind == "member") this.place(p, true) else null
-		if (local) {
-			this.code.locals[at!.a].mods &= ~decl.Readonly
-		}
-		if (at == null) {
-			this.expr(p)
-		} else {
-			this.load(at)
-		}
+		this.expr(p)
 		const v = this.temp(this.ty(String))
 		this.op(op.SetLocal, v)
 		const ls = t.alternatives().map(m => unquoted(m.text))
@@ -1765,7 +1879,8 @@ class Gen {
 				this.op(op.End)
 			}
 			this.open(op.If, kind.Bool)
-			this.found(at, l)
+			this.op(op.True)
+			this.op(op.Else)
 		}
 		const long = ls.filter(l => l.length > 15)
 		const lens = unique(long.map(l => l.length))
@@ -1775,7 +1890,7 @@ class Gen {
 			this.int(kind.I32, len)
 			this.op(op.Eq)
 			this.open(op.If, kind.Bool)
-			this.search(v, long.filter(l => l.length == len), at)
+			this.search(v, long.filter(l => l.length == len))
 			this.op(op.Else)
 		}
 		this.ends(short.length + lens.length)
@@ -1789,8 +1904,8 @@ class Gen {
 		this.callBuiltin("strWord", 0)
 	}
 
-	/// Pushes whether the string in local v is one of literals ls, sorted, by binary search, stored at at as spelled.
-	private search(v: i32, ls: string[], at: Place | null) {
+	/// Pushes whether the string in local v is one of literals ls, sorted, by binary search.
+	private search(v: i32, ls: string[]) {
 		if (ls.length == 0) {
 			this.op(op.False)
 			return
@@ -1805,28 +1920,17 @@ class Gen {
 		this.int(kind.I32, 0)
 		this.op(op.Eq)
 		this.open(op.If, kind.Bool)
-		this.found(at, ls[mid])
+		this.op(op.True)
+		this.op(op.Else)
 		this.op(op.Local, c)
 		this.int(kind.I32, 0)
 		this.op(op.Lt)
 		this.open(op.If, kind.Bool)
-		this.search(v, ls.slice(0, mid), at)
+		this.search(v, ls.slice(0, mid))
 		this.op(op.Else)
-		this.search(v, ls.slice(mid + 1, ls.length), at)
+		this.search(v, ls.slice(mid + 1, ls.length))
 		this.op(op.End)
 		this.op(op.End)
-	}
-
-	/// Pushes true, after storing literal l at at as spelled, then Else.
-	private found(at: Place | null, l: string) {
-		if (at != null && at.store != op.SetGlobal) {
-			this.parts(at)
-			this.op(op.Str, this.prog.intern(l))
-			this.convert(String, at.of, at.type)
-			this.op(at.store, at.a, at.b)
-		}
-		this.op(op.True)
-		this.op(op.Else)
 	}
 
 	/// Ends n Ifs, each false in its last Else.
@@ -1927,7 +2031,6 @@ class Gen {
 			&& t != null
 			&& t.kind != "function"
 			&& (t.isNumber() || operandType(p) == t) // not a constant that a type param's arg may not hold
-			&& !holdsType(this.prog, this.ty(t))
 			&& !this.shown.some(q => this.brief(q) == this.brief(p))) {
 			this.shown.push(p)
 		}
@@ -2803,7 +2906,11 @@ class Gen {
 
 	/// A generic named without arguments is the generic itself, which its instances have as base.
 	private namedType(p: Node, t: Type): i32 {
-		const open = (t.kind == "class" || t.kind == "interface") && t.generic == null && t.params != null
+		// Applying a generic to its own parameters returns the same checker type as the
+		// declaration. Only a binding with parameters of its own names the generic.
+		const binding = if (p.kind == "member") p.parts![1].ref else p.ref
+		const open = binding instanceof Binding && binding.params.length > 0
+			&& (t.kind == "class" || t.kind == "interface") && t.generic == null && t.params != null
 		return this.typeOf(p, if (open) this.prog.type(kind.Named, this.u.nominal(t, this))
 			else this.u.ty(t, true, this))
 	}
@@ -2929,7 +3036,7 @@ class Gen {
 		const r = this.temp(this.ty(o))
 		this.op(op.Fresh, r)
 		this.op(op.SetLocal, r)
-		this.nested(this.prog.strings[this.prog.decls[m].name] + boundSuffix, f, 0, p.t.loc.pos, g => {
+		this.nested(this.prog.strings[this.prog.decls[m].name] + boundSuffix, f, 0, p.t.loc.pos, [], g => {
 			const ps = (f.types ?? noTypes).map(_ => g.local("", kind.None))
 			for (const i of 0 ... ps.length - 1) {
 				const t = g.ty(f.types![i])
@@ -3368,11 +3475,12 @@ class Gen {
 		for (const k of 0 ... (hi - lo - 1) / part) {
 			const at = lo + k * part
 			const pos = ps[at].t.loc.pos
-			this.nested("", Type.function([t], Null), decl.Outlined, pos, g => {
+			const end = min(hi, at + part)
+			this.nested("", Type.function([t], Null), decl.Outlined, pos, ps.slice(at, end), g => {
 				// Typed once a local, as params are, so that the locals typing it captures follow it.
 				const p = g.local("", kind.None)
 				g.code.locals[p].type = g.ty(t)
-				g.fill(p, t, ps, at, min(hi, at + part))
+				g.fill(p, t, ps, at, end)
 			})
 			this.op(op.Local, l)
 			this.op(op.CallRef, 1)
@@ -3459,7 +3567,7 @@ class Gen {
 	/// node head, but where a local holds a type of t.
 	private closure(name: string, t: Type, params: Node, body: Node, head: Node | null = null) {
 		const spelled = if (head == null || this.prog.reflected(this.ty(t))) 0 else this.u.spelling(head)
-		this.nested(name, t, 0, body.t.loc.pos, g => {
+		this.nested(name, t, 0, body.t.loc.pos, [params, body], g => {
 			this.prog.decls[g.owner].spelled = spelled
 			g.params(params, t)
 			if (body.kind == "block") {
@@ -3475,17 +3583,20 @@ class Gen {
 	}
 
 	/// Pushes the closure of a function of type t with mods, a decl in this one's named name, or if "" the nth it owns,
-	/// whose code body lowers, at pos.
-	private nested[E](name: string, t: Type, mods: i32, pos: i32,
+	/// whose code body lowers, at pos. nodes are the source subtrees lowered inside it, empty for a
+	/// generated wrapper whose operands are evaluated by its caller.
+	private nested[E](name: string, t: Type, mods: i32, pos: i32, nodes: Node[],
 		body: (g: Gen) => void throws E) throws E | CompileError {
 		const nth = this.prog.decls[this.owner].members.length
 		const d = this.u.l.newDecl(this.u.m, this.owner, if (name == "") `${nth}` else name, decl.Function, mods, t)
 		const g = new Gen(this.u, d, t.base!, this, this.typeParams)
 		g.code.at = pos
-		body(g)
+		// Bind the entire signature and body before any child inherits this environment.
 		this.prog.decls[d].type = this.u.fn(t, null, g)
+		for (const param of this.reflected(nodes)) { g.held(param) }
+		body(g)
 		this.prog.decls[d].held = g.end()
-		this.op(op.Closure, d, this.u.list(this.typeParams, false, this), this.code.list(g.captures))
+		this.op(op.Closure, d, this.u.list(g.typeParams, false, this), this.code.list(g.captures))
 		this.capturedHere.append(g.captures)
 	}
 
@@ -3494,7 +3605,7 @@ class Gen {
 		const result = call.type!
 		const thunk = Type.function([], to)
 		const chain = if (optional(call)) this.open(op.Block, this.ty(thunk.nullable())) else -1
-		this.nested("", thunk, 0, call.t.loc.pos, fiber => {
+		this.nested("", thunk, 0, call.t.loc.pos, [], fiber => {
 			fiber.call(call, chain, this)
 			if (result == Empty) {
 				fiber.op(op.Unreachable)
@@ -3510,7 +3621,7 @@ class Gen {
 			this.cast(this.ty(thunk), this.ty(thunk.nullable()))
 			this.op(op.End)
 			this.orElse(thunk.nullable(), () => {
-				this.nested("", thunk, 0, call.t.loc.pos, fiber => {
+				this.nested("", thunk, 0, call.t.loc.pos, [], fiber => {
 					fiber.nul(to)
 					fiber.op(op.Return)
 				})
@@ -3525,7 +3636,7 @@ class Gen {
 		}
 		const f = this.temp(this.ty(Type.function([], from)))
 		this.op(op.SetLocal, f)
-		this.nested("", Type.function([], to), 0, pos, g => {
+		this.nested("", Type.function([], to), 0, pos, [], g => {
 			g.op(op.Local, g.capture(f))
 			g.op(op.CallRef, 0)
 			if (from == Empty) {
@@ -3654,7 +3765,7 @@ class Gen {
 				// A string, or a value of a wider literal type, becomes the one literal it spells ([Literal types]); to a type
 				// param, if it turns out a string literal type (mono).
 				const spelled = t.kind == "param" || t.each(m => m.kind == "literal" && textual(m))
-				if (a.type!.nonNull().each(textual) && spelled && !a.type!.fits(t)) {
+				if ((a.type!.nonNull().each(textual) && spelled || spells(a.type!, t)) && !a.type!.fits(t)) {
 					this.cast(this.ty(a.type!), this.ty(String))
 					this.callBuiltin("literal", this.exact([t]))
 					// or false if it spells none, on which expr's Cast traps
@@ -3722,11 +3833,11 @@ class Gen {
 				return this.chain(p)
 			case "<", ">", "<=", ">=": return this.chain(p)
 			case "instanceof":
-				if (spells(a.type!, b.type!)) {
+				if (a.type!.kind == "string" && spells(a.type!, b.type!)) {
 					return this.spelled(a, b.type!)
 				}
 				this.expr(a)
-				this.op(op.Is, this.u.ty(b.type!, true, this)) // of a literal by value (Copy.is)
+				this.testType(a.type!, b.type!)
 				this.annotate(b, this.ty(b.type!))
 				return kind.Bool
 			case "??":
@@ -3861,14 +3972,6 @@ class Gen {
 	private text(p: Node): string { return this.u.text(p.t) }
 	private key(t: Tok): string { return this.u.key(t) }
 	private fail(p: Node, msg: string): CompileError { return this.u.fail(p, msg) }
-}
-
-/// t with the local of each Of in it mapped by f.
-function retarget(p: Program, t: i32, f: (l: i32) => i32): i32 {
-	if (!p.reflected(t)) {
-		return t
-	}
-	return if (p.kind(t) == kind.Of) p.type(kind.Of, f(p.a(t)), p.b(t)) else p.map(t, x => retarget(p, x, f))
 }
 
 /// The decl of the top-level declaration name p names, if lowered or linked.

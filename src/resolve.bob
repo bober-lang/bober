@@ -628,7 +628,7 @@ export class Instances {
 			case "args":
 				// A generic named without its args, as a tag is, is no instance.
 				const env = if (named) p.lists[p.b(t)] else []
-				const n = if (env.length > 0) p.decls[d].params.length else 0
+				const n = if (env.length > 0) p.decls[d].arity() else 0
 				return array(env.slice(env.length - n, env.length).map(typeValue))
 			case "params":
 				const ps = if (p.kind(t) == kind.Func) p.items(t) else []
@@ -1190,6 +1190,13 @@ function typeSet(p: Program, t: i32): bool {
 	return p.kind(t) == kind.Named && p.lists[p.decls[p.a(t)].supers].some(b => p.kind(b) == kind.Union)
 }
 
+/// Whether the declared type of an operand is a parameter constrained by a type set.
+function setParameter(p: Program, t: i32): bool {
+	if (p.kind(t) != kind.Param) { return false }
+	const bound = p.decls[p.a(t)].params[p.b(t)].constraint
+	return if (p.kind(bound) == kind.Param) setParameter(p, bound) else typeSet(p, bound)
+}
+
 /// The member name, static or not, class or object type t has, its own or as promoted: whether it is of a type param
 /// mixed in, and its type, -1 if private or generic, which no other member fits; null if none. An object type is made
 /// with its mixins known, so that what one of them hides was hidden by a type param's.
@@ -1584,7 +1591,7 @@ function literals(p: Program, t: i32): bool {
 
 /// A value on the operand stack: its type, its value if known, and the index of the op that pushed it if a later op
 /// may leave that out, folding or fusing it, else -1, and the type it was last cast from, else its own.
-type Slot = { t: i32, v: Known | null, at: i32, from: i32 }
+type Slot = { t: i32, v: Known | null, at: i32, from: i32, callee: bool }
 
 /// Whether a and b are the same constant.
 function constant(a: Slot | null, b: Slot | null): bool {
@@ -1615,8 +1622,8 @@ class Copy {
 	/// The first string each Concat is of (src/sums.bob).
 	private firsts: Firsts = new HashMap[i32, i32]()
 	private stack: Slot[] = []
-	/// Whether a Narrow is before the op.
-	private narrows = false
+	/// The declared source of a Narrow before the op, or -1.
+	private narrowFrom = -1
 	/// The args more than its immediate says that the call after takes, as a spread into a rest param gave them.
 	private spreads = 0
 	/// Per block, its initial stack height, result type, opening op, first branch's result and whether a jump leaves it.
@@ -1651,16 +1658,17 @@ class Copy {
 		const d = source(p, k)
 		this.src = p.decls[d].code()!
 		this.values = this.src.locals.map(_ => null)
-		// Slots other than parameters retain their indices. A reflected local has no run-time value, and a
-		// local whose type varies gets a separate slot per type during unrolling.
+		// Only types still dependent on locals after substitution need a slot per type during unrolling.
+		// A member such as T.elem can already be known here. Parameters and captures of that type must
+		// be read from the slots the caller fills.
 		for (const x of this.src.locals) {
-			const fixed = p.simpleAsserts && (x.mods & decl.Watched) != 0
-				|| holdsType(p, p.subst(x.type, this.env))
-			const varies = !fixed && p.reflected(x.type)
+			const t = p.subst(x.type, this.env)
+			const fixed = p.simpleAsserts && (x.mods & decl.Watched) != 0 || holdsType(p, t)
+			const varies = !fixed && p.reflected(t)
 			this.vary.push(varies)
-			this.dst.local(x.name, if (fixed || varies) kind.None else this.type(x.type), x.mods)
+			this.dst.local(x.name, if (fixed || varies) kind.None else this.type(t), x.mods)
 		}
-		if (p.decls[d].descriptors()) {
+		if (p.descriptors(d)) {
 			const args = p.lists[this.env]
 			const ts = p.items(p.rawType(d))
 			let at = args.length - ts.filter(t => p.holdsType(t)).length
@@ -1901,8 +1909,17 @@ class Copy {
 			case op.Loop, op.Try: this.open(o, kind.None)
 			case op.Default: this.open(o, kind.None, this.local(a))
 			case op.Each:
-				this.pop()
-				this.open(o, kind.None, this.local(a))
+				const array = this.pop().t
+				const l = this.local(a)
+				this.open(o, kind.None, l)
+				// Each loads the element implicitly. Normalize it at the same boundary
+				// as an explicit subscript, before a closure can capture the binding.
+				const t = elem(p, array)
+				if (this.hasWords(t)) {
+					this.plain(op.Local, 0, t, l)
+					this.canonical(t, true)
+					this.plain(op.SetLocal, 1, kind.None, l)
+				}
 			case op.Else, op.Catch, op.Finally:
 				const f = this.frames[this.frames.length - 1]
 				this.forgetFlags(f.at)
@@ -2032,7 +2049,9 @@ class Copy {
 				const r = this.stack[this.stack.length - (if (o == op.Member) 1 else 2)].t
 				const d = ins.instance(a, p.b(r))
 				if (o == op.Member) {
-					this.plain(o, 1, p.rawType(d), d)
+					const t = p.rawType(d)
+					this.plain(o, 1, t, d)
+					if (this.hasWords(t)) { this.canonical(t, true) }
 				} else {
 					if (embedded(p, d)) {
 						this.forStorage(p.rawType(d))
@@ -2059,7 +2078,7 @@ class Copy {
 					this.take()
 					this.field(p.elementName(at))
 				} else {
-					this.plain(o, 2, elem(p, xs.t))
+					this.readElement(xs.t)
 				}
 			case op.SetSubscript: if (this.stack[this.stack.length - 2].v?.op?.op == op.Str) {
 				const v = this.stack.pop()
@@ -2105,11 +2124,13 @@ class Copy {
 				}
 			case op.New: this.make(this.type(a), p.kind(a) == kind.Named)
 			case op.Closure: this.closure(a, ins.env(a, this.types(b)), s.items(s.c(i)))
-			case op.Narrow: this.narrows = true
+			case op.Narrow: this.narrowFrom = a
 			case op.Cast:
-				this.cast(this.type(a), !this.narrows)
-				this.narrows = false
+				this.cast(this.type(a), this.narrowFrom < 0)
+				this.narrowFrom = -1
 			case op.Is: this.is(this.type(a))
+			case op.IsIn: this.isIn(this.type(a), this.types(b))
+			case op.Coverage: this.coverage(this.type(a), this.type(b), this.type(s.c(i)))
 			case op.Check: this.check(this.type(a))
 			case op.Assert, op.Fail: this.plain(o, 1, kind.None, a)
 			case op.Not:
@@ -2291,7 +2312,7 @@ class Copy {
 			this.cast(args[0])
 			return
 		}
-		if (this.p.decls[d].descriptors()) {
+		if (this.p.descriptors(d)) {
 			const ts = this.p.items(this.p.rawType(d))
 			let at = this.stack.length - ts.length
 			for (const t of ts) {
@@ -2319,7 +2340,7 @@ class Copy {
 		}
 		const k = this.ins.instance(d, env)
 		const r = p.b(p.rawType(k))
-		const count = if (p.decls[d].descriptors()) n - p.items(f).filter(t => p.holdsType(t)).length else n
+		const count = if (p.descriptors(d)) n - p.items(f).filter(t => p.holdsType(t)).length else n
 		this.plain(if (spawning) op.Spawn else op.Call, count, if (spawning) p.type(kind.Func, 0, r) else r, k)
 	}
 
@@ -2343,6 +2364,7 @@ class Copy {
 			this.take()
 			const f = this.ins.instance(s[0], p.b(s[1]))
 			this.plain(op.Global, 0, p.rawType(f), f)
+			this.top().callee = true
 		}
 	}
 
@@ -2407,7 +2429,9 @@ class Copy {
 	private callMethod(name: i32, n: i32) throws CompileError {
 		const p = this.p
 		const slot = this.stack[this.stack.length - 1 - n]
-		if (p.kind(slot.t) == kind.Func) {
+		// Only Callee selected a function to call. A function can itself be the receiver
+		// of a generic toString, in which case show must describe it without invoking it.
+		if (slot.callee) {
 			return this.callHeld(n)
 		}
 		const t = slot.v?.t ?? -1
@@ -2458,6 +2482,9 @@ class Copy {
 			this.pop()
 			const t = this.ins.fieldType(r.t, name)
 			this.push(t, null, if (this.p.kind(t) == kind.Func) this.dst.ops.length - 1 else -1)
+			// A wider structural alias can write a new string even when the
+			// receiver here is the concrete class that owns the field.
+			if (this.hasWords(t)) { this.canonical(t, true) }
 			return
 		}
 		const v = this.take()
@@ -2725,6 +2752,13 @@ class Copy {
 		this.plain(op.SetGlobal, 1, kind.None, g)
 	}
 
+	/// An array can be shared with a view whose element type permits arbitrary strings.
+	private readElement(array: i32) throws CompileError {
+		const t = elem(this.p, array)
+		this.plain(op.Subscript, 2, t)
+		if (!kind.isPrimitive(t)) { this.canonical(t, true) }
+	}
+
 	/// Reads what a for over a union reads, the element at the index on top of the stack, below its length, of the array,
 	/// string or tuple below it: of each the union may hold on its own, as one of any of them.
 	private subscript() throws CompileError {
@@ -2747,7 +2781,7 @@ class Copy {
 			this.casts(m)
 			if (j < 0) {
 				this.plain(op.Local, 0, this.dst.locals[i].type, i)
-				this.plain(op.Subscript, 2, elem(p, m))
+				this.readElement(m)
 			} else {
 				this.field(p.elementName(j))
 			}
@@ -2907,6 +2941,14 @@ class Copy {
 		// Another value, as compared to a literal, becomes a string, compared by value; as checks it (lower).
 		// The union builtin/'s literal gives holds only t's and false; null is no string.
 		const p = this.p
+		const source = this.top().t
+		if (this.narrowFrom >= 0 && p.members(source).some(m => arrayElement(p, m) >= 0)
+			&& p.members(this.narrowFrom).some(m => setParameter(p, m))) {
+			this.arrayView(source, t)
+		}
+		if (!sure && p.members(source).some(m => held(p, m) == kind.String) && this.canonical(t)) {
+			return
+		}
 		const known = p.members(this.top().t).every(m => m == kind.Null || m == kind.Bool
 			|| p.kind(m) == kind.Literal && p.a(m) == kind.Bool || p.members(t).includes(m))
 		const to = if (spelled && !known && !this.literal(this.top())) kind.String else t
@@ -2918,6 +2960,77 @@ class Copy {
 			this.casts(to)
 			this.top().from = from
 		}
+	}
+
+	/// A type-set member can admit arrays of literals by their base. Select the actual
+	/// array tag before taking the shared view. An ordinary union cast still checks the
+	/// requested tag, even if a different member would share its representation.
+	private arrayView(from: i32, to: i32) throws CompileError {
+		const p = this.p
+		const ms = p.members(from)
+		const ts = p.members(to)
+		const view = (m: i32) => p.erased(held(p, m))
+		const views = ms.filter(m => arrayElement(p, m) >= 0 && !ts.includes(m) && !ts.includes(held(p, m))
+			&& ts.includes(view(m)))
+		if (views.length == 0) { return }
+		if (ms.length == 1) { return this.casts(view(ms[0])) }
+		const l = this.dst.local(0, from)
+		this.plain(op.SetLocal, 1, kind.None, l)
+		for (const m of views) {
+			this.plain(op.Local, 0, from, l)
+			this.isHeld(m)
+			this.pop()
+			this.emit(op.If, to)
+			this.plain(op.Local, 0, from, l)
+			this.casts(m)
+			this.casts(view(m))
+			this.casts(to)
+			this.pop()
+			this.emit(op.Else)
+		}
+		this.plain(op.Local, 0, from, l)
+		this.casts(to)
+		for (const _ of views) { this.emit(op.End) }
+	}
+
+	private hasWords(t: i32): bool {
+		const p = this.p
+		return !kind.isPrimitive(t) && p.members(t).some(m => p.kind(m) == kind.Literal && p.a(m) == kind.String)
+			&& !p.members(t).includes(kind.String)
+	}
+
+	/// A narrowed string must be the program's one value of the literal it spells. Only after
+	/// substitution do we know whether t restricts strings at all, and what other tags it allows.
+	private canonical(t: i32, read = false): bool throws CompileError {
+		const p = this.p
+		const ms = p.members(t)
+		if (ms.includes(kind.String)) { return false }
+		const ls = ms.filter(m => p.kind(m) == kind.Literal && p.a(m) == kind.String)
+		if (ls.length == 0) { return false }
+		const strings = p.union(ls)
+		let saved = -1
+		if (ls.length != ms.length) {
+			this.casts(t)
+			saved = this.dst.local(0, t)
+			this.plain(op.SetLocal, 1, kind.None, saved)
+			this.plain(op.Local, 0, t, saved)
+			this.isHeld(kind.String)
+			this.pop()
+			this.emit(op.If, t)
+			this.plain(op.Local, 0, t, saved)
+		}
+		this.casts(kind.String)
+		this.call(p.lang(if (read) "spelling" else "literal"), p.list([strings]))
+		this.casts(strings) // remove literal's false before widening to a type that may itself include false
+		this.casts(t)
+		if (saved >= 0) {
+			this.pop()
+			this.emit(op.Else)
+			this.emit(op.Local, saved)
+			this.emit(op.End)
+			this.push(t)
+		}
+		return true
 	}
 
 	/// Of the n values on top of the stack, converts the elements of those spread into an array t that it holds as others,
@@ -2961,12 +3074,96 @@ class Copy {
 		}
 	}
 
+	/// Which listed tag holds m without conversion. Exact tags take precedence over
+	/// distinct bases and the shared representation of arrays of literals.
+	private setMember(m: i32, set: i32): i32 {
+		const p = this.p
+		const ms = p.members(set)
+		if (ms.includes(m)) { return m }
+		const base = held(p, m)
+		if (ms.includes(base)) { return base }
+		if (p.kind(base) == kind.Array) {
+			const view = p.erased(base)
+			if (ms.includes(view)) { return view }
+		}
+		return -1
+	}
+
+	/// Admission by element type is broader than tag coverage. Fixed arrays,
+	/// widened elements and rest tuples need not have the listed layout.
+	private coverage(source: i32, set: i32, tested: i32) throws CompileError {
+		const p = this.p
+		for (const m of p.members(source)) {
+			if (!p.members(tested).includes(m) && (arrayElement(p, m) >= 0 || p.kind(m) == kind.Tuple)
+				&& this.setMember(m, set) < 0) {
+				throw this.ins.error(`cannot narrow \`${showType(p, m)}\` as a member of \`${showType(p, set)}\``)
+			}
+		}
+	}
+
+	/// Only the constraint admitting a tag can supply a base view of it. A sibling
+	/// alternative in the operand's union is not part of that constraint.
+	private isIn(t: i32, pairs: i32[]) throws CompileError {
+		const p = this.p
+		const ts = p.members(t)
+		const extra: i32[] = []
+		const strings: i32[] = []
+		for (const m of p.members(this.top().t)) {
+			if (ts.includes(m)) { continue }
+			let tag = -1
+			for (let i = 0; i < pairs.length; i += 2) {
+				if (!p.members(pairs[i]).includes(m)) { continue }
+				const member = this.setMember(m, pairs[i + 1])
+				if (member >= 0) { tag = member }
+				if (tag == m) { break }
+			}
+			if (ts.includes(tag)) { extra.push(m) }
+			else if (tag == kind.String && m != tag) { strings.push(m) }
+		}
+		const target = if (extra.length == 0) t else p.union([...ts, ...extra])
+		const words = ts.filter(m => p.kind(m) == kind.Literal && p.a(m) == kind.String)
+		if (strings.length == 0 || words.length == 0) { return this.is(target, false) }
+		if (p.kind(this.top().t) == kind.Alias) {
+			this.casts(kind.String)
+			return this.is(p.union(words))
+		}
+
+		// An alias admitted as string can also match a literal by spelling. Test
+		// its own tag first, so unrelated tags never enter the string comparison.
+		const v = this.top().t
+		const l = this.dst.local(0, v)
+		this.plain(op.SetLocal, 1, kind.None, l)
+		this.plain(op.Local, 0, v, l)
+		this.isHeld(p.union(strings))
+		this.pop()
+		this.emit(op.If, kind.Bool)
+		this.plain(op.Local, 0, v, l)
+		this.casts(kind.String)
+		this.is(p.union(words))
+		this.pop()
+		this.emit(op.Else)
+		this.plain(op.Local, 0, v, l)
+		this.is(target, false)
+		this.pop()
+		this.emit(op.End)
+		this.push(kind.Bool)
+	}
+
 	/// Whether the value on top of the stack is a t: as a literal is held as its base, by its value. Mono tells it of an
 	/// object by the values of its fields of literal types (Mono.told).
-	private is(t: i32) throws CompileError {
+	private is(t: i32, standalone = true) throws CompileError {
 		const p = this.p
 		const v = this.top().t
+		// A parameter may specialize to a standalone distinct string. Match the spelling
+		// test of a direct read (Gen.spelled), retaining separate tags inside a union.
 		const ms = p.members(t)
+		if (standalone && p.kind(v) == kind.Alias && held(p, v) == kind.String && !ms.includes(v)) {
+			const words = ms.filter(m => p.kind(m) == kind.Literal && p.a(m) == kind.String)
+			if (words.length > 0) {
+				this.casts(kind.String)
+				return this.is(p.union(words))
+			}
+		}
 		if (p.kind(t) == kind.Literal && (literals(p, v) || p.members(v).includes(t) || p.a(t) == v)) {
 			this.known(this.ins.valueOf(t))
 			this.eq(op.Eq, true)
@@ -2984,7 +3181,9 @@ class Copy {
 			this.pop()
 			this.emit(op.If, kind.Bool)
 			this.plain(op.Local, 0, v, l)
-			this.casts(t)
+			// The tag establishes only the base. Assuming the literal here would compare a string
+			// by identity before its spelling has been checked.
+			this.casts(p.a(t))
 			this.is(t)
 			this.pop()
 			this.emit(op.Else)
@@ -3363,7 +3562,7 @@ class Copy {
 		return this.dst.add(o, a, b, c)
 	}
 
-	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at, from: t }) }
+	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at, from: t, callee: false }) }
 
 	/// Pushes a known value: a Type as Type, a constant by its op, kept unless a fold takes it, a record or array as t.
 	private known(v: Known, t: i32 = kind.None) throws CompileError {

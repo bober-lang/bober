@@ -26,7 +26,7 @@ import * as dts from "./dts"
 import { CompileError } from "./error"
 import { Kind, Loc, SyntaxError, Tok } from "./lex"
 import { Bound, Lift, bound, hash, searched, source } from "./lift"
-import { Node, Parser, Ref, Shape, Syntax, prec } from "./parse"
+import { Coverage, Node, Parser, Ref, Shape, Syntax, prec } from "./parse"
 import { builtin, builtinModules, builtinPath, preludeModules, root, runtime } from "./root"
 import { treeOf } from "./cache"
 import { graph } from "./graph"
@@ -1248,18 +1248,18 @@ class Linked {
 		const x = this.p.decls[d]
 		const ids: i32[] = []
 		for (const i of 0 ... x.params.length - 1) {
-			if (x.params[i].name == 0) { break } // hidden descriptor arguments
+			if (x.params[i].name == 0) { continue } // descriptor arguments and captured types
 			ids.push(this.p.type(kind.Param, d, i))
 		}
 		if (ids.length > 0 && !this.types.has(ids[0])) {
 			for (const i of 0 ... ids.length - 1) {
 				const t = if (i < made.length) made[i] else new Type("param")
-				names.set(t, this.p.strings[x.params[i].name])
+				names.set(t, this.p.strings[x.params[this.p.b(ids[i])].name])
 				this.types.set(ids[i], t)
 				this.lift.params.set(t.id, ids[i])
 			}
 			for (const i of 0 ... ids.length - 1) {
-				const tp = x.params[i]
+				const tp = x.params[this.p.b(ids[i])]
 				const t = this.types.get(ids[i])!
 				t.base = if (tp.exactConstraint == 0) null else this.type(tp.exactConstraint)
 				t.fallback = if (tp.exactFallback == 0) null else this.type(tp.exactFallback)
@@ -1408,6 +1408,10 @@ export class Binding implements Ref {
 	type: Type | null
 	/// What a condition, jump or assignment narrowed it to ([Narrowing]).
 	narrowed: Type | null = null
+	/// Parameters whose type-set coverage the current narrowing relies on.
+	coverage: Coverage[] | null = null
+	/// Tests already performed on this value, until it may have changed.
+	tagFacts: TagFacts | null = null
 	mutable: bool
 	isType: bool
 	decl: Decl | null = null
@@ -1493,11 +1497,40 @@ export class Binding implements Ref {
 class Narrowing {
 	b: Binding
 	type: Type | null
+	coverage: Coverage[] | null
+	tagFacts: TagFacts | null
 
-	constructor(b: Binding, t: Type | null) {
+	/// Refinements test the same value. An explicit snapshot must also retain
+	/// tag facts for a const copy whose type is still its declared type.
+	constructor(b: Binding, t: Type | null, coverage: Coverage[] | null = null,
+		tags: TagFacts | null = if (t == null) null else b.tagFacts) {
+		this.tagFacts = tags
+		this.coverage = coverage
 		this.b = b
 		this.type = t
 	}
+}
+
+/// A positive test proves membership in a parameter's listed tags. Negative
+/// tests exclude particular tags even when the remaining type has no name.
+type TagFacts = { listed: Type | null, excluded: Type }
+
+/// A join keeps only facts known on every path reaching it.
+function commonTags(a: TagFacts | null, b: TagFacts | null): TagFacts | null {
+	if (a == null || b == null) { return null }
+	if (a == b) { return a }
+	const listed = if (a.listed == b.listed) a.listed else null
+	const xs = b.excluded.alternatives()
+	const excluded = Type.union(a.excluded.alternatives().filter(x => xs.includes(x)))
+	return if (listed == null && excluded == Empty) null else ({ listed, excluded })
+}
+
+/// Both paths of a join must justify the resulting narrowing. Keep the tests
+/// separate: a tag excluded on just one path can still reach the other.
+function joinCoverage(a: Coverage[] | null, b: Coverage[] | null): Coverage[] | null {
+	if (a == null || a == b) { return b }
+	if (b == null) { return a }
+	return [...a, ...b.filter(x => !a!.includes(x))]
 }
 
 /// What holds where ns or ms does: the bindings both narrow, to the union of what the last of each narrows them to, a
@@ -1505,11 +1538,14 @@ class Narrowing {
 function either(ns: Narrowing[], ms: Narrowing[]): Narrowing[] {
 	const out: Narrowing[] = []
 	for (const n of ns) {
-		const a = lastOf(ns, n.b)
-		const b = lastOf(ms, n.b)
+		const left = lastOf(ns, n.b)
+		const right = lastOf(ms, n.b)
+		const a = left?.type
+		const b = right?.type
 		const t = if (a == null || b == null) null else if (n.b.isType) anyOf(n.b.type!, [a, b]) else Type.union([a, b])
 		if (t != null) {
-			out.push(new Narrowing(n.b, t))
+			const required = joinCoverage(left!.coverage, right!.coverage)
+			out.push(new Narrowing(n.b, t, required, commonTags(left!.tagFacts, right!.tagFacts)))
 		}
 	}
 	return out
@@ -1528,15 +1564,13 @@ function anyOf(p: Type, ts: Type[]): Type | null {
 	return Type.derived(p, "", typeSet(bs))
 }
 
-/// What the last of ns narrowing b narrows it to, null where that is to none or there is none.
-function lastOf(ns: Narrowing[], b: Binding): Type | null {
-	let t: Type | null = null
+/// The last fact established for b on a path.
+function lastOf(ns: Narrowing[], b: Binding): Narrowing | null {
+	let last: Narrowing | null = null
 	for (const n of ns) {
-		if (n.b == b) {
-			t = n.type
-		}
+		if (n.b == b) { last = n }
 	}
-	return t
+	return last
 }
 
 /// What a condition narrows where true, and where false.
@@ -2664,6 +2698,8 @@ class Checker {
 			this.bind(pattern, t, n.t.kind == "let")
 		}
 		if (init != null && b != null && n.t.kind == "const" && this.locals.level > 0) {
+			// A const copy with no conversion has exactly the same runtime tag.
+			if (t == init.type) { b.tagFacts = this.place(unparen(init))?.tagFacts }
 			b.static = this.isStatic(init)
 			b.reflectedSource = b.static && reflectedSource(init)
 			b.kindOf = this.kindOf(init)
@@ -3944,7 +3980,7 @@ class Checker {
 
 	/// What the bindings narrowed or assigned since mark are narrowed to now.
 	private since(mark: i32): Narrowing[] {
-		return this.undo.slice(mark, this.undo.length).map(u => new Narrowing(u.b, u.b.narrowed))
+		return this.undo.slice(mark, this.undo.length).map(u => new Narrowing(u.b, u.b.narrowed, u.b.coverage, u.b.tagFacts))
 	}
 
 	/// Narrows each binding in some of the ends of the flows that join here to what it may be at any of them.
@@ -3962,12 +3998,18 @@ class Checker {
 					continue
 				}
 				const ts: Type[] = []
+				let required: Coverage[] | null = null
+				let tags = n.tagFacts
 				for (const other of ends) {
 					const m = other.find(o => o.b == n.b)
 					ts.push((if (m == null) n.b.narrowed else m.type) ?? d)
+					required = joinCoverage(required, if (m == null) n.b.coverage else m.coverage)
+					tags = commonTags(tags, if (m == null) n.b.tagFacts else m.tagFacts)
 				}
 				const u = Type.union(ts)
-				ns.push(new Narrowing(n.b, if (Type.union([u, d]) == u) null else u)) // none where it may be any of its type
+				// The declared type can still have a proof shared by all paths.
+				const t = if (Type.union([u, d]) != u) u else if (tags != null) d else null
+				ns.push(new Narrowing(n.b, t, required, tags))
 			}
 		}
 		this.narrow(ns)
@@ -4205,7 +4247,11 @@ class Checker {
 				this.narrow(more)
 			}
 			if (b != null && types.length > 0 && types.length == labels.length) {
-				narrow([new Narrowing(b, Type.union(types))])
+				const yes = Type.union(types)
+				const listed = needsCoverage(yes) && labels.every(l => l.type != null
+					&& listsTag(yes, standsFor(l.type) ?? l.type!))
+				const tags = if (listed) ({ listed: yes, excluded: b.tagFacts?.excluded ?? Empty }) else b.tagFacts
+				narrow([new Narrowing(b, yes, null, tags)])
 			}
 			const kt = if (k == null || labels.length == 0) null else this.byKind(k.type!, labels)
 			if (kt != null) {
@@ -4232,8 +4278,17 @@ class Checker {
 			this.restore(mark)
 		}
 		const whole = if (all || subject == null) null else opened(subject!)
+		if (whole != null && whole.alternatives().every(m => covered(m, named))) {
+			all = true
+			const required = subject!.alternatives().filter(m => needsCoverage(m) && b?.tagFacts?.listed != m
+				&& !named.some(t => t.alternatives().includes(m)))
+			if (required.length > 0) {
+				const tests = Type.union([b?.tagFacts?.excluded ?? Empty, ...named])
+				n.coverage = required.map(m => ({ parameter: m, tested: tests }))
+			}
+		}
 		return {
-			all: all || whole != null && whole.alternatives().every(m => covered(m, named)),
+			all: all,
 			left: if (whole == null || isTruth(s)) [] else leftOut(whole, named),
 		}
 	}
@@ -4707,7 +4762,7 @@ class Checker {
 		for (const b of this.places(target, t)) {
 			const d = b.type!
 			const narrows = target.kind != "array" && (d.kind == "union" || d.kind == "object" || d.kind == "interface")
-			this.narrow([new Narrowing(b, if (narrows) narrowed else null)])
+			this.narrow([new Narrowing(b, if (narrows) narrowed else null, null, null)])
 		}
 	}
 
@@ -5269,7 +5324,7 @@ class Checker {
 		}
 		p.ref = b
 		const t = this.typeOf(b, n)
-		return if (b.isType) valueType(t) ?? meta(t) else this.place(p)?.narrowed ?? t
+		return if (b.isType) valueType(t) ?? meta(t) else this.readType(p, this.place(p), t)
 	}
 
 	/// The binding of a name, or of the export of a namespace import's exports, recording a top-level one as a
@@ -5560,8 +5615,8 @@ class Checker {
 	/// types that share no value. `x` narrows to the members that are, and to `T` where a value of another may be
 	/// ([Narrowing]). A type that is no union is its only member, a type set's parameter has the members of its set, and
 	/// where it is not a `T` narrows to the one member left, if one is, and another parameter is tested as the object
-	/// type or interface it extends. `x instanceof T`, `x` a `string` and `T` string literal types, is true if `x`
-	/// spells one of them, and `x` narrows to `T`.
+	/// type or interface it extends. Where `x` is a `string` or a union containing `string`, a string it holds also
+	/// matches any string literal type in `T` that it spells. Other members of `T` match by the usual rules.
 	///
 	/// ```
 	/// let x: i32 = 1 + 2 * 3           // 7
@@ -5820,7 +5875,7 @@ class Checker {
 			const l = this.expr(x, null)
 			const t = this.typeExpr(p.parts![1])
 			const b = this.place(x)
-			if (!spells(l, t) && !this.narrows(l, t)) {
+			if (!this.narrows(l, t)) {
 				throw this.error(p.t.loc, `\`${show(l)}\` is never \`${show(t)}\``)
 			}
 			if (b == null) {
@@ -5830,7 +5885,21 @@ class Checker {
 			const rest = opened(l).alternatives().filter(m => !isA(m, t))
 			const no = if (rest.length == 1 && !isSet(rest[0])) rest[0]
 				else Type.union(l.alternatives().filter(m => !isA(m, t)))
-			return new Facts([new Narrowing(b, tested(l, t))], [new Narrowing(b, no)])
+			// A failed tag test proves the complement only when all tags of the
+			// eliminated parameters are represented by their declared alternatives.
+			const params = l.alternatives().filter(needsCoverage)
+			const yes = tested(l, t)
+			if (params.length == 0) {
+				return new Facts([new Narrowing(b, yes)], [new Narrowing(b, no)])
+			}
+			const listed = b.tagFacts?.listed
+			const excluded = b.tagFacts?.excluded ?? Empty
+			const tests = Type.union([excluded, t])
+			const required = params.filter(m => !no.alternatives().includes(m)
+				&& !tests.alternatives().includes(m) && listed != m)
+			const proof = if (required.length == 0) null else required.map(m => ({ parameter: m, tested: tests }))
+			const positive = if (listsTag(yes, t)) ({ listed: yes, excluded }) else b.tagFacts
+			return new Facts([new Narrowing(b, yes, null, positive)], [new Narrowing(b, no, proof, { listed, excluded: tests })])
 		}
 		const t = this.expr(p, Bool)
 		if (t.kind != "bool") {
@@ -5892,10 +5961,15 @@ class Checker {
 
 	/// Whether a value of type l, a type set's param any type in it, may be a t ([Binary operators]).
 	private narrows(l: Type, t: Type): bool {
+		// Opening a type set loses the parameter's own identity in a target such as T | U.
+		if (t.alternatives().some(x => spells(l, x))
+			|| l.alternatives().some(m => m.kind == "param" && t.alternatives().includes(m))) {
+			return true
+		}
 		if (membersOf(t)?.alternatives().some(m => m.fits(l)) ?? false) {
 			return true
 		}
-		for (const m of opened(l).alternatives()) {
+		for (const m of testMembers(l).alternatives()) {
 			if (isA(m, t) || mayHold(m, t)) {
 				return true
 			}
@@ -5980,9 +6054,18 @@ class Checker {
 		return mark
 	}
 
+	private readType(p: Node, b: Binding | null, declared: Type): Type {
+		p.coverage = b?.coverage
+		return b?.narrowed ?? declared
+	}
+
 	private narrow(ns: Narrowing[]) {
 		for (const n of ns) {
-			this.undo.push(new Narrowing(n.b, n.b.narrowed))
+			this.undo.push(new Narrowing(n.b, n.b.narrowed, n.b.coverage, n.b.tagFacts))
+			n.b.tagFacts = n.tagFacts
+			// A new fact replaces the old one. In particular a write must not
+			// inherit a proof needed only to read the previous value.
+			n.b.coverage = if (n.type == null) null else n.coverage
 			n.b.narrowed = n.type
 		}
 	}
@@ -5990,6 +6073,8 @@ class Checker {
 	private restore(mark: i32) {
 		while (this.undo.length > mark) {
 			const n = this.undo.pop()
+			n.b.coverage = n.coverage
+			n.b.tagFacts = n.tagFacts
 			n.b.narrowed = n.type
 		}
 	}
@@ -6117,7 +6202,7 @@ class Checker {
 			this.wrote(a.parts![0], a.parts![1].t.loc, this.text(a.parts![1].t))
 		}
 		const b = if (n.kind == "member" && !assigned) this.place(n, t) else null
-		n.type = if (b == null) t else b.narrowed ?? t
+		n.type = this.readType(n, b, t)
 		if (!assigned) {
 			this.checkStatic(n)
 		}
@@ -6190,7 +6275,7 @@ class Checker {
 		const t = this.typeOf(b, name)
 		n.parts![1].type = t
 		n.parts![1].ref = b
-		n.type = if (b.isType) meta(t, b.params) else if (assigned) t else this.place(n, t)?.narrowed ?? t
+		n.type = if (b.isType) meta(t, b.params) else if (assigned) t else this.readType(n, this.place(n, t), t)
 		return n.type!
 	}
 
@@ -8753,9 +8838,37 @@ function isSet(t: Type): bool { return setOf(t) != null }
 /// The type set that holds ts.
 function typeSet(ts: Type[]): Type { return Type.interface(Type.union(ts)) }
 
+/// Follow dependent constraints without erasing a type set to its union. Its
+/// admission rules also cover distinct arguments and element constraints.
+function parameterBound(t: Type): Type | null {
+	if (t.kind != "param" || readonlyOf(t) != null) { return null }
+	const b = t.base
+	return if (b?.kind == "param") parameterBound(b!) else b
+}
+
 /// t, or the union of the type set constraining param t.
 function opened(t: Type): Type {
-	return if (t.kind == "param" && t.base != null && isSet(t.base)) t.base!.base! else t
+	const b = parameterBound(t)
+	return if (b != null && isSet(b)) b.base! else t
+}
+
+/// Expand constraints in a tested union as well as on a bare parameter. Keep explicit
+/// alternatives so a distinct tag mentioned in the source remains distinguishable.
+export function testMembers(t: Type): Type {
+	return if (t.kind == "union") Type.union(t.alternatives().map(opened)) else opened(t)
+}
+
+/// Element constraints admit tags outside the listed union, including fixed
+/// arrays and tuples of arbitrary arity. Their complement depends on the type argument.
+function needsCoverage(m: Type): bool {
+	const set = opened(m)
+	return set != m && set.alternatives().some(x => x.kind == "array" || x.kind == "tuple" && x.rest || x.kind == "param")
+}
+
+/// A positive match against the listed tags already establishes coverage on that path.
+function listsTag(m: Type, target: Type): bool {
+	const set = opened(m)
+	return set != m && target.alternatives().every(x => set.alternatives().includes(x))
 }
 
 /// Whether a value whose tag's type is m is an instance of t ([Binary operators]): m fits it, and a number, constant,
@@ -8765,7 +8878,8 @@ function isA(m: Type, t: Type): bool {
 		return m.fits(t, true)
 	}
 	if (m.kind == "param") {
-		return m.each(x => isA(x, t))
+		// T is itself an alternative of T | U even if it has no constraint to inspect.
+		return t.alternatives().includes(m) || m.each(x => isA(x, t))
 	}
 	const b = bases(m)
 	return !b.isNumber() && b.kind != "function" && b.kind != "async"
@@ -8809,7 +8923,119 @@ function tested(l: Type, t: Type): Type {
 	const yes = ms.filter(m => isA(m, t))
 	const others = ms.filter(m => !yes.includes(m))
 	return if (yes.length == 0) t
-		else Type.union([...yes, ...t.alternatives().filter(x => others.some(m => mayHold(m, x) || x.kind == "literal" && x.fits(m)))])
+		else Type.union([...yes, ...t.alternatives().filter(x => others.some(m => possibleMatch(m, x)))])
+}
+
+/// Whether source member m can contribute target member x after specialization. Check membership
+/// in a type set before expanding it, since it can admit distinct types of its members too.
+function possibleMatch(m: Type, x: Type): bool {
+	if (mayHold(m, x) || x.kind == "literal" && x.fits(m)) { return true }
+	if (m.kind == "param" || x.kind == "param") {
+		const a = m.underlying()
+		const b = x.underlying()
+		if (a == null || b == null || m.kind == "param" && x.fits(parameterBound(m)!)
+			|| x.kind == "param" && m.fits(parameterBound(x)!)) {
+			return true
+		}
+		// A constraint may itself contain its parameter. Keep that possibility without
+		// expanding the same bound again.
+		return a.alternatives().some(s => b.alternatives().some(t => s.kind == "param" || t.kind == "param"
+			|| isA(s, t) || possibleMatch(s, t)))
+	}
+	if (!containsParam(m) && !containsParam(x)) { return false }
+	if (structural(m) || structural(x)) {
+		// Substitution may change a field's type, but cannot supply a missing
+		// field of a class unless a mixin can contribute it.
+		const supplies = (c: Type, shape: Type) => fields(c).some(f => f.mixin)
+			|| fields(shape).every(f => f.constrains(shape) || c.member(f.name) != null)
+		return if (m.kind == "class") supplies(m, x) else if (x.kind == "class") supplies(x, m)
+			else structural(m) && structural(x)
+	}
+	return mayCoincide(m, x)
+}
+
+function containsParam(t: Type): bool { return t.kind == "param" || t.parts().some(containsParam) }
+
+/// A parameter's bound can itself depend on another argument. In that case a
+/// failed fit before substitution cannot rule out a common specialization.
+function maySpecialize(p: Type, other: Type): bool {
+	const constraint = parameterBound(p)
+	if (constraint == null) { return true }
+	const bound = constraint.underlying()!
+	if (other.kind != "param" && !containsParam(other) && !containsParam(bound)) { return other.fits(constraint) }
+	const right = other.underlying()
+	if (right == null) { return true }
+	return bound.alternatives().some(a => right.alternatives().some(b =>
+		other.kind == "param" && a.fits(parameterBound(other)!) || b.fits(constraint) || commonShape(a, b)))
+}
+
+/// Necessary conditions for two bounds to admit a common argument. Descend
+/// through array elements without reopening recursive parameter bounds.
+function commonShape(a: Type, b: Type): bool {
+	if (a == b || a.kind == "param" || b.kind == "param" || isSet(a) || isSet(b)) { return true }
+	if (a.kind == "union" || b.kind == "union") {
+		return a.alternatives().some(x => b.alternatives().some(y => commonShape(x, y)))
+	}
+	if (a.kind == "literal" || b.kind == "literal") { return commonShape(bases(a), bases(b)) }
+	if (structural(a) || structural(b)) {
+		return (structural(a) || a.kind == "class") && (structural(b) || b.kind == "class")
+	}
+	if (a.kind == "class" && b.kind == "class") {
+		if ((a.generic ?? a) != (b.generic ?? b)) { return false }
+		const xs = a.params ?? noTypes
+		const ys = b.params ?? noTypes
+		for (const i of 0 ... xs.length - 1) {
+			if (!containsParam(xs[i]) && !containsParam(ys[i])) {
+				if (!xs[i].same(ys[i])) { return false }
+			} else if (!commonShape(xs[i], ys[i])) { return false }
+		}
+		return true
+	}
+	const element = (t: Type) => if (t.kind == "array") t.params![0] else if (t.kind == "fixed") t.base else null
+	const x = element(a)
+	const y = element(b)
+	if (x != null && y != null) {
+		if (a.kind == "fixed" && b.kind == "fixed" && a.n >= 0 && b.n >= 0 && a.n != b.n) { return false }
+		return commonShape(x, y)
+	}
+	return a.kind == b.kind
+}
+
+/// Whether two type arguments might become identical. Descend through invariant
+/// arguments, keeping recursive bounds open. A union can collapse on substitution.
+function mayCoincide(a: Type, b: Type): bool {
+	if (a.same(b)) { return true }
+	const left = containsParam(a)
+	const right = containsParam(b)
+	if (!left && !right) { return false }
+	if (a.kind == "param") { return maySpecialize(a, b) }
+	if (b.kind == "param") { return maySpecialize(b, a) }
+	if (a.kind == "union" || b.kind == "union") {
+		const xs = a.alternatives()
+		const ys = b.alternatives()
+		return xs.every(x => ys.some(y => mayCoincide(x, y))) && ys.every(y => xs.some(x => mayCoincide(x, y)))
+	}
+	if (a.kind != b.kind) { return false }
+	if ((a.kind == "class" || a.kind == "interface") && (a.generic ?? a) != (b.generic ?? b)) { return false }
+	if (a.kind == "fixed") {
+		return (a.n < 0 || b.n < 0 || a.n == b.n) && mayCoincide(a.base!, b.base!)
+	}
+	if (a.kind == "function") {
+		if (a.n != b.n || a.rest != b.rest || a.types?.length != b.types?.length) { return false }
+		if (a.base == null || b.base == null || a.infers || b.infers) { return true }
+		for (const i of 0 ... (a.types?.length ?? 0) - 1) {
+			if (!mayCoincide(a.types![i], b.types![i])) { return false }
+		}
+		return mayCoincide(a.base!, b.base!)
+	}
+	if (a.kind != "array" && a.kind != "class" && a.kind != "interface" && a.kind != "tuple") { return true }
+	const xs = a.parts()
+	const ys = b.parts()
+	if (xs.length != ys.length) { return false }
+	for (const i of 0 ... xs.length - 1) {
+		if (!mayCoincide(xs[i], ys[i])) { return false }
+	}
+	return true
 }
 
 /// Whether a value of m, an object type or interface, or a param that extends one, may be a t: one of t fits it, or is

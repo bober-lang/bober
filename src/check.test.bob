@@ -484,15 +484,27 @@ test "null is checked and narrowed" {
 		== ""
 }
 
+test "only a string member admits a test against arbitrary string literals" {
+	const check = (t: string) => errors(`type K = "a" | "b"\nfunction f(s: ${t}): K { return if (s instanceof K) s else "a" }`)
+	assert check("string | i32 | null") == ""
+	assert check("string | \"a\" | bool") == ""
+	assert indexOf(check("i32 | null"), "is never") >= 0
+	assert indexOf(check("\"c\" | bool"), "is never") >= 0
+}
+
 test "instanceof narrows unions" {
 	assert errors("function f(v: i32 | string): i32 { return if (v instanceof string) v.length else v }") == ""
 	assert errors("function f(v: i32 | string): bool { return v instanceof bool }") == "45: `i32 | string` is never `bool`"
 	assert errors("let a = 1\nconst b = a instanceof a") == "33: `a` is not a type"
 	assert errors("type K = \"a\" | \"b\"\nfunction f(s: string): K { return if (s instanceof K) s else \"a\" }") == ""
-	assert errors("function f(s: string): bool { return s instanceof \"a\" | i32 }")
-		== "39: `string` is never `i32 | \"a\"`"
-	assert errors("type K = \"a\" | \"b\"\nfunction f(s: string): i32 { return switch (s) { case K: 1; default: 0 } }")
-		== "73: `string` is never `\"a\" | \"b\"`"
+	assert errors("function f(s: string): bool { return s instanceof \"a\" | i32 }") == ""
+	assert errors("function f(s: string): bool { return s instanceof bool | i32 }")
+		== "39: `string` is never `bool | i32`"
+	assert indexOf(errors("function f(s: string | null) { const x = s as (\"a\" | i32) }"), "cannot cast") >= 0
+	const byCase = (t: string) => errors(`type K = "a" | "b"
+function f(s: ${t}): K { return switch (s) { case K: s; default: "a" } }`)
+	assert byCase("string") == "" && byCase("string | i32") == ""
+	assert indexOf(byCase("i32 | bool"), "is never") >= 0
 	const set = "interface S extends string | bool {}\nfunction f[T extends S](v: T): bool { return v instanceof "
 	assert errors(set + "string }") == ""
 	assert errors(set + "i32 }") == "84: `T` is never `i32`"
@@ -3912,4 +3924,96 @@ export function h() { take(o.a); take(new D("").g); new D(1).g(); twice() }`
 	const out = lowered(src, files, new HashMap[string, string]())
 	assert lowered(src, [], bundled(["lib.bob"], files)) == out
 	assert split(out, "is not caught here").length == 8
+}
+
+test "a test against a union containing a type parameter retains that parameter" {
+	const check = (result: string) => errors(`type W = "S" | "M"
+function f[T](x: string | T | W): ${result} {
+	if (x instanceof (T | W)) { return x }
+	return "S"
+}`)
+	assert check("T | W") == ""
+	assert check("W") != ""
+}
+
+test "a type test cannot lose matches hidden behind a parameter on either side" {
+	const head = `type W = "S" | "M"
+function f[T, U](x: T | U, fallback: T): `
+	const tail = " { return if (x instanceof (T | W)) x else fallback }"
+	assert errors(head + "T | W" + tail) == ""
+	assert indexOf(errors(head + "T" + tail), "expected T") >= 0
+	assert indexOf(errors(`type W = "S" | "M"
+function f[T](x: string | i32 | W): W { return if (x instanceof (T | W)) x else "S" }`), "expected") >= 0
+}
+
+test "instanceof accounts for distinct members of type sets and nested type parameters" {
+	const check = (params: string, input: string, extra: string, result: string) => errors(`type W = "S" | "M"
+type D @Distinct = string
+interface A extends string | i32 {}
+class Box[V] { value: V | null }
+function f[T, ${params}](x: T | ${input}): ${result} {
+	if (x instanceof (T | ${extra} | W)) { return x }
+	return "S"
+}`)
+	for (const [params, input, extra] of [["U extends A", "U", "D"], ["U", "U[]", "string[]"],
+		["U", "Box[U[]]", "Box[string[]]"]]) {
+		assert indexOf(check(params, input, extra, "T | W"), "expected") >= 0
+		assert check(params, input, extra, "T | W | " + extra) == ""
+	}
+	assert check("U extends i32", "U[]", "string[]", "T | W") == ""
+	assert check("U extends i32", "Box[U[]]", "Box[string[]]", "T | W") == ""
+	assert indexOf(errors(`interface Set[X] extends X | i32 {}
+function f[T extends Set[T]](x: T | "S"): "S" {
+	if (x instanceof ("S" | "B")) { return x }
+	return "S"
+}`), "expected") >= 0
+}
+
+test "instanceof keeps a disjoint constraint out of the true branch and in the false branch" {
+	const check = (bound: string, result: string) => errors(`type W = "S" | "M"
+class Item { x = 1 }
+function f[T extends ${bound}](x: T | "S"): ${result} {
+	if (x instanceof W) { const only: "S" = x; return only }
+	return x
+}`)
+	for (const bound of ["i32", "Item"]) {
+		assert check(bound, "T | \"S\"") == ""
+		assert indexOf(check(bound, "\"S\""), "expected") >= 0
+	}
+}
+
+test "invariant tests distinguish disjoint bounds and retain dependent specializations" {
+	const check = (params: string, a: string, b: string) => errors(`interface Ints extends i32 | i64 {}
+interface Texts extends string | bool {}
+interface Options[V] extends V | i32 {}
+class Box[V] { value: V | null }
+function f[${params}](x: bool | ${a}): bool { return if (x instanceof (bool | ${b})) x else false }`)
+	for (const [a, b] of [["T[]", "U[]"], ["Box[T[]]", "Box[U[]]"], ["T[2]", "U[3]"],
+		["(x: T) => string", "(x: U) => i32"]]) {
+		assert check("T extends Ints, U extends Texts", a, b) == ""
+	}
+	assert check("T extends i32", "Box[T]", "{ missing: bool }") == ""
+	assert check("T extends string[], U extends i32[]", "Box[T]", "Box[U]") == ""
+	assert check("T extends Box[string], U extends Box[i32]", "T[]", "U[]") == ""
+	assert check("T extends Box[Box[string]], U extends Box[Box[i32]]", "Box[T[]]", "Box[U[]]") == ""
+	const chain = "T extends string[], U extends T, V extends U"
+	assert indexOf(check(chain, "V[]", "string[][]"), "expected bool") >= 0
+	assert indexOf(check(chain, "string[][]", "V[]"), "expected bool") >= 0
+	assert indexOf(errors(`function f[T extends string[], U extends T](x: T | U[], fallback: T): T {
+	return if (x instanceof (T | string[][])) x else fallback
+}`), "expected T") >= 0
+	assert errors(`class A { a: i32 = 0 }
+class B { b: i32 = 0 }
+class Box[X] { x: X | null }
+function disjoint[T extends A, U extends B](x: bool | Box[T]): bool {
+	return if (x instanceof (bool | Box[U])) x else false
+}`) == ""
+	assert check("T extends i32", "T[2]", "string[2]") == ""
+	for (const [bound, a, b] of [["T[]", "U[]", "string[][]"], ["T[]", "Box[U]", "Box[string[]]"],
+		["Options[T]", "Box[U]", "Box[string]"], ["Box[T]", "U[]", "Box[string][]"]]) {
+		assert indexOf(check("T, U extends " + bound, a, b), "expected bool") >= 0
+		assert indexOf(check("T, U extends " + bound, b, a), "expected bool") >= 0
+	}
+	assert errors(`interface Set[X] extends X | i32 {}
+function f[T extends Set[T]](x: T | "S"): bool { return x instanceof (i32 | "S") }`) == ""
 }

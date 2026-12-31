@@ -618,3 +618,690 @@ test "code that no path reaches for a type is not compiled for it" {
 	assert afterLoop("abcd", 1) == 4 && afterLoop(1, 1) == 11
 	assert afterEach("abcd", 1) == 16 && afterEach(1, 1) == 1
 }
+
+class Cell {
+	n: i32
+
+	constructor(n: i32) { this.n = n }
+}
+
+function copyTree[T](v: T): T {
+	if (typeInfo[T].kind == "array") {
+		return v.map(x => copyTree(x))
+	}
+	return v
+}
+
+function elementReaders[T](v: T): string[] {
+	if (typeInfo[T].kind == "array") {
+		const fs = v.map((x, i, all) => () => () => `${i}:${x}/${all[i]}`)
+		return fs.map(f => f()())
+	}
+	return []
+}
+
+function containsText[T](v: T, wanted: string): bool {
+	switch (typeInfo[T].kind) {
+		case "array": return v.some(x => containsText(x, wanted))
+		default: return `${v}` == wanted
+	}
+}
+
+test "reflected element types survive recursive calls, arrays of closures and captures" {
+	const a = new Cell(7)
+	const b = new Cell(8)
+	const rows = [[[a], [b, a]], [[b]]]
+	const copied = copyTree(rows)
+	copied[0][1][0].n = 9
+	assert b.n == 9 && copied[1][0][0].n == 9 && copied[0][0][0].n == 7
+	const ns = [[[7, 8]], [[-4], [11]]]
+	assert copyTree(ns) == ns
+	assert containsText(ns, "-4") && !containsText(ns, "0")
+	assert elementReaders([7, 8]) == ["0:7/7", "1:8/8"]
+	assert elementReaders(["x", "abc"]) == ["0:x/x", "1:abc/abc"]
+}
+
+function fieldReaders[T](record: T): (() => string)[] {
+	const readers: (() => string)[] = []
+	for (const f of typeInfo[T].fields) {
+		if (f.type.kind == "array") {
+			const xs = record[f.name]
+			readers.push(...xs.map((x, i, all) => {
+				const text = `${i}:${copyTree(x)}/${all[i]}`
+				return () => text
+			}))
+		}
+	}
+	return readers
+}
+
+test "each reflected field supplies its own array callback signature" {
+	const record = { numbers: [7, 8], skip: 9, names: ["a", "b"], rows: [[1, 2]] }
+	const readers = fieldReaders(record)
+	assert readers.map(f => f()) == ["0:7/7", "1:8/8", "0:a/a", "1:b/b", "0:[1, 2]/[1, 2]"]
+}
+
+type Word = "S" | "0123456789abcde" | "0123456789abcdef" | "0123456789abcdeg" | "0123456789abcdef!"
+type Input = string | i32 | null
+interface ScalarInput extends Input {}
+interface Inputs extends Input[] | i32 {}
+type OtherText @Distinct = string
+
+function wordCode(w: Word): i32 {
+	if (w == "0123456789abcdef") { return 16 }
+	return switch (w) {
+		case "S": 1
+		case "0123456789abcde": 15
+		case "0123456789abcdeg": 26
+		case "0123456789abcdef!": 17
+		default: -1
+	}
+}
+
+function genericWord[T extends ScalarInput](x: T): i32 {
+	return if (x instanceof Word) wordCode(x) else 0
+}
+
+function alsoWord[T extends ScalarInput](x: T): bool { return x instanceof (T | Word) }
+
+function containsWord[T extends Inputs](xs: T, code: i32): bool {
+	if (typeInfo[T].kind == "array") {
+		return xs.some(x => x instanceof Word && wordCode(x) == code)
+	}
+	return false
+}
+
+function throughField(o: { row: { value: string | Word } }): i32 {
+	return if (o.row.value instanceof Word) wordCode(o.row.value) else 0
+}
+
+function throughCallback(input: Input): i32 {
+	const x = input
+	if (x instanceof Word) {
+		const f = () => () => wordCode(x)
+		return f()()
+	}
+	return if (x instanceof string) 0 else if (x == null) -2 else x
+}
+
+function asWordOrNull(x: Input): Word | null {
+	return if (x instanceof Word | null) x else null
+}
+
+test "strings narrowed through unions keep their literal values in fields, closures and switch" {
+	const text = (suffix: string) => ["01234567", "89abcde", suffix].join("")
+	const inputs: Input[] = [null, 42, "S", text(""), text("f"), text("g"), text("f!"), text("h")]
+	assert copyTree([inputs])[0].map(throughCallback) == [-2, 42, 1, 15, 16, 26, 17, 0]
+	assert containsWord(inputs, 16) && !containsWord(inputs, 42) && !containsWord(1, 16)
+	const w = text("f")
+	assert throughField({ row: { value: w } }) == 16 && throughField({ row: { value: text("h") } }) == 0
+	const value: string | Word = w
+	assert value instanceof Word && wordCode(value) == 16
+	const cast: Input = w
+	assert wordCode(cast as Word) == 16
+	assert wordCode(asWordOrNull(w)!) == 16 && asWordOrNull(null) == null
+	assert asWordOrNull(3) == null && asWordOrNull(text("h")) == null
+	assert genericWord(w) == 16 && genericWord(1) == 0 && genericWord[Input](w) == 16
+	const matches = (x: string | OtherText | null) => x instanceof Word
+	assert matches(w) && !matches(w as OtherText) && !matches(null)
+	assert cast == "0123456789abcdef" && wordCode(cast) == 16
+	let calls = 0
+	const next = (): Input => {
+		calls++
+		return if (calls == 1) w else 1
+	}
+	assert next() instanceof Word && !(next() instanceof Word) && calls == 2
+}
+
+function keepWord[T](x: string | T | Word): T | Word {
+	return if (x instanceof (T | Word)) x else "S"
+}
+
+function asType[T](x: string | T): T { return x as T }
+
+function testedType[T](x: string | T): T | null {
+	return if (x instanceof T) x else null
+}
+
+function readWord(x: { text: string }): i32 {
+	return if (x instanceof { text: Word }) wordCode(x.text) else 0
+}
+
+function fromCase(x: string): i32 {
+	switch (x) {
+		case "0123456789abcdef": return wordCode(x)
+		case "S", "0123456789abcdeg": return wordCode(x)
+		default: return 0
+	}
+}
+
+test "literal narrowing uses the specialized target across casts, callbacks and structural views" {
+	const s = ["01234567", "89abcdef"].join("")
+	const other = s + "?"
+	assert keepWord[string](other) == other && keepWord[i32](other) == "S"
+	assert keepWord[i32](23) == 23
+	assert wordCode(asType[Word](s)) == 16 && wordCode(testedType[Word](s)!) == 16
+	assert wordCode(testedType["0123456789abcdef"](s)!) == 16
+	assert testedType[Word | false](false) == false && testedType[Word | false](other) == null
+	const xs = [s, other, "S", ["0123456789abcde", "g"].join("")]
+	assert xs.map(fromCase) == [16, 0, 1, 26]
+	assert xs.map(x => readWord({ text: x })) == [16, 0, 1, 26]
+	assert xs.map(x => if (x == "0123456789abcdef" || x == "S") wordCode(x) else 0) == [16, 0, 1, 0]
+	assert xs.some(x => x == "0123456789abcdef" && wordCode(x) == 16)
+}
+
+function nestedFieldNames[T](): string[] {
+	const out: string[] = []
+	for (const f of typeInfo[T].fields) {
+		type F = f.type
+		class Prefix[U] {
+			name(): string { return `${typeInfo[U].name}/${typeInfo[F].name}` }
+		}
+		const build = () => {
+			const prefix = () => new Prefix[i32]().name()
+			class Label {
+				n = 7
+				name(): string { return `${this.n}:${typeInfo[F].name}` }
+			}
+			const names = [1].map(_ => [2].map(_ => typeInfo[F].name)[0])
+			return `${prefix()}:${new Label().name()}/${names[0]}`
+		}
+		out.push(build())
+	}
+	return out
+}
+
+test "nested callbacks and local classes share the reflected types used in their bodies" {
+	assert nestedFieldNames[{ a: i32[], b: string[] }]() == ["i32/i32[]:7:i32[]/i32[]", "i32/string[]:7:string[]/string[]"]
+}
+
+function fromOverlap[T](x: string | T): i32 {
+	return if (x instanceof Word) wordCode(x) else 0
+}
+
+function castOverlap[T](x: string | T | null): Word | null { return x as (Word | null) }
+
+function fromOptional[T extends ScalarInput](x: T | null): i32 {
+	return if (x instanceof Word) wordCode(x) else 0
+}
+
+function fromOther[T](x: string | i32 | Word): T | Word {
+	return if (x instanceof (T | Word)) x else "S"
+}
+
+function readAfterWrite(o: { text: string }, value: string): string {
+	const view = o as { text: Word }
+	o.text = value
+	return view.text
+}
+
+test "matching a literal preserves overlapping type arguments, distinct strings and structural aliases" {
+	const s = ["01234567", "89abcdef"].join("")
+	const distinct = (x: OtherText) => if (x instanceof Word) wordCode(x) else 0
+	assert distinct(s as OtherText) == 16 && distinct("other" as OtherText) == 0
+	assert genericWord[OtherText](s as OtherText) == 16 && genericWord[OtherText]("other" as OtherText) == 0
+	assert genericWord[string | OtherText](s as OtherText) == 16 && genericWord[string | OtherText](s) == 16
+	assert alsoWord[i32](42) && alsoWord[OtherText]("other" as OtherText)
+	assert fromOverlap[Word | null](s) == 16 && fromOverlap[Word | i32](42) == 0
+	assert wordCode(castOverlap[Word | i32](s)!) == 16 && castOverlap[Word | i32](null) == null
+	assert fromOptional[string | i32](s) == 16 && fromOptional[i32](42) == 0 && fromOptional[string](null) == 0
+	assert fromOther[string](s + "x") == s + "x" && fromOther[i32](42) == 42
+	assert readAfterWrite({ text: s }, "other") == "other"
+}
+
+type ClassInfo = { name: string, value: string, valid: bool }
+
+function reflectedClasses[T, S](): ClassInfo[] {
+	const out: ClassInfo[] = []
+	for (const f of typeInfo[T].fields) {
+		type F = f.type
+		const build = () => {
+			for (const h of typeInfo[S].fields) {
+				type H = h.type
+				class Pair[U] {
+					name(): string {
+						const read = () => `${typeInfo[F].name}/${typeInfo[H].name}/${typeInfo[U].name}`
+						return read()
+					}
+				}
+				class Plain { name(): string { return typeInfo[H].name } }
+				out.push({
+					name: typeInfo[Pair[bool]].name + typeInfo[Plain].name,
+					value: new Pair[bool]().name() + ":" + new Plain().name(),
+					valid: typeInfo[Pair[bool]].args.length == 1
+						&& typeInfo[Pair[bool]].args[0] == bool
+						&& typeInfo[Pair[bool]].base == Pair
+						&& typeInfo[Plain].args.length == 0
+						&& typeInfo[Plain].base == Plain
+				})
+			}
+		}
+		build()
+	}
+	return out
+}
+
+test "local classes expose only their declared parameters across nested reflected loops" {
+	const rows = reflectedClasses[{ a: i32, b: string }, { c: f64, d: u8 }]()
+	assert rows.every(r => r.valid && r.name == rows[0].name)
+	assert rows.map(r => r.value) == ["i32/f64/bool:f64", "i32/u8/bool:u8", "string/f64/bool:f64", "string/u8/bool:u8"]
+}
+
+class FieldTag[T] {}
+
+function capturedInstances[T](present: bool): string[] {
+	const out: string[] = []
+	for (const f of typeInfo[T].fields) {
+		type F = f.type
+		class Reader {
+			value: i32 @FieldTag[F] = 7
+
+			label[U](n: U): string { return `${typeInfo[F].name}/${typeInfo[U].name}:${this.value}:${n}` }
+		}
+		const a = if (present) new Reader() else null
+		if (a == null) {
+			const missing = () => {
+				const before = () => "missing"
+				return if (a == null) before() else "unexpected"
+			}
+			out.push(missing())
+			continue
+		}
+		const bound = a.label[i32]
+		const readers = [1, 2].map(n => () => bound(n + a.value))
+		a.value++
+		out.push(...readers.map(read => read()))
+	}
+	return out
+}
+
+test "captured local instances and bound methods share their reflected type arguments" {
+	assert capturedInstances[{ a: string, b: i32[] }](true)
+		== ["string/i32:8:9", "string/i32:8:10", "i32[]/i32:8:9", "i32[]/i32:8:10"]
+	assert capturedInstances[{ a: string, b: i32[] }](false) == ["missing", "missing"]
+}
+
+type OneWord = "0123456789abcdef"
+
+function aliasedField(o: { text: string }, value: string): string {
+	const view = o as { text: OneWord }
+	o.text = value
+	const current = view.text
+	return current
+}
+
+function aliasedElement(words: OneWord[], value: string): string {
+	const wider = words as string[]
+	wider[0] = value
+	const current = words[0]
+	return current
+}
+
+test "a local preserves the current string when a wider alias has changed a literal field or element" {
+	const text = ["01234567", "89abcdef"].join("")
+	const changed = text + "!"
+	assert aliasedField({ text: text }, changed) == changed
+	assert aliasedElement(["0123456789abcdef"], changed) == changed
+}
+
+type Counted @Distinct = i32
+type Counts @Distinct = i32[]
+interface TextOrCount extends string | i32 {}
+interface ExplicitText extends string | OtherText | i32 {}
+interface ListOrCount extends i32[] | i32 {}
+
+function countValue[T extends TextOrCount](x: T): i32 {
+	if (x instanceof string) { return x.length }
+	return x
+}
+
+function countCases[T extends TextOrCount](x: T): i32 {
+	switch (x) {
+		case i32: return x + 1
+		case string: return x.length
+	}
+}
+
+function textTag[T extends ExplicitText](x: T): i32 {
+	if (x instanceof string) { return 1 }
+	if (x instanceof OtherText) { return 2 }
+	return 3
+}
+
+function listCount[T extends ListOrCount](x: T): i32 {
+	if (x instanceof i32[]) { return x.map(n => n + 1)[0] }
+	return x
+}
+
+test "type-set tests use the member admitting each distinct argument and preserve explicit tags" {
+	const text = "other" as OtherText
+	const n = 7 as Counted
+	assert countValue(text) == 5 && countValue(n) == 7
+	assert countCases(text) == 5 && countCases(n) == 8
+	const xs: (OtherText | Counted | string)[] = [text, n, "abc"]
+	assert xs.map(x => [x].map(y => countValue(y) + countCases(y))[0]) == [10, 15, 6]
+	assert textTag(text) == 2 && textTag("other") == 1
+	assert textTag[string | OtherText](text) == 2 && textTag[string | OtherText]("other") == 1
+	assert listCount([6] as Counts) == 7 && listCount[Counts | Counted](n) == 7
+}
+
+function renderValue[T](value: T): string { return `${value}` }
+
+test "generic string conversion describes function values without invoking them" {
+	let calls = 0
+	const fs = [() => { calls++; return 7 }]
+	const labels = [() => { calls++; return "called" }]
+	const add = (n: i32) => n + 1
+	assert renderValue(fs[0]) == "function" && renderValue(add) == "function"
+	assert renderValue(labels[0]) == "function" && renderValue([labels]) == "[[function]]"
+	assert calls == 0
+	assert fs[0]() == 7
+	assert calls == 1
+}
+
+function optionalCount[T extends TextOrCount](x: T | null): null {
+	if (x instanceof (string | i32)) { return null }
+	return x
+}
+
+function mixedWord[T extends TextOrCount](x: T): i32 {
+	if (x instanceof (Word | i32)) {
+		return if (x instanceof i32) x else wordCode(x)
+	}
+	return 0
+}
+
+function wordCase[T extends TextOrCount](x: T): i32 {
+	switch (x) {
+		case OneWord: return wordCode(x)
+		case string: return 1
+		default: return 0
+	}
+}
+
+type WordList @Distinct = Word[]
+interface WordListOrNumber extends Word[] | i32 {}
+interface WordsOrNumber extends string[] | i32 {}
+
+function listLength[T extends WordListOrNumber](x: T): i32 {
+	if (x instanceof Word[]) { return x.length }
+	return x
+}
+
+function wordCount[T extends WordsOrNumber](x: T): i32 {
+	if (x instanceof string[]) { return x.length }
+	return x
+}
+
+function rereadWord(a: OneWord[], value: string): i32[] {
+	const wider = a as string[]
+	wider[0] = value
+	const read = () => wordCode(a[0])
+	return [read(), ...a.map(x => wordCode(x))]
+}
+
+test "nested set tests, switch type labels and aliased literal elements agree on dynamic strings" {
+	const text = ["01234567", "89abcdef"].join("")
+	const other = text as OtherText
+	assert optionalCount[OtherText](other) == null && optionalCount[Counted](null) == null
+	assert mixedWord(other) == 16 && mixedWord("miss" as OtherText) == 0 && mixedWord(7 as Counted) == 7
+	assert wordCase(other) == 16 && wordCase(text) == 16 && wordCase("miss" as OtherText) == 1
+	const list = ["S"] as WordList
+	assert listLength(list) == 1 && copyTree(list)[0] == "S"
+	assert wordCount[OneWord[]](["0123456789abcdef"]) == 1
+	assert wordCount[Word[]](["S", "0123456789abcdef"]) == 2
+	assert wordCount[Word[] | i32](42) == 42 && wordCount[Word[] | i32](["S"]) == 1
+	assert rereadWord(["0123456789abcdef"], text) == [16, 16]
+}
+
+class SelfTag[T] {}
+class SelfInfo[U] {
+	value: i32 @SelfTag[U] = 4
+	argument(): string { return typeInfo[SelfInfo[U]].fields[0].tags[0].args[0].name }
+}
+
+function selfNames[T](): string[] {
+	const names: string[] = []
+	for (const f of typeInfo[T].fields) {
+		type F = f.type
+		class Local[U] {
+			value: i32 @SelfTag[F] = 7
+			name(): string {
+				const self = typeInfo[Local[U]]
+				type Alias = Local[U]
+				assert typeInfo[Alias] == self && typeInfo[Alias].args.length == 1
+				assert self == typeof this && self.args.length == 1 && self.base == Local
+				return self.fields[0].tags[0].args[0].name + "/" + self.args[0].name
+			}
+		}
+		names.push(new Local[bool]().name())
+	}
+	return names
+}
+
+test "applying a class to its own type parameters reflects the instance and its captured tags" {
+	assert new SelfInfo[bool]().argument() == "bool" && typeInfo[SelfInfo].args.length == 0
+	assert selfNames[{ a: i32, b: string }]() == ["i32/bool", "string/bool"]
+}
+
+interface MixedLists extends (string | i32)[] | i32[] | i32 | null {}
+
+function overlapCount[T extends WordsOrNumber](x: T | string[]): i32 {
+	return if (x instanceof string[]) x.length else 0
+}
+
+function optionalWords[T extends WordsOrNumber](x: T | null): string[] | null {
+	return if (x instanceof (string[] | null)) x else null
+}
+
+function mixedListCount[T extends MixedLists](x: T): i32 {
+	return if (x instanceof ((string | i32)[] | null)) x?.length ?? -1 else 0
+}
+
+function integerList[T extends MixedLists](x: T): bool { return x instanceof i32[] }
+
+function chainedWord[T extends TextOrCount](x: T | null): i32 {
+	if (x != null && x instanceof string && x instanceof Word) {
+		return wordCode(x)
+	}
+	return -1
+}
+
+test "array views select compatible members on either side of a type test" {
+	const words: Word[] = ["S", "0123456789abcdef"]
+	assert overlapCount[Word[]](words) == 2 && overlapCount[WordList](words as WordList) == 2
+	assert optionalWords[Word[] | i32](words)?.length == 2 && optionalWords[Word[] | i32](42) == null
+	assert optionalWords[Word[] | i32](null) == null
+	assert mixedListCount[(Word | i32)[] | i32](["S", 3]) == 2
+	assert !integerList[string[]](["ok"]) && integerList[i32[]]([7])
+	const text = ["01234567", "89abcdef"].join("") as OtherText
+	assert chainedWord[OtherText | i32](text) == 16 && chainedWord[OtherText | i32](42) == -1
+}
+
+interface WideLists extends i64[] | i32 {}
+function isWide[T extends WideLists](x: T | i64[]): bool { return x instanceof i64[] }
+function isTextList[T extends WordsOrNumber](x: T | string[]): bool { return x instanceof string[] }
+
+test "testing an explicit array tag does not convert other arrays admitted by their elements" {
+	const fixed: string[2] = ["a", "b"]
+	const texts: string[] = ["c"]
+	const narrow: i32[] = [1, 2]
+	const wide: i64[] = [3]
+	assert !isTextList[string[2]](fixed) && isTextList[string[2]](texts)
+	assert !isWide[i32[]](narrow) && isWide[i32[]](wide)
+}
+
+class WordBox {
+	text: Word = "S"
+
+	read(): i32 {
+		const f = () => wordCode(this.text)
+		return f()
+	}
+}
+
+function writeText(view: { text: string }, value: string) { view.text = value }
+
+function testSpelling[T extends TextOrCount](x: T | string): bool[] {
+	return [x instanceof string, x instanceof OneWord, x instanceof string && x instanceof OneWord]
+}
+
+function explicitSpelling[T extends ExplicitText](x: T): bool {
+	return x instanceof OneWord
+}
+
+test "class and structural reads agree after wider writes and constrained aliases match by spelling" {
+	const box = new WordBox()
+	const text = ["01234567", "89abcdef"].join("")
+	writeText(box, text)
+	assert box.text == "0123456789abcdef" && box.read() == 16
+	assert [box].map(x => wordCode(x.text)) == [16]
+	const xs: (OtherText | i32)[] = [text as OtherText, "miss" as OtherText, 7]
+	assert xs.map(x => mixedWord(x)) == [16, 0, 7]
+	assert xs.map(x => wordCase(x)) == [16, 1, 0]
+	assert testSpelling[OtherText](text as OtherText) == [true, true, true]
+	assert testSpelling[OtherText]("miss" as OtherText) == [true, false, false]
+	assert !explicitSpelling[OtherText](text as OtherText)
+	assert !explicitSpelling[OtherText | string](text as OtherText) && explicitSpelling[OtherText | string](text)
+}
+
+function wideCount[T extends WideLists](x: T): i32 {
+	if (x instanceof (i64[] | i32)) { return if (x instanceof i32) x else x.length }
+	return -1
+}
+
+type WideTag = i64[] | i32
+
+function nestedCase[T extends WideLists](x: T): i32 {
+	return switch (x) {
+		case WideTag: if (x instanceof i32) x else x.length
+		default: -1
+	}
+}
+
+function wideCase[T extends WideLists](x: T): i32 {
+	return switch (x) { case i64[]: x.length; case i32: x; default: -1 }
+}
+
+function replaceList[T extends WordsOrNumber](x: T | null): null {
+	if (x instanceof (string[] | i32)) { return null }
+	x = null
+	return x
+}
+
+function bothWidths[T extends WideLists](x: T): i32 {
+	if (x instanceof (i64[] | i32[])) { return x.length }
+	return x
+}
+
+function bothLayouts[T extends WordsOrNumber](x: T): i32 {
+	if (x instanceof (string[] | string[2])) { return x.length }
+	return x
+}
+
+function exactList[T extends WideLists](x: T | i32[]): bool { return x instanceof i32[] }
+
+test "positive tag checks and default cases leave incompatible array layouts alone" {
+	const narrow: i32[] = [1, 2]
+	const fixed: i64[2] = [3, 4]
+	const xs: (i32[] | i32)[] = [narrow, 42]
+	assert xs.map(x => wideCount(x)) == [-1, 42]
+	assert xs.map(x => nestedCase(x)) == [-1, 42]
+	assert xs.map(x => bothWidths(x)) == [2, 42]
+	const texts: string[2] = ["a", "b"]
+	assert replaceList[string[2] | i32](texts) == null
+	assert bothLayouts[string[2] | i32](texts) == 2 && bothLayouts[string[2] | i32](7) == 7
+	assert !exactList[Counts](narrow as Counts) && exactList[Counts](narrow)
+	assert wideCase[i64[2] | i32](fixed) == -1 && wideCase[i64[2] | i32](42) == 42
+}
+
+class AliasInfo[T] {
+	check(): bool {
+		type Alias[X] = AliasInfo[X]
+		assert typeInfo[Alias[T]] == typeof this
+		return true
+	}
+}
+
+function arrayKind[T](): bool { return typeInfo[T].kind == "array" }
+
+test "assertion diagnostics skip local alias parameters inside type expressions" {
+	type Arr[X] = X[]
+	assert typeInfo[Arr[i32]].kind == "array"
+	assert arrayKind[Arr[i32]]() && new AliasInfo[Arr[string]]().check()
+	const xs: i32[] | string = [1]
+	assert xs instanceof Arr[i32]
+	assert [true].map(x => new AliasInfo[Arr[bool]]().check())[0]
+}
+
+interface IntegerLists extends i32[] | i32 {}
+type IntegerTag = i32[] | i32
+
+function mergedList[T extends IntegerLists](v: T, first: bool): i32 {
+	if (!(v instanceof IntegerTag)) { return -1 }
+	const x = v
+	if (first) {
+		if (x instanceof i32) { return x }
+	}
+	const read = () => switch (x) { case i32[]: x.length; case i32: x }
+	return [0].map(_ => read())[0]
+}
+
+function excludedList[T extends IntegerLists](x: T | i32[2], first: bool): i32 {
+	if (first) {
+		if (x instanceof i32[2]) { return -2 }
+	} else if (x instanceof i32[2]) { return -3 }
+	const y = x
+	if (y instanceof i32[]) { return y.length }
+	return y
+}
+
+function excludedEither[T extends WideLists](x: T | i32[]): i32 {
+	if (x instanceof i32[] || x instanceof i64[]) { return x.length }
+	return x
+}
+
+function inheritedWords[T extends WordsOrNumber, U extends T, V extends U](x: V): i32 {
+	if (x instanceof string[]) { return x.map(s => s.length)[0] }
+	return x
+}
+
+test "guards survive joins, const copies and nested callbacks with dependent type sets" {
+	const fixed: i32[2] = [3, 5]
+	type Arg = i32[2] | i32 | i32[]
+	const values: Arg[] = [fixed, 7, [1, 2, 3]]
+	for (const first of [true, false]) {
+		assert values.map(x => mergedList(x, first)) == [-1, 7, 3]
+		assert values.map(x => excludedList[Arg](x, first)) == [if (first) -2 else -3, 7, 3]
+	}
+	assert excludedEither[i32[] | i32]([1, 2]) == 2 && excludedEither[i32[] | i32](42) == 42
+	type Words = Word[] | i32
+	assert inheritedWords[Words, Words, Words](["0123456789abcdef"]) == 16
+	assert inheritedWords[Words, Words, Words](42) == 42
+}
+
+type WordOrCount = OneWord | i32
+
+function mixedSpelling(s: string | null): i32 {
+	if (s instanceof WordOrCount) {
+		return if (s instanceof i32) s else wordCode(s)
+	}
+	return 0
+}
+
+function mixedLabel(s: string | null): bool {
+	return switch (s) { case WordOrCount: true; default: false }
+}
+
+test "mixed spelling tests and all array removal paths agree after wider writes" {
+	const text = ["01234567", "89abcdef"].join("")
+	const inputs: (string | null)[] = [text, "miss", null]
+	assert inputs.map(mixedSpelling) == [16, 0, 0] && inputs.map(mixedLabel) == [true, false, false]
+	assert [text, "miss"].map(s => s instanceof WordOrCount) == [true, false]
+	const words: OneWord[] = ["0123456789abcdef", "0123456789abcdef", "0123456789abcdef"]
+	const alias = words as string[]
+	for (const i of 0 ... 2) { alias[i] = text }
+	const take = words.pop
+	assert [wordCode(words[0]), wordCode(take()), wordCode(words.remove(0)), wordCode(words.pop())] == [16, 16, 16, 16]
+	assert words.length == 0
+}
