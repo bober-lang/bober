@@ -114,7 +114,7 @@ cc at.c -o at "$at" -Wl,-rpath,"$(dirname "$at")"
 ./at
 cp at.bob at@2.bob # whose name those of the run time in its static library end in
 "$bober" build -release -archive $libc -o at.a at@2.bob 2> first || { cat first; exit 1; }
-nm at.a > symbols 2> /dev/null
+nm at.a 2> /dev/null | awk 'NF > 1' > symbols # not the members' names, which have an @ on macOS
 grep -q "bober_init" symbols && ! grep @ symbols && echo "no version"
 "$bober" build -shared one.bob 2>&1 | head -1
 "$bober" build -release -shared -archive one.bob 2>&1 | head -1
