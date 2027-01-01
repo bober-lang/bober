@@ -88,9 +88,10 @@ export function spelledType(p: Program, m: i32): i32 {
 }
 
 /// A Field ([Reflection]).
-function record(name: i32, t: i32, ro: bool, doc: i32, tags: Known, owner: i32, memberKind: Known): Known {
+function record(name: i32, t: i32, ro: bool, doc: i32, tags: Known, owner: i32, memberKind: Known,
+	params: Known = array([])): Known {
 	return array([new Known(new Op(op.Str, name)), typeValue(t), truth(ro), new Known(new Op(op.Str, doc)), tags,
-		typeValue(owner), memberKind], ["name", "type", "readonly", "doc", "tags", "owner", "kind"])
+		typeValue(owner), memberKind, params], ["name", "type", "readonly", "doc", "tags", "owner", "kind", "params"])
 }
 
 /// An instance's code once copied, and what writing it out needs.
@@ -620,9 +621,17 @@ export class Instances {
 		switch (name) {
 			case "kind": return this.str(kindName(p, t))
 			case "name": return this.str(showType(p, t))
+			case "constructor":
+				if (this.nominal(t) == decl.Class) {
+					this.took(d)
+					const ctor = this.members(t, "methods").find(m => p.strings[m.items![0].op!.a] == "constructor")
+					if (ctor != null) { return ctor }
+				}
+				return new Known(new Op(op.Null))
 			case "fields": return array(this.members(t, name, t, true))
 			case "declaredFields": return array(this.members(t, "fields"))
-			case "statics", "methods": return array(this.members(t, name))
+			case "methods": return array(this.members(t, name).filter(m => p.strings[m.items![0].op!.a] != "constructor"))
+			case "statics": return array(this.members(t, name))
 			case "doc": return new Known(new Op(op.Str, if (named) p.decls[d].doc else 0))
 			case "tags": return if (named || p.kind(t) == kind.Alias) this.tags(p.a(t), p.b(t)) else array([])
 			case "args":
@@ -653,6 +662,27 @@ export class Instances {
 				return if (v.op?.op == op.Int && v.op!.a != kind.U64) new Known(new Op(op.Int, kind.I64, v.op!.b)) else v
 		}
 		throw this.error(`\`Type\` has no member \`${name}\``)
+	}
+
+	/// Declared parameters of a named function or method. The signature supplies their exact types
+	/// and the declaration supplies names and tags, which are independent of function type identity.
+	private parameters(d: i32, env: i32, sig: i32): Known {
+		const p = this.p
+		if (p.decls[d].kind != decl.Function) { return array([]) }
+		const names = p.paramNames(d)
+		const tags = p.lists[p.decls[d].paramTags]
+		const ts = p.items(sig)
+		const ps: Known[] = []
+		for (const i of 0 ... ts.length - 1) {
+			const optional = p.kind(ts[i]) == kind.Optional
+			const rest = p.kind(ts[i]) == kind.Rest
+			const param = if (optional || rest) p.a(ts[i]) else ts[i]
+			const own = if (tags.length == 0) [] else p.items(tags[i]).map(a => typeValue(p.subst(a, env)))
+			ps.push(array([new Known(new Op(op.Str, names.at(i) ?? 0)), new Known(new Op(op.Str, p.elementName(i))),
+				typeValue(param), truth(optional), truth(rest), array(own)],
+				["name", "index", "type", "optional", "rest", "tags"]))
+		}
+		return array(ps)
 	}
 
 	/// The Field of t's member name, as its fields or methods list it, or as those of the class that t has it from by
@@ -723,9 +753,8 @@ export class Instances {
 				for (const m of p.rawMembersOf(d)) {
 					const x = p.decls[m]
 					const static = (x.mods & decl.Static) != 0
-					const method = (x.mods & decl.Private) == 0
-						&& p.strings[x.name] != "constructor"
-						&& (dispatched(p, m) || ifc && x.kind == decl.Function && x.params.length == 0)
+					const method = x.kind == decl.Function && (x.mods & decl.Private) == 0
+						&& x.params.length == 0 && (ifc || x.coded() || x.body != 0)
 					if (ifc && embedded(p, m)) {
 						fs.push(...this.members(p.subst(p.rawType(m), env), which, of).filter(inherited))
 					} else if (promote && mixin(p, m)) {
@@ -745,9 +774,9 @@ export class Instances {
 						if (r == null) {
 							const readonly = x.kind != decl.Var || (x.mods & decl.Readonly) != 0
 							// Guards on the signature must distinguish a literal parameter from its base.
-							const sig = spelledType(p, m)
-							const tags = this.tags(m, env)
-							r = this.keep(key, record(x.name, p.subst(sig, env), readonly, x.doc, tags, of, memberKind))
+							const sig = p.subst(spelledType(p, m), env)
+							r = this.keep(key, record(x.name, sig, readonly, x.doc, this.tags(m, env), of, memberKind,
+								this.parameters(m, env, sig)))
 							r.declaring = t
 							r.member = m
 						}
@@ -788,7 +817,7 @@ export class Instances {
 		if (found != null) { return found }
 		const sig = p.subst(reflectedSignature(p, x.exact), env)
 		const f = record(x.name, sig, true, x.doc, this.tags(d, env), if (owner < 0) sig else owner,
-			this.str(if (owner < 0) "function" else "static"))
+			this.str(if (owner < 0) "function" else "static"), this.parameters(d, env, sig))
 		f.member = d
 		f.declaring = p.type(kind.Tuple, env)
 		return this.keep(key, f)
@@ -927,18 +956,6 @@ export function redacts(p: Program, t: i32): bool throws CompileError {
 		}
 	}
 	return false
-}
-
-/// Whether method d is dispatched: a class's, with a body and no type params of its own, but its constructor.
-function dispatched(p: Program, d: i32): bool {
-	const x = p.decls[d]
-	const c = p.classOf(d)
-	return c >= 0
-		&& p.decls[c].kind == decl.Class
-		&& x.kind == decl.Function
-		&& (x.coded() || x.body != 0) // its code dropped once written out
-		&& x.params.length == 0
-		&& p.strings[x.name] != "constructor"
 }
 
 /// How a type fits another (fits): as a value of it is held, once converted.
@@ -1591,11 +1608,13 @@ function literals(p: Program, t: i32): bool {
 
 /// A value on the operand stack: its type, its value if known, and the index of the op that pushed it if a later op
 /// may leave that out, folding or fusing it, else -1, and the type it was last cast from, else its own.
-type Slot = { t: i32, v: Known | null, at: i32, from: i32, callee: bool }
+/// For a constant widened to a nullable type, operand is the op before its Cast, omitted with it on a fold.
+type Slot = { t: i32, v: Known | null, at: i32, from: i32, callee: bool, operand: i32 }
 
 /// Whether a and b are the same constant.
 function constant(a: Slot | null, b: Slot | null): bool {
-	const [x, y] = [a?.v?.op, b?.v?.op]
+	if (a == null || b == null || a.operand >= 0 || b.operand >= 0) { return false }
+	const [x, y] = [a.v?.op, b.v?.op]
 	return x != null && y != null && x.op == y.op && x.a == y.a && x.b == y.b && x.c == y.c
 }
 
@@ -1752,6 +1771,13 @@ class Copy {
 			} else if (o == op.End || op.splits[o]) {
 				left = this.close(i, left) // before another branch, which may run
 				i++
+			} else if (o == op.BrNull && this.top().v != null && this.top().v!.op == null) {
+				// A compile-time Type, record or list is present. Continue the optional chain.
+				i++
+			} else if (o == op.BrNull && s.a(i) == 0 && this.top().v?.op?.op == op.Null) {
+				// A known null is already the result of the chain. Skip the remaining links.
+				this.cast(this.frames[this.frames.length - 1].result)
+				while (s.ops[i] != op.End) { i = this.past(i) }
 			} else if (o == op.SetLocal && this.p.simpleAsserts && (s.locals[s.a(i)].mods & decl.Watched) != 0) {
 				// Skip the SetLocal and Local that save a value for the diagnostic, leaving it on the stack.
 				i += 2
@@ -1905,6 +1931,9 @@ class Copy {
 					this.pop()
 				}
 				const t = this.type(a)
+				if (o == op.If && holdsType(p, t)) {
+					throw ins.error("the condition selecting metadata must be known at compile time")
+				}
 				this.open(o, t, t)
 			case op.Loop, op.Try: this.open(o, kind.None)
 			case op.Default: this.open(o, kind.None, this.local(a))
@@ -1943,8 +1972,9 @@ class Copy {
 					if (f.reached) { this.forgetFlags(f.at) }
 					const r = if (this.stack.length > f.base) this.top() else null
 					this.cut(f.base)
-					// A block with no result and no branch to its end is just its body.
-					if (!f.reached && f.result == kind.None) {
+					// With no branch to its end a block gives its body's result, including a known optional chain.
+					if (!f.reached && (f.result == kind.None || holdsType(p, f.result) || r?.v != null)) {
+						if (f.result != kind.None && r != null) { this.stack.push(r) }
 						this.dead[f.at] = true
 						this.dead[this.emit(op.End)] = true
 						return
@@ -2013,7 +2043,9 @@ class Copy {
 			case op.Local:
 				const v = this.values[a] ?? this.flag(a)
 				if (v != null) {
-					this.known(v, this.type(s.locals[a].type))
+					const t = this.type(s.locals[a].type)
+					this.known(v, t)
+					if (v.op != null && p.kind(t) == kind.Union && !holdsType(p, t)) { this.cast(t) }
 				} else {
 					const l = this.local(a)
 					this.plain(o, 0, this.dst.locals[l].type, l)
@@ -2916,6 +2948,10 @@ class Copy {
 			return
 		}
 		const c = v?.op
+		if (c?.op == op.Null && holdsType(this.p, t)) {
+			if (!this.p.members(t).includes(kind.Null)) { throw this.ins.error("expected metadata, got null") }
+			return
+		}
 		if (c != null && (c.op == op.Int || c.op == op.Float) && kind.untyped(c.a)) {
 			this.take()
 			return this.constant(c, t)
@@ -2946,7 +2982,8 @@ class Copy {
 			&& p.members(this.narrowFrom).some(m => setParameter(p, m))) {
 			this.arrayView(source, t)
 		}
-		if (!sure && p.members(source).some(m => held(p, m) == kind.String) && this.canonical(t)) {
+		if (!sure && p.members(source).some(m => held(p, m) == kind.String)
+			&& !this.injects(this.top(), t) && this.canonical(t)) {
 			return
 		}
 		const known = p.members(this.top().t).every(m => m == kind.Null || m == kind.Bool
@@ -3064,13 +3101,31 @@ class Copy {
 		}
 	}
 
+	/// A known scalar injected into a nullable type keeps its value. A string constant already has
+	/// the canonical spelling of a matching literal.
+	private injects(x: Slot, t: i32): bool {
+		const c = x.v?.op
+		const p = this.p
+		if (c == null || x.operand >= 0 || p.kind(t) != kind.Union) { return false }
+		const ms = p.members(t)
+		// Keep the chosen member of a mixed union explicit, including the width of a number.
+		if (ms.length > 2 && !ms.every(m => m == kind.Null || this.spelled(m))) { return false }
+		return ms.includes(kind.Null) && (ms.includes(x.t)
+			|| c.op == op.Str && ms.some(m => p.kind(m) == kind.Literal && p.a(m) == kind.String && p.b(m) == c.a))
+	}
+
 	/// A Cast of the value on top of the stack to t, if of another type: which member of a union it becomes, mono decides
 	/// (Mono.given).
 	private casts(t: i32) throws CompileError {
 		if (this.top().t != t) {
 			const at = this.emit(op.Cast, t)
-			this.info[at] = this.pop().t
+			const x = this.pop()
+			this.info[at] = x.t
 			this.push(t, null, at)
+			if (this.injects(x, t)) {
+				this.top().v = x.v
+				this.top().operand = x.at
+			}
 		}
 	}
 
@@ -3152,6 +3207,11 @@ class Copy {
 	/// Whether the value on top of the stack is a t: as a literal is held as its base, by its value. Mono tells it of an
 	/// object by the values of its fields of literal types (Mono.told).
 	private is(t: i32, standalone = true) throws CompileError {
+		// A compile-time record has no run-time tag to test when narrowing away null.
+		if (t == kind.Null && this.top().v != null) {
+			this.known(truth(this.take().op?.op == op.Null))
+			return
+		}
 		const p = this.p
 		const v = this.top().t
 		// A parameter may specialize to a standalone distinct string. Match the spelling
@@ -3562,7 +3622,9 @@ class Copy {
 		return this.dst.add(o, a, b, c)
 	}
 
-	private push(t: i32, v: Known | null = null, at: i32 = -1) { this.stack.push({ t, v, at, from: t, callee: false }) }
+	private push(t: i32, v: Known | null = null, at: i32 = -1) {
+		this.stack.push({ t, v, at, from: t, callee: false, operand: -1 })
+	}
 
 	/// Pushes a known value: a Type as Type, a constant by its op, kept unless a fold takes it, a record or array as t.
 	private known(v: Known, t: i32 = kind.None) throws CompileError {
@@ -3610,6 +3672,7 @@ class Copy {
 		}
 		if (s.at >= 0) {
 			this.dead[s.at] = true
+			if (s.operand >= 0) { this.dead[s.operand] = true }
 		}
 		return s.v
 	}
