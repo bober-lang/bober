@@ -1,0 +1,164 @@
+import { Signal } from "../builtin/fiber"
+import { Context, Decimal, DecimalError, Rounding, fromInt, parse } from "./decimal"
+import { decode, encode } from "./encoding/json"
+import { maxOf, minOf } from "./limits"
+import { GC } from "./runtime"
+import { ParseError } from "./types"
+
+test "parse a complete finite decimal" {
+	assert parse("+.5").toString() == "0.5"
+	assert parse("12.").toString() == "12"
+	assert parse("001.20e+4").toString() == "1.20E+4"
+	assert parse("-1E-7").toString() == "-1E-7"
+	assert parse("") throws new ParseError("syntax", 0)
+	assert parse("-.") throws new ParseError("syntax", 2)
+	assert parse("1.2.3") throws new ParseError("syntax", 3)
+	assert parse("1e+") throws new ParseError("syntax", 3)
+	assert parse("1e-2x") throws new ParseError("syntax", 4)
+	assert parse(" 1") throws new ParseError("syntax", 0)
+	assert parse("1 ") throws new ParseError("syntax", 1)
+	assert parse("1_0") throws new ParseError("syntax", 1)
+	assert parse("1\0x") throws new ParseError("syntax", 1)
+	assert parse("NaN") throws new ParseError("syntax", 0)
+	assert parse("-Infinity") throws new ParseError("syntax", 1)
+	assert parse("12e+9999999999999999999") throws new ParseError("range", 3)
+}
+
+test "integer conversion is exact" {
+	assert fromInt(0).isZero()
+	assert fromInt(-7 as i8).toString() == "-7"
+	assert fromInt(minOf[i64]()).toString() == "-9223372036854775808"
+	assert fromInt(maxOf[i64]()).toString() == "9223372036854775807"
+	assert fromInt(maxOf[u64]()).toString() == "18446744073709551615"
+}
+
+test "sign and numeric comparison" {
+	const zero = new Decimal()
+	const negative = parse("-0.00")
+	assert zero.isZero() && negative.isZero()
+	assert zero.compare(negative) == 0
+	assert negative.neg().toString() == "0.00"
+	assert negative.abs().toString() == "0.00"
+	assert negative.toString() == "-0.00"
+	assert zero.neg().toString() == "-0"
+	assert !parse("1E+19").isZero()
+	assert !parse("10000000000000000000").isZero()
+	assert parse("1.20").compare(parse("1.2")) == 0
+	assert parse("-1.21").compare(parse("-1.2")) < 0
+	assert parse("0.001").compare(negative) > 0
+}
+
+test "default precision and local overrides" {
+	assert parse("0.10").add(parse("0.20")).toString() == "0.30"
+	assert parse("0.10").sub(parse("0.20")).toString() == "-0.10"
+	const total = parse("19.95").mul(parse("3"))
+	assert total.toString() == "59.85"
+	assert total.div(parse("2")).round(2).toString() == "29.92"
+	assert total.div(parse("2")).round(2, new Context(34, "halfUp")).toString() == "29.93"
+	const one = parse("1")
+	assert one.div(parse("3")).toString() == "0.3333333333333333333333333333333333"
+	const third = one.div(parse("3"), new Context(3))
+	assert third.add(parse("0.0004")).toString() == "0.3334"
+	assert parse("1E+34").add(one).toString() == "1.000000000000000000000000000000000E+34"
+	assert parse("1E+34").add(one, new Context(35)).toString() == "10000000000000000000000000000000001"
+}
+
+test "round in both directions" {
+	const cases: [Rounding, string, string, string][] = [
+		["halfEven", "2", "-2", "2"],
+		["halfUp", "3", "-3", "2"],
+		["halfDown", "2", "-2", "2"],
+		["up", "3", "-3", "3"],
+		["down", "2", "-2", "2"],
+		["ceiling", "3", "-2", "3"],
+		["floor", "2", "-3", "2"]
+	]
+	for (const [mode, pos, neg, small] of cases) {
+		const ctx = new Context(34, mode)
+		assert parse("2.5").round(0, ctx).toString() == pos
+		assert parse("-2.5").round(0, ctx).toString() == neg
+		assert parse("2.1").round(0, ctx).toString() == small
+	}
+	assert parse("3.5").round(0).toString() == "4"
+	assert parse("1.2").round(3).toString() == "1.200"
+	assert parse("1250").round(-2).toString() == "1.2E+3"
+	assert parse("999.995").round(2).toString() == "1000.00"
+	assert parse("999.995").round(2, new Context(5)) throws new DecimalError("round", "range")
+	assert parse("1").round(minOf[i32]()).toString() == "0E+2147483648"
+	assert parse("1").round(maxOf[i32]()) throws new DecimalError("round", "range")
+}
+
+test "exact rejects only numeric loss" {
+	const exact = new Context(3, "exact")
+	assert parse("1.230").round(2, exact).toString() == "1.23"
+	assert parse("1.231").round(2, exact) throws new DecimalError("round", "inexact")
+	assert parse("1").div(parse("3"), exact) throws new DecimalError("div", "inexact")
+	assert parse("1000").sub(parse("0.1"), exact) throws new DecimalError("sub", "inexact")
+	assert parse("1000").add(parse("0"), exact).toString() == "1.00E+3"
+}
+
+test "arithmetic errors do not change the operands" {
+	assert new Context(0) throws new DecimalError("context", "range")
+	assert new Context(1_000_001) throws new DecimalError("context", "range")
+	const one = parse("1")
+	const zero = parse("-0")
+	assert one.div(zero) throws new DecimalError("div", "divisionByZero")
+	assert zero.div(zero) throws new DecimalError("div", "invalid")
+	assert one.toString() == "1" && zero.toString() == "-0"
+	const huge = parse("1E+999999999999999999")
+	assert huge.mul(parse("10"), new Context(1, "exact")) throws new DecimalError("mul", "range")
+	assert parse("1E-999999999999999999").div(huge) throws new DecimalError("div", "range")
+}
+
+function digits(c: u8, n: i32): string {
+	const bytes = new u8[](n)
+	for (const i of 0 ... n - 1) {
+		bytes[i] = c
+	}
+	return String.fromBytes(bytes)
+}
+
+test "coefficient limit" {
+	const s = digits("9", 1_000_000)
+	assert parse(s).toString() == s
+	assert parse("-" + s + "0") throws new ParseError("range", 1)
+	assert new Context(1_000_000).precision == 1_000_000
+}
+
+test "wide coefficients and native temporary storage" {
+	const s = "12345678901234567890123456789012345678901234567890.00"
+	const x = parse(s)
+	GC.collect()
+	assert x.add(new Decimal()).toString() == "1.234567890123456789012345678901235E+49"
+	assert x.add(new Decimal(), new Context(60)).toString() == s
+	assert x.neg().toString() == "-" + s
+	assert x.toString() == s
+
+	const y = parse(digits("9", 1000))
+	const result = y.mul(y, new Context(2000, "exact"))
+	assert y.mul(y, new Context(1999, "exact")) throws new DecimalError("mul", "inexact")
+	GC.collect()
+	assert result.toString() == digits("9", 999) + "8" + digits("0", 999) + "1"
+}
+
+const frozen = parse("1.25")
+
+function rounded(go: Signal, ctx: Context): Decimal throws DecimalError {
+	go.wait()
+	return frozen.round(1, ctx)
+}
+
+test "fibers share frozen operands and keep independent contexts" {
+	const go = new Signal()
+	const job = async rounded(go, new Context(3, "halfUp"))
+	assert frozen.round(1).toString() == "1.2"
+	GC.collect()
+	go.wake()
+	assert (await job).toString() == "1.3"
+	assert frozen.toString() == "1.25"
+}
+
+test "JSON uses decimal strings" {
+	assert encode(parse("0.10")) == "\"0.10\""
+	assert decode[Decimal]("\"-0.00\"").toString() == "-0.00"
+}

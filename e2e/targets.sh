@@ -11,6 +11,7 @@ E
 cat > libs.bob <<'E'
 import { sha256, sha512 } from "std/crypto/hash"
 import { mldsaPublicKey, mlkemPublicKey } from "std/crypto/pq"
+import { parse } from "std/decimal"
 import { serve, text } from "std/http"
 import { args } from "std/process"
 import { open } from "std/sqlite"
@@ -19,8 +20,9 @@ function main() {
 	if (args().length > 9) {
 		serve(_ => text(""))
 	}
+	const sum = parse("0.10").add(parse("0.20"))
 	print(`${sha256("").length} ${sha512("").length} ${mldsaPublicKey(sha256("")).length} ${
-		mlkemPublicKey(sha512("")).length} ${open(":memory:").query("select 6 * 7")[0][0] as i64}`)
+		mlkemPublicKey(sha512("")).length} ${open(":memory:").query("select 6 * 7")[0][0] as i64} ${sum}`)
 }
 E
 cat > own.c <<'E'
@@ -49,7 +51,7 @@ for t in arm64-linux x86_64-linux; do
 	if [ $t = "$host" ]; then run=env; else run=$(command -v $qemu) || run=; fi
 	for n in hello libs own; do
 		exe=$("$bober" run -release -target $t $n.bob 2>> err) || { cat err; echo "$exe"; exit 1; }
-		case $n in hello) want=$t ;; libs) want="32 64 1952 1184 42" ;; own) want=3 ;; esac
+		case $n in hello) want=$t ;; libs) want="32 64 1952 1184 42 0.30" ;; own) want=3 ;; esac
 		[ -z "$run" ] || got=$($run "$exe") && [ "${got-$want}" = "$want" ] || echo "$n prints $got"
 		echo "$t $n of ELF machine $(od -An -tu1 -j18 -N1 "$exe" | tr -d ' ')"
 		unset got

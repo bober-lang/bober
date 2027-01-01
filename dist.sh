@@ -23,6 +23,7 @@ build/bin/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob > build/
 {
 	notice "Mbed TLS, Apache-2.0 OR GPL-2.0-or-later" vendor/mbedtls/LICENSE
 	notice "Monocypher, BSD-2-Clause OR CC0-1.0" vendor/monocypher/LICENCE.md
+	notice "libmpdec, BSD-2-Clause" vendor/mpdecimal/COPYRIGHT.txt
 	notice "SQLite, public domain" vendor/sqlite/VENDORED
 	notice "mlkem-native, Apache-2.0 OR ISC OR MIT" vendor/mlkem-native/LICENSE
 	notice "mldsa-native, Apache-2.0 OR ISC OR MIT" vendor/mldsa-native/LICENSE
@@ -55,7 +56,8 @@ if [ "$(uname)" != Darwin ]; then
 	mkdir $s/bober
 	{
 		ls src/rt.c src/gc.c src/fiber.c src/io.c src/net.c src/launch.c src/*.h src/os/*.[ch] std/bober.pkg \
-			std/tls/*.h std/net/*.h std/log/*.h vendor/monocypher/*.[ch] vendor/sqlite/sqlite3.[ch]
+			std/tls/*.h std/net/*.h std/log/*.h std/decimal/*.h vendor/mpdecimal/*.[ch] \
+			vendor/monocypher/*.[ch] vendor/sqlite/sqlite3.[ch]
 		find vendor/mlkem-native vendor/mldsa-native vendor/mbedtls/include vendor/mbedtls/library \
 			vendor/mbedtls/tf-psa-crypto src/net vendor/lwip/src/core vendor/lwip/src/include -name '*.[chS]' -o -name '*.inc'
 	} | tar -cf - -T - | tar -xf - -C $s/bober

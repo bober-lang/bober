@@ -1,0 +1,220 @@
+//! Finite decimal arithmetic on native targets. Parsing is exact. Arithmetic rounds to 34 significant digits,
+//! ties to even, unless the caller supplies a Context for that operation.
+
+import { dot, isDigit, minus, plus } from "./ascii"
+import { fromCString } from "./c"
+import { DEC_ADD, DEC_DIV, DEC_EXACT, DEC_INEXACT, DEC_INVALID, DEC_MUL, DEC_OOM, DEC_ROUND, DEC_SUB, DEC_ZERO_DIVISOR,
+	MPD_ROUND_CEILING, MPD_ROUND_DOWN, MPD_ROUND_FLOOR, MPD_ROUND_HALF_DOWN, MPD_ROUND_HALF_EVEN, MPD_ROUND_HALF_UP,
+	MPD_ROUND_UP, decimal_compare, decimal_compute, decimal_free, decimal_int, decimal_parse,
+	decimal_string } from "./decimal/decimal.h" @Deterministic
+import * as encoding from "./encoding"
+import { Integral, ParseError } from "./types"
+
+const maxDigits = 1_000_000
+
+/// The half modes round to nearest, breaking ties to even, away from zero or toward zero.
+/// up and down round away from and toward zero. exact rejects any change in numeric value.
+export type Rounding = "halfEven" | "halfUp" | "halfDown" | "up" | "down" | "ceiling" | "floor" | "exact"
+
+export type Operation = "add" | "sub" | "mul" | "div" | "round"
+export type Failure = "divisionByZero" | "invalid" | "range" | "inexact"
+
+/// Nonzero divided by zero gives divisionByZero, and zero divided by zero gives invalid.
+/// A bad precision, overflow, underflow or an unrepresentable scale gives range.
+/// Only exact rounding can give inexact.
+export class DecimalError {
+	readonly op: Operation | "context"
+	readonly kind: Failure
+
+	constructor(op: Operation | "context", kind: Failure) {
+		this.op = op
+		this.kind = kind
+	}
+
+	toString(): string { return `decimal ${this.op}: ${this.kind}` }
+}
+
+export class Context {
+	/// Maximum significant digits in the result, from 1 through 1,000,000.
+	readonly precision: i32
+	readonly rounding: Rounding
+
+	constructor(precision: i32 = 34, rounding: Rounding = "halfEven") throws DecimalError {
+		if (precision < 1 || precision > maxDigits) {
+			throw new DecimalError("context", "range")
+		}
+		this.precision = precision
+		this.rounding = rounding
+	}
+}
+
+export const defaultContext = new Context()
+
+function mode(rounding: Rounding): i32 {
+	return switch (rounding) {
+		case "halfEven": MPD_ROUND_HALF_EVEN
+		case "halfUp": MPD_ROUND_HALF_UP
+		case "halfDown": MPD_ROUND_HALF_DOWN
+		case "up": MPD_ROUND_UP
+		case "down": MPD_ROUND_DOWN
+		case "ceiling": MPD_ROUND_CEILING
+		case "floor": MPD_ROUND_FLOOR
+		case "exact": DEC_EXACT
+	}
+}
+
+/// Validate before passing a NUL-terminated string to C. Return the coefficient digit count and exponent offset.
+function scan(s: string): [i32, i32] throws ParseError {
+	let i = 0
+	if (s.at(i) == plus || s.at(i) == minus) {
+		i++
+	}
+	const start = i
+	let point = false
+	let digits = 0
+	while (i < s.length) {
+		if (isDigit(s[i])) {
+			digits++
+		} else if (s[i] == dot && !point) {
+			point = true
+		} else { break }
+		i++
+	}
+	if (digits == 0) {
+		throw new ParseError("syntax", i)
+	}
+	if (digits > maxDigits) {
+		throw new ParseError("range", start)
+	}
+	let exponent = i
+	if (s.at(i) == "e" || s.at(i) == "E") {
+		i++
+		exponent = i
+		if (s.at(i) == plus || s.at(i) == minus) {
+			i++
+		}
+		const first = i
+		while (i < s.length && isDigit(s[i])) {
+			i++
+		}
+		if (i == first) {
+			throw new ParseError("syntax", i)
+		}
+	}
+	if (i != s.length) {
+		throw new ParseError("syntax", i)
+	}
+	return [digits, exponent]
+}
+
+// Three header words and at least two coefficient words, each holding 19 decimal digits.
+const zero: u64[] = [0, 1, 0, 0, 0]
+
+function words(digits: i32): i32 { return if (digits <= 38) 2 else (digits + 18) / 19 }
+
+/// An immutable decimal. new Decimal() is zero.
+export class Decimal {
+	private data: u64[]
+
+	constructor() { this.data = zero }
+
+	static parse(s: string): Decimal throws ParseError @encoding.Unmarshal {
+		const [digits, exponent] = scan(s)
+		const n = words(digits)
+		const z = new Decimal()
+		z.data = new u64[](3 + n)
+		const rc = decimal_parse(s, z.data, n)
+		if (rc == DEC_OOM) {
+			trap("decimal allocation failed")
+		}
+		if (rc != 0) {
+			throw new ParseError("range", exponent)
+		}
+		return z
+	}
+
+	static fromInt[T extends Integral](n: T): Decimal {
+		const z = new Decimal()
+		z.data = new u64[](5)
+		if (decimal_int(n as u64, (n < (0 as T)) as i32, z.data) != 0) {
+			trap("decimal allocation failed")
+		}
+		return z
+	}
+
+	/// Preserve the sign of zero and trailing zeros, using an exponent where needed.
+	toString(): string @encoding.Marshal {
+		const p = decimal_string(this.data)
+		try {
+			return fromCString(p)
+		} finally {
+			decimal_free(p)
+		}
+	}
+
+	/// Numeric comparison ignores trailing zeros and the sign of zero.
+	compare(other: Decimal): i32 { return decimal_compare(this.data, other.data) }
+
+	isZero(): bool { return this.data[1] == 1 && this.data[3] == 0 }
+
+	neg(): Decimal {
+		const z = new Decimal()
+		z.data = this.data.slice(0, this.data.length)
+		z.data[2] ^= 1
+		return z
+	}
+
+	abs(): Decimal { return if (this.data[2] == 0) this else this.neg() }
+
+	add(other: Decimal, ctx: Context = defaultContext): Decimal throws DecimalError {
+		return this.compute("add", other, ctx)
+	}
+
+	sub(other: Decimal, ctx: Context = defaultContext): Decimal throws DecimalError {
+		return this.compute("sub", other, ctx)
+	}
+
+	mul(other: Decimal, ctx: Context = defaultContext): Decimal throws DecimalError {
+		return this.compute("mul", other, ctx)
+	}
+
+	div(other: Decimal, ctx: Context = defaultContext): Decimal throws DecimalError {
+		return this.compute("div", other, ctx)
+	}
+
+	/// Set the exponent to -places, padding with zeros if needed. Negative places round to tens, hundreds and so on.
+	round(places: i32, ctx: Context = defaultContext): Decimal throws DecimalError {
+		return this.compute("round", this, ctx, places)
+	}
+
+	private compute(op: Operation, other: Decimal, ctx: Context, places: i32 = 0): Decimal throws DecimalError {
+		const code = switch (op) {
+			case "add": DEC_ADD
+			case "sub": DEC_SUB
+			case "mul": DEC_MUL
+			case "div": DEC_DIV
+			case "round": DEC_ROUND
+		}
+		const n = words(ctx.precision)
+		const z = new Decimal()
+		z.data = new u64[](3 + n)
+		const rc = decimal_compute(code, this.data, other.data, ctx.precision, mode(ctx.rounding), places, z.data, n)
+		if (rc == DEC_OOM) {
+			trap("decimal allocation failed")
+		}
+		if (rc != 0) {
+			const kind: Failure = if (rc == DEC_ZERO_DIVISOR) "divisionByZero"
+				else if (rc == DEC_INVALID) "invalid"
+				else if (rc == DEC_INEXACT) "inexact"
+				else "range"
+			throw new DecimalError(op, kind)
+		}
+		return z
+	}
+}
+
+/// Parse a whole decimal with optional sign, point and exponent. Accept up to 1,000,000 coefficient digits.
+export function parse(s: string): Decimal throws ParseError { return Decimal.parse(s) }
+
+/// Convert an integer exactly.
+export function fromInt[T extends Integral](n: T): Decimal { return Decimal.fromInt(n) }
