@@ -136,3 +136,14 @@ X
 echo "a directory without a C library"
 mkdir empty
 "$bober" run -sysroot empty main.bob 2>&1 | sed "s,$PWD,DIR,g; s,for [a-z0-9_]*-linux,for CPU-linux,; s,for $(uname -m)\, .*,for CPU,"
+
+# From the installation root, its local builtin/ must not override the runtime selected for -sysroot.
+pkg=$(cd "$(dirname "$bober")/.." && pwd -P)
+if [ -f "$pkg/lib/version" ]; then
+	(
+		cd plain
+		for d in builtin std vendor src lib; do ln -s "$pkg/$d" "$d"; done
+		"$bober" run -sysroot / main.bob > result
+		grep -qx 42 result
+	)
+fi
