@@ -44,3 +44,16 @@ for level in -O1 -O2; do
 	mv build "kept$level"
 	rm answer.o other.o
 done
+
+# Application headers are for the program alone. Neither rt.h nor std's generated glue may see them.
+mkdir app
+echo '#error application header' > app/stdint.h
+echo '#error application header' > c/include/string.h
+echo 'static inline int number(void) { return 42; }' > app/number.h
+cat > decimal.bob <<'X'
+import { number } from "number.h"
+import { fromInt } from "std/decimal"
+
+function main() { print(fromInt(number()).toString()) }
+X
+"$bober" run -I app decimal.bob

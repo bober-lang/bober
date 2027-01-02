@@ -47,3 +47,14 @@ uri="file://$PWD/main.bob"
 	send '{"method":"exit"}'
 } | "$bober" lsp > response
 grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":'"$line"',"character":16},"end":{"line":'"$line"',"character":20}}}' response
+
+# When the installation is below the server's working directory, its open files still override disk.
+{
+	send '{"id":0,"method":"initialize","params":{"capabilities":{}}}'
+	send '{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","text":"import { base } from \"std/fs/path\"\nconst name = base(\"dir/file\")"}}}'
+	send '{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://'"$file"'","text":"\n\nexport function base(p: string): string { return p }"}}}'
+	send '{"id":1,"method":"textDocument/definition","params":{"textDocument":{"uri":"'"$uri"'"},"position":{"line":1,"character":14}}}'
+	send '{"id":2,"method":"shutdown"}'
+	send '{"method":"exit"}'
+} | (cd "$(dirname "$pkg")" && "$bober" lsp) > response
+grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":2,"character":16},"end":{"line":2,"character":20}}}' response
