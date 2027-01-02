@@ -49,6 +49,7 @@ uri="file://$PWD/main.bob"
 grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":'"$line"',"character":16},"end":{"line":'"$line"',"character":20}}}' response
 
 # When the installation is below the server's working directory, its open files still override disk.
+# Keep that working directory even when CI runs the package from the compiler checkout's build/dist.
 {
 	send '{"id":0,"method":"initialize","params":{"capabilities":{}}}'
 	send '{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","text":"import { base } from \"std/fs/path\"\nconst name = base(\"dir/file\")"}}}'
@@ -58,6 +59,6 @@ grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":'"$line"',
 	send '{"id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"'"$uri"'"},"position":{"line":1,"character":14}}}'
 	send '{"id":2,"method":"shutdown"}'
 	send '{"method":"exit"}'
-} | (cd "$(dirname "$pkg")" && "$bober" lsp) > response
+} | (cd "$(dirname "$pkg")" && BOBER_PKG="$PWD" "$bober" lsp) > response
 grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":2,"character":16},"end":{"line":2,"character":20}}}' response
 grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":'"$line"',"character":16},"end":{"line":'"$line"',"character":20}}}' response
