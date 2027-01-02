@@ -290,7 +290,7 @@ const host = {
 	id: (() => {
 		const ids = new WeakMap()
 		let next = 1n
-		return x => (typeof x == "object" && x != null) || typeof x == "function"
+		return x => typeof x == "object" && x != null
 			? ids.get(x) ?? (ids.set(x, next), next++) : BigInt(x ?? 0)
 	})(),
 	bober_fiber: new WebAssembly.Suspending(f => {
