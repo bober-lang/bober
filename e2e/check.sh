@@ -43,7 +43,7 @@ if [ -f "$pkg/lib/version" ]; then
 	echo '{"name":"@local/nested"}' > nested/bober.pkg
 	echo 'function main() { print("hello") }' > nested/main.bob
 	cp -R "$pkg/builtin" "$pkg/std" nested/compiler/
-	(cd nested && "$bober" check && "$bober" build)
+	(cd nested && "$bober" check && CI=1 "$bober" build)
 fi
 
 cat > errors.bob <<'X'
