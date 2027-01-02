@@ -41,9 +41,9 @@ test "structural interfaces, embedding, and call-site async" {
 
 Bober is built for a fast build-test loop from the ground up. Parsing and typechecking work in linear time, and bober uses [TPDE](src/backend/tpde/) as a fast single-pass backend instead of going through LLVM IR. Bober also uses its own incremental [linker](src/link/) (ELF, Mach-O, and PE on x86-64 and arm64) that patches only the changed modules in place inside a kept shared-library image, so editing a file only recompiles and relinks what actually changed.
 
-Every build performs whole-program [monomorphization](src/mono.bob), lowering interfaces and structural object types to closed-world tagged unions. `-O1` compiles each function by TPDE, `-O2` and `-release` each module through [LLVM](src/backend/llvm.bob) for Go-like performance, and by default a function goes through TPDE right after an edit, and its module through LLVM once a build finds it unchanged. It also targets WebAssembly GC (`-wasm`, [src/wasm.bob](src/wasm.bob), highly experimental) and ES2020 JavaScript (`-js`, [src/js.bob](src/js.bob), highly experimental).
+Every build performs whole-program [monomorphization](src/mono.bob), lowering interfaces and structural object types to closed-world tagged unions. `-O1` compiles each function by TPDE, `-O2` and `-release` each module through [LLVM](src/backend/llvm.bob) for Go-like performance, and by default a function goes through TPDE right after an edit, and its module through LLVM once a build finds it unchanged. It also targets WebAssembly GC (`-wasm`, [src/wasm.bob](src/wasm.bob), highly experimental).
 
-Garbage collection is kept behind a narrow compiler-runtime boundary so that the language does not depend on a single collection strategy and can support different GCs in theory (and delegate directly to the host collector on WasmGC and JS). Backends emit precise stack maps for root scanning and write barriers on reference stores, while objects carry no per-object header. The current native [collector](src/gc.c) is a precise, generational, moving BiBoP GC over 64 KiB size-classed pages, with out-of-band ref and mark/forwarding bitmaps, a 512-byte card-table write barrier, and read-only frozen pages for top-level `const`s. Concurrency uses uncolored call-site `async`/`await` on stackful [fibers](src/fiber.c) over `epoll`/`kqueue`.
+Garbage collection is kept behind a narrow compiler-runtime boundary so that the language does not depend on a single collection strategy and can support different GCs in theory (and delegate directly to the host collector on WasmGC). Backends emit precise stack maps for root scanning and write barriers on reference stores, while objects carry no per-object header. The current native [collector](src/gc.c) is a precise, generational, moving BiBoP GC over 64 KiB size-classed pages, with out-of-band ref and mark/forwarding bitmaps, a 512-byte card-table write barrier, and read-only frozen pages for top-level `const`s. Concurrency uses uncolored call-site `async`/`await` on stackful [fibers](src/fiber.c) over `epoll`/`kqueue`.
 
 Native builds resolve traps and uncaught throws from DWARF line tables without reading the source files. The first trap builds an address index shared by all isolates. TPDE emits line tables for call sites. LLVM also emits debugger information. Use `bober run -Og main.bob` to see the stack without optimization. Inlined and tail-called functions may be missing in optimized builds.
 
@@ -129,7 +129,7 @@ bober test -explain-cache -name 'decode' std/encoding/json.test.bob
 
 Native tests share a cache across filtered and full runs. Bober reuses a passing result while the code it runs and the files it reads stay unchanged. Tests that need to run execute in parallel across cores.
 
-`-explain-cache` writes cache decisions to stderr. It shows which tests were cached, why others ran again, and what prevented a result from being saved, such as a write outside the test's temporary directory or starting an external process. JavaScript and WebAssembly tests run without result caching.
+`-explain-cache` writes cache decisions to stderr. It shows which tests were cached, why others ran again, and what prevented a result from being saved, such as a write outside the test's temporary directory or starting an external process. WebAssembly tests run without result caching.
 
 ## Interop
 
@@ -178,18 +178,6 @@ function add(a: i32, b: i32): i32 @C["add"] { return a + b }
 In a function tagged `@C`, a parameter of a class `Point` is a pointer to its struct, and `p: ...Point` is the struct by value. If a C file the program imports from declares the function, Bober checks its parameters and result against that and refuses a mismatch. Without such a declaration it cannot tell.
 
 The program calls `int bober_init(int argc, char **argv)` once, then the functions tagged `@C`, all on the same thread. A library exports only those, `bober_init` and the `bober_host_` functions of [rt.h](src/rt.h), by which a native event loop drives async work. A program Bober builds with `-release` exports the same, but `main` in place of `bober_init`, so a plugin it loads with `dlopen` can call its functions tagged `@C`. On Linux that takes `-sysroot`, as a program with the C library in it loads nothing. A program can load several shared libraries with `dlopen`, each with its own runtime, but link only one. A program that links a static library names `-lpthread -ldl -lm` too on glibc before 2.34, and `-Wl,--eh-frame-hdr` if it is itself linked with `-static`.
-
-When targeting JavaScript (`-js`, highly experimental), imports tagged `@TypeScript` read `.d.ts` typings directly ([src/dts.bob](src/dts.bob)) and automatically await `Promise`-returning functions:
-
-```bober
-import { getInput } from "@actions/core" @TypeScript
-import { restoreCache } from "@actions/cache" @TypeScript
-
-function main() {
-    const hit = restoreCache(["build"], `deps-${getInput("key")}`)
-    print(hit ?? "miss")
-}
-```
 
 ## Packages
 

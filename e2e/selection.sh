@@ -55,12 +55,10 @@ touch -t 202001010100 effects.bob
 "$bober" test -O1 -explain-cache -name 'spawn|write' effects.bob
 "$bober" test -O1 -explain-cache -name parent effects.bob || echo "exit $?"
 
-# The JS and Wasm host also skips the failing test, including when it comes first.
+# The Wasm host also skips the failing test, including when it comes first.
 if node --experimental-wasm-jspi -e 'process.exit(typeof WebAssembly.promising === "function" ? 0 : 1)' 2>/dev/null; then
 	echo 'test "skip" { assert false }
 test "keep" { assert true }' > host.bob
-	for target in -js -wasm; do
-		"$bober" test "$target" -name '^keep$' host.bob > result
-		grep -qx '# 1 of 1 tests passed' result
-	done
+	"$bober" test -wasm -name '^keep$' host.bob > result
+	grep -qx '# 1 of 1 tests passed' result
 fi

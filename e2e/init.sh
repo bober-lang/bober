@@ -47,18 +47,14 @@ main b a > main.bob
 "$bober" run -O1 main.bob > first
 cat first
 main a b > main.bob
-for target in -O1 -O2 -release; do
+wasm=""
+if node --experimental-wasm-jspi -e 'process.exit(typeof WebAssembly.promising === "function" ? 0 : 1)' 2>/dev/null; then
+	wasm="-wasm"
+fi
+for target in -O1 -O2 -release $wasm; do
 	"$bober" run "$target" main.bob > result
 	diff first result
 done
-web=""
-if node --experimental-wasm-jspi -e 'process.exit(typeof WebAssembly.promising === "function" ? 0 : 1)' 2>/dev/null; then
-	web="-js -wasm"
-	for target in $web; do
-		"$bober" run "$target" main.bob > result
-		diff first result
-	done
-fi
 # The same graph from two working directories, also after loading it from cache.
 mkdir -p q r
 cat > q/a.bob <<'X'
@@ -73,7 +69,7 @@ import * as again from "./x/../a.bob"
 function main() {}
 X
 printf 'r/z\nq/a\n' > expected
-for target in -O1 -O1 -release $web; do
+for target in -O1 -O1 -release $wasm; do
 	"$bober" run "$target" q/main.bob > result
 	diff expected result
 	(cd q && "$bober" run "$target" main.bob) > result
@@ -102,7 +98,7 @@ function read(): i32 {
 let count = read()
 function main() { assert count == 42 }
 X
-for target in -O1 -release $web; do
+for target in -O1 -release $wasm; do
 	"$bober" run "$target" local.bob
 done
 
@@ -149,7 +145,7 @@ early() {
 		exit 1
 	fi
 }
-for target in -O1 -O2 -release $web; do
+for target in -O1 -O2 -release $wasm; do
 	early early data
 	early forward later
 	early folded later
@@ -178,7 +174,7 @@ function main() {
 	assert L[i32].n == 8 && L[string].n == 7
 }
 X
-for target in -O1 -O2 -release $web; do
+for target in -O1 -O2 -release $wasm; do
 	for file in mutable write; do
 		if "$bober" run "$target" "$file.bob" > result 2>&1 ||
 			! grep -Fq 'trap: access to mutable static `n` during const initialization' result; then

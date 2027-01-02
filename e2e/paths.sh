@@ -5,7 +5,7 @@ if grep -aFq "$checkout/" "$bober"; then
 	exit 1
 fi
 
-# The executable, including its symbols and debug info, and the web targets must not identify the installation or
+# The executable, including its symbols and debug info, and the WebAssembly module must not identify the installation or
 # the working directory. Use an absolute input and a separate build directory, as when installing a fetched tool.
 project=$(pwd -P)
 root=$(cd "$(dirname "$bober")/.." && pwd -P)
@@ -16,7 +16,6 @@ import { join } from "std/fs/path"
 function main() { print(join("one", "two")) }
 X
 "$bober" run -release "$project/main.bob"
-"$bober" build -js -o main.mjs "$project/main.bob"
 "$bober" build -wasm -o main.wasm "$project/main.bob"
 cat > file.c <<'X'
 const char *source(void) { return __FILE__; }
@@ -49,7 +48,7 @@ import { value as two } from "@test/lib2/lib"
 function main() { print(one() + two()) }
 X
 (cd app && "$bober" run -release deps.bob)
-for file in private-build/bin/main private-build/bin/file private-build/bin/deps main.mjs main.wasm; do
+for file in private-build/bin/main private-build/bin/file private-build/bin/deps main.wasm; do
 	if grep -aFq -e "$project/" -e "$root/" -e "$checkout/" "$file"; then
 		echo "private path in $file"
 		exit 1

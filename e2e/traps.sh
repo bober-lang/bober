@@ -40,7 +40,7 @@ else
 	echo "  image isolate BuildId ID"
 	echo "exit 1"
 fi
-# An uncaught throw shows the value by its toString, and says so if that throws too; the JS and Wasm host as well.
+# An uncaught throw shows the value by its toString, and says so if that throws too; the Wasm host as well.
 echo 'class Failure { code = 7; toString(): string { return `failed with ${this.code}` } }
 function main() { throw new Failure() }' > thrown.bob
 echo 'class Failure { toString(): string { throw 3 } }
@@ -48,11 +48,9 @@ function main() { throw new Failure() }' > nested.bob
 "$bober" run -O1 thrown.bob || echo "exit $?"
 "$bober" run -O1 nested.bob || echo "exit $?"
 if node --experimental-wasm-jspi -e 'process.exit(typeof WebAssembly.promising === "function" ? 0 : 1)' 2>/dev/null; then
-	for target in -js -wasm; do
-		for f in thrown nested; do "$bober" run "$target" "$f.bob" || true; done > result 2>&1
-		printf '%s\n' 'thrown.bob:2:19: trap: uncaught throw: failed with 7' \
-			'nested.bob:2:19: trap: uncaught throw: <error displaying thrown value>' | diff - result
-	done
+	for f in thrown nested; do "$bober" run -wasm "$f.bob" || true; done > result 2>&1
+	printf '%s\n' 'thrown.bob:2:19: trap: uncaught throw: failed with 7' \
+		'nested.bob:2:19: trap: uncaught throw: <error displaying thrown value>' | diff - result
 fi
 # A trace names what it is of as written, though a release build's symbols have no @. On macOS it is of addresses, as ld64
 # leaves DWARF in the objects.

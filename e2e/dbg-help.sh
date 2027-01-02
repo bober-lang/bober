@@ -11,7 +11,7 @@ reject() {
 	"$bober" dbg "$1" main.bob || status=$?
 	test "$status" = 2
 }
-for option in -O1 -O2 -Og -release -Os -js -wasm -baseline; do
+for option in -O1 -O2 -Og -release -Os -wasm -baseline; do
 	reject "$option"
 	for command in run test build; do
 		grep -q "^  $option " "$command.help"
@@ -24,5 +24,5 @@ echo 'function main() {}' > main.bob
 status=0
 CI=1 "$bober" dbg main.bob -O1 || status=$?
 test "$status" = 2
-CI=1 "$bober" dbg -launch -verify -I. -tune small=32 -o -release main.bob -- -O1 -release -js > launch
-grep -Fq '"-O1","-release","-js"]' launch
+CI=1 "$bober" dbg -launch -verify -I. -tune small=32 -o -release main.bob -- -O1 -release -wasm > launch
+grep -Fq '"-O1","-release","-wasm"]' launch

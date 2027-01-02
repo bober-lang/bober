@@ -65,7 +65,6 @@ import { code as codeOf, stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
 import { Const, Global, Kept, Object, Section, Sink, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
-import { js } from "./js"
 import { lower, readSource } from "./lower"
 import { serve } from "./lsp"
 import { Mono, digest, mono, shapes } from "./mono"
@@ -114,10 +113,10 @@ class Headers @optarg.Cc {
 	sysroot: string @optarg.Verbose @optarg.Value["<dir>"] = ""
 }
 
-/// How a program is optimized. -O1 has TPDE compile each function, but links those LLVM compiled already; -O2 has LLVM
+/// Build modes. -O1 has TPDE compile each function, but links those LLVM compiled already; -O2 has LLVM
 /// compile each, and counts over -O1; -Og has LLVM compile each unoptimized, its lines and locals kept, and counts over
 /// both. With no level given where CI is not set, TPDE compiles a module until a command finds it unchanged, then LLVM.
-class Levels @optarg.Cc {
+class Modes @optarg.Cc {
 	/// compile fast, run slower (default in CI)
 	O1: bool @optarg.Verbose @optarg.Group = process.env("CI") != null
 	/// compile slower, run faster
@@ -130,20 +129,13 @@ class Levels @optarg.Cc {
 	Os: bool @optarg.Verbose = false
 	/// with -release, support x86-64 CPUs from before 2009
 	baseline: bool @optarg.Verbose = false // those that lack x86-64-v2
-}
-
-/// The platforms run by node.
-class Node @optarg.Cc {
 	/// compile to WebAssembly, which runs in Node
 	wasm: bool @optarg.Group = false
-	/// compile to JavaScript, which runs in Node
-	js: bool = false
 }
 
 /// The options of the commands that build a program.
 export class Compile @optarg.Cc {
-	...Levels
-	...Node
+	...Modes
 	headers: ...Headers
 	...Backend
 }
@@ -181,8 +173,7 @@ class Target @optarg.Cc {
 
 /// Run's options as help orders them, -target with the other platforms.
 class RunHelp @optarg.Cc {
-	...Levels
-	...Node
+	...Modes
 	...Target
 	...Headers
 	...Backend
@@ -232,7 +223,7 @@ class Report { args: string[] @optarg.Rest @optarg.Value["<title> [file ...]"] =
 /// print the agent skill for writing Bober
 class Skill {}
 
-// Without -release, -wasm or -js it makes no program: with no file it links the package's image, with one it writes its
+// Without -release or -wasm it makes no program: with no file it links the package's image, with one it writes its
 // module's object, by TPDE or with -O2 by LLVM.
 /// build a program with -release, without running it
 export class Build @optarg.Cc {
@@ -257,8 +248,7 @@ class Output @optarg.Cc {
 /// Build's options as help orders them, as RunHelp.
 class BuildHelp @optarg.Cc {
 	...Output
-	...Levels
-	...Node
+	...Modes
 	...Target
 	...Headers
 	...Backend
@@ -772,7 +762,7 @@ function command(c: Command): i32 {
 			if (named) {
 				elsewhere(file, args())
 			}
-			const program = f.release || f.wasm || f.js
+			const program = f.release || f.wasm
 			if (file == "" && here == null) {
 				throw new CompileError("bober build: there is no bober.pkg in this directory or above; name the file to "
 					+ "build: bober build -release <file>")
@@ -783,10 +773,10 @@ function command(c: Command): i32 {
 					+ "`bober build -release`\n")
 			}
 			const main = if (named || file == "") mainOf() else source(file)
-			if (c.o == "" && (c.emitLLVM || f.wasm || f.js)) {
+			if (c.o == "" && (c.emitLLVM || f.wasm)) {
 				throw new CompileError("bober build: name the output with `-o <file>`")
-			} else if (f.wasm || f.js) {
-				toTarget(main, false, f, given(c.o))
+			} else if (f.wasm) {
+				toWasm(main, false, f, given(c.o))
 			} else if (f.release && c.emitLLVM) {
 				inspectProgram(main, given(c.o), f)
 			} else if (f.release) {
@@ -1190,7 +1180,7 @@ class TestCache {
 export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
 	names = new HashMap[string, Set[string]](), explain = false):
 	(() => [i32, string] throws CompileError | IoError)[] throws IoError | ParseError {
-	const code = if (f.wasm || f.js) ""
+	const code = if (f.wasm) ""
 		else [`${compilerId()}`, `${f.release}`, `${f.tuned.ranges}`, ...f.headers.I, "--",
 			...args].map(quoted).join(" ")
 	const held = mains.map(main => hold(main, code, names.get(main), explain))
@@ -1290,7 +1280,7 @@ function hold(main: string, code: string, selected: Set[string] | null, explain:
 		lock = l
 		l.lock(false, true)
 		let kept: TestCache | null = null
-		let miss = if (code == "") "caching disabled for JS/Wasm" else "no previous result"
+		let miss = if (code == "") "caching disabled for Wasm" else "no previous result"
 		try {
 			const k = decodeJson[TestCache](readFile(`${dir}/kept/${flat(main)}`))
 			if (code != "" && k.code == code) {
@@ -1343,7 +1333,7 @@ function together(mains: string[], f: Compile): Builder {
 	return main => {
 		if (!commands.has(main)) {
 			const w = world(main)
-			const g = if (f.wasm || f.js || f.release) [main] else mains.filter(x => x == main || w.includes(normal(x)))
+			const g = if (f.wasm || f.release) [main] else mains.filter(x => x == main || w.includes(normal(x)))
 			let c: Builder = x => build(x, true, f, "run")
 			if (g.length > 1) {
 				try {
@@ -1583,16 +1573,16 @@ function hasTests(path: string, names: TestNames): bool {
 /// sysroot's, the image by the link pin says. Throws the errors, or what failed, as a CompileError or IoError.
 export function build(main: string, tests: bool, f: Compile,
 	pin: Pin): string[] throws CompileError | IoError | ParseError {
-	if (f.wasm || f.js) {
+	if (f.wasm) {
 		// of its path too, as another of its name may run at once
 		const at = `${product(main)}.${formatInt(hash(rooted(main)), 16)}${if (tests) ".test" else ""}`
-		return toTarget(main, tests, f, at + (if (f.js) ".mjs" else ".wasm"), true)
+		return toWasm(main, tests, f, at + ".wasm", true)
 	}
 	return programs([main], tests, f, pin)(main)
 }
 
 /// The last build's inputs and tests in declaration order, each its name and the hash of the code it runs
-/// (Reached). JS and Wasm use just the names for selection, without input files or hashes.
+/// (Reached). Wasm uses just the names for selection, without input files or hashes.
 let built: string[] = []
 let hashes: [string, string][] = []
 /// The sources of the C the builds compiled or found current (newer, cmake).
@@ -2198,14 +2188,13 @@ function marksOf(p: Program): [u64[][], u64] {
 	return [defs.map(ds => unique(ds)), hash(sigs.join(" "))]
 }
 
-/// Compiles the program of main into file, with tests one named *.test.wasm, or .mjs if f.js, monomorphized, of
-/// builtin/'s modules those of the target (targetSource), or in the package those of lib/wasm.bobc or lib/js.bobc. If
-/// own, a file this names, it is put there whole, as another build may be running it; else what is at file is written, a
-/// pipe or link too. Returns the command that runs it.
-export function toTarget(main: string, tests: bool, f: Compile, file: string,
+/// Compiles main to WebAssembly using builtin/wasm or the package's lib/wasm.bobc. Test files end in .test.wasm.
+/// Publish a compiler-owned file atomically as another build may be running it. Write directly to a user-supplied
+/// path, which may be a pipe or symlink. Returns the command that runs it.
+export function toWasm(main: string, tests: bool, f: Compile, file: string,
 	own = false): string[] throws CompileError | IoError | ParseError {
-	bundleName = if (f.js) "js" else "wasm"
-	const p = withRangeLimit(f, () => lower([main], f.headers.I, [], targetSource(f.js)))
+	bundleName = "wasm"
+	const p = withRangeLimit(f, () => lower([main], f.headers.I, [], wasmSource))
 	const m = p.module(normal(main))
 	p.compares = comparing.has(hash(main) | 1)
 	p.hostSums = true
@@ -2213,7 +2202,7 @@ export function toTarget(main: string, tests: bool, f: Compile, file: string,
 		mono(p, m)
 	} catch (e: CompileError) {
 		if (compares(p, main)) {
-			return toTarget(main, tests, f, file, own)
+			return toWasm(main, tests, f, file, own)
 		}
 		throw e
 	}
@@ -2224,30 +2213,19 @@ export function toTarget(main: string, tests: bool, f: Compile, file: string,
 	mkdirAll(parent(file))
 	const host = rooted(join(root, if (packaged()) "lib/host.mjs" else "builtin/wasm/host.mjs"))
 	const tmp = if (own) `${file}.${getpid()}` else file
-	if (f.js) {
-		js(p, m, tests, tmp)
-	} else {
-		wasm(p, m, tests, tmp)
-	}
+	wasm(p, m, tests, tmp)
 	if (own) {
 		rename(tmp, file)
 	}
-	return ["node", ...(if (f.js) [] else ["--experimental-wasm-jspi"]), host, rooted(file)]
+	return ["node", "--experimental-wasm-jspi", host, rooted(file)]
 }
 
-/// The source of the module at path for WebAssembly, or JavaScript if toJs: of builtin/'s, builtin/js/'s where it has
-/// one if toJs, else builtin/wasm/'s where it has one.
-function targetSource(toJs: bool): (path: string) => string | null {
-	const dirs = if (toJs) ["builtin/js", "builtin/wasm"] else ["builtin/wasm"]
-	return (path: string) => {
-		for (const d of if (builtin(path)) dirs else []) {
-			const s = readSource(join(root, d, base(path)))
-			if (s != null) {
-				return s
-			}
-		}
-		return readSource(path)
+/// Prefer the WebAssembly implementation of a builtin when there is one.
+function wasmSource(path: string): string | null {
+	if (builtin(path)) {
+		return readSource(join(root, "builtin/wasm", base(path))) ?? readSource(path)
 	}
+	return readSource(path)
 }
 
 /// What is wrong with an option given to c that its build would ignore, as "`-O2` cannot be used with `-wasm`";
@@ -2263,16 +2241,16 @@ export function ignored(c: Builds): string | null {
 	const mllvm: [string, bool] = ["-mllvm", f.mllvm.length > 0]
 	if (c instanceof Dbg) {
 		return first("cannot be used with `bober dbg`",
-			[...levels, ["-wasm", f.wasm], ["-js", f.js], ["-release", f.release], ["-Os", f.Os],
+			[...levels, ["-wasm", f.wasm], ["-release", f.release], ["-Os", f.Os],
 				["-baseline", f.baseline]])
 	}
-	if (c instanceof Build && c.args.length == 0 && !f.release && !f.wasm && !f.js) {
+	if (c instanceof Build && c.args.length == 0 && !f.release && !f.wasm) {
 		return first("needs a file to build", [["-emit-llvm", ir]])
 			?? first("needs `-release`", [["-o", c.o != ""], ["-shared", c.shared], ["-archive", c.archive], ["-Os", f.Os], ["-baseline", f.baseline]])
 	}
-	if (f.wasm || f.js) {
-		return first(`cannot be used with \`${if (f.js) "-js" else "-wasm"}\``,
-			[["-wasm", f.js && f.wasm], ["-sysroot", f.headers.sysroot != ""], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
+	if (f.wasm) {
+		return first(`cannot be used with \`-wasm\``,
+			[["-sysroot", f.headers.sysroot != ""], ["-release", f.release], ["-Os", f.Os], ["-baseline", f.baseline],
 				["-emit-llvm", ir], ["-shared", shared], ["-archive", archived], ...levels, mllvm])
 	}
 	const llvm = f.release || ir || !build || f.O2
@@ -4030,11 +4008,8 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	return [libs, lists]
 }
 
-/// The bundle command, which dist.sh runs in the repo: writes the bundle of builtin/'s and std/'s modules, lowered
-/// from source, to lib/std.bobc (src/lift.bob), and so for WebAssembly to lib/wasm.bobc and for JavaScript to
-/// lib/js.bobc, which all must check for, with their host, lib/host.mjs; and compiles the C they link into lib: the run
-/// time's objects, the archive std.a of their glue, and their C libraries' archives; and the launcher's object, linked
-/// too but on macOS (launchCommand). lib/target names what for.
+/// dist.sh packages the native and WebAssembly bundles of builtin and std with the WebAssembly host. It also
+/// needs the native runtime, std.a and its C libraries, and the launcher (only its object on macOS).
 function pack(lib: string) {
 	const paths = [...glob("std/**/*.bob"), ...glob("builtin/*.bob")].filter(f => !endsWith(f, ".test.bob"))
 	const p = lower(paths)
@@ -4051,8 +4026,7 @@ function pack(lib: string) {
 		save(join(lib, base(a)), readFile(a))
 	}
 	save(join(lib, "std.bobc"), bundle(p, compilerId()))
-	save(join(lib, "wasm.bobc"), bundle(lower(paths, [], [], targetSource(false)), compilerId()))
-	save(join(lib, "js.bobc"), bundle(lower(paths, [], [], targetSource(true)), compilerId()))
+	save(join(lib, "wasm.bobc"), bundle(lower(paths, [], [], wasmSource), compilerId()))
 	save(join(lib, "host.mjs"), readFile("builtin/wasm/host.mjs"))
 	save(join(lib, "target"), `${targetName}\n`)
 }
