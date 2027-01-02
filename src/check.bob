@@ -33,7 +33,7 @@ import { treeOf } from "./cache"
 import { graph } from "./graph"
 import { Dir, Identity, Package, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, FixedArray, I32, Kind as TypeKind, Null, String, String16, String32, Type,
-	U8, UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, errorsKnown, fields, fillWith,
+	U8, U32, UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, errorsKnown, fields, fillWith,
 	integerBase, integerBounds, integerOf, itemOf, iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
 	pointBase, promoter, rangeParts, ranks, readonlyOf, setOf, small, sources, spells, torn } from "./type"
 import { idOf } from "../std/hash"
@@ -1416,6 +1416,12 @@ export class Binding implements Ref {
 	static = false
 	/// For a const of a param's kind, as `const k = typeInfo[T].kind`, the binding narrowing the param ([Reflection]).
 	kindOf: Binding | null = null
+	/// A local const holding a reflected length supplies a size parameter, including to a closure.
+	length: Type | null = null
+	/// An immutable descriptor identifies one list per property, even when two have identical types.
+	listOwner: Type | null = null
+	/// Whether the value can vary between unrolled iterations, including through a const alias.
+	iteration = false
 	/// The descriptor whose type this binding introduces, or whose name it holds.
 	reflected: Binding | null = null
 	/// The signature a methodFits guard lets a read use, independent of the descriptor's declared type.
@@ -1593,6 +1599,8 @@ class Facts {
 
 /// The function, method, arrow or test being checked.
 class Fn {
+	/// The statement or conditional operand that evaluates local array sizes.
+	sizeSite: Node | null = null
 	/// The declared result, null where inferred from the returns.
 	result: Type | null
 	/// The result of a function beside this one, an arrow, which its own takes where every return fits it.
@@ -1669,6 +1677,8 @@ class Checker {
 	private depth = 0
 	/// Fresh types introduced by local descriptors and unrolled loops.
 	private localTypes: Type[] = []
+	/// Fresh type parameters whose values vary between unrolled iterations.
+	private loopTypes: Type[] = []
 	/// In a local class's body, the function depth it is declared at, whose locals but types it cannot capture
 	/// ([Classes and interfaces]); else -1.
 	private wall = -1
@@ -2546,7 +2556,9 @@ class Checker {
 				this.locals.enter()
 				const ps = this.paramsOf(n)
 				this.typeParams(n, ps, true)
-				const a = this.distinct(n, this.typeExpr(n.parts![n.parts!.length - 1]), ps)
+				const rhs = n.parts![n.parts!.length - 1]
+				const a = this.distinct(n, this.typeExpr(rhs), ps)
+				t.iteration = dependsOnIteration(rhs, this.loopTypes)
 				this.locals.leave()
 				t.type = a
 				t.params = ps
@@ -2671,8 +2683,19 @@ class Checker {
 			// Of C's value, a top-level const is of the type written ([C headers]).
 			literal = if (n.t.kind == "const" && b != null && !ruled) this.literal(init, v, declared) else null
 			if (declared != null) {
-				this.fit(v, declared, init)
-				t = literal ?? declared
+				// A metadata list may be viewed without a length. An explicit fixed
+				// length that depends on specialization is checked when binding it.
+				const list = v.kind == "fixed" && holdsType(v) && b != null && !b.mutable
+				if (list && declared.kind == "array") {
+					this.fit(v, declared, init)
+					t = if (v.params == null) Type.fixed(declared.params![0], v.n)
+						else Type.sized(declared.params![0], v.params[0])
+				} else if (list && v.params != null && declared.kind == "fixed" && declared.params == null) {
+					this.fit(Type.fixed(v.base!, declared.n), declared, init)
+				} else {
+					this.fit(v, declared, init)
+					t = literal ?? declared
+				}
 			} else {
 				const w = if (n.t.kind == "const" && v.isUntyped() && isConstant(init)) v
 					else v.widen(n.t.kind == "let")
@@ -2710,9 +2733,24 @@ class Checker {
 			b.static = this.isStatic(init)
 			b.reflectedSource = b.static && reflectedSource(init)
 			b.kindOf = this.kindOf(init)
+			// A loop over lists binds an iteration value without introducing a fresh type.
+			b.iteration = b.static && dependsOnIteration(init, this.loopTypes)
+			if (t == I32 && b.static) {
+				const count = this.lengthOf(init)
+				if (count != null) {
+					// Keep the local for lowering, and its origin for comparing array types.
+					if (count.kind == "literal" || isTok(unparen(init), "ident")) {
+						b.length = count
+					} else {
+						b.length = { ...new Type("param"), base: U32, params: [count] }
+						names.set(b.length, this.text(pattern.t))
+					}
+				}
+			}
 			if (t.isString()) {
 				b.reflected = this.memberOfBinding(init)
 			} else if (b.static) {
+				if (holdsType(t)) { b.listOwner = this.listOwner(init) }
 				this.bindMember(pattern, b)
 			}
 			b.fresh = init.kind == "new" && t.kind == "class"
@@ -3830,14 +3868,22 @@ class Checker {
 		return open
 	}
 
+	/// Keep a reflected length with the code that needs it. In particular a
+	/// conditional operand must not evaluate selections on the other path.
+	private atSite[T, E](p: Node, check: () => T throws E): T throws E {
+		const f = this.fn
+		if (f == null) { return check() }
+		const outer = f.sizeSite
+		f.sizeSite = p
+		try { return check() } finally { f.sizeSite = outer }
+	}
+
 	/// Checks a statement, and returns whether its end is reachable. Where it fails, the names it declares fail where
 	/// used, and its end is reachable unless it was to jump.
 	private stmt(p: Node): bool {
 		this.c = ""
 		let open = true
-		if (this.apart(() => {
-			open = this.statement(p)
-		})) {
+		if (this.apart(() => { open = this.atSite(p, () => this.statement(p)) })) {
 			return open
 		}
 		this.fail(p)
@@ -3929,11 +3975,16 @@ class Checker {
 				if (unrolled && (mutable || p.parts![1].kind != "token")) {
 					this.report(start(p.parts![1]), "use a single `const` binding to iterate over compile-time data")
 				}
+				const first = this.loopTypes.length
 				if (bound) {
 					this.generic(p.parts![1], xs, unrolled && !mutable)
 				}
 				this.forget(p.parts![3], true)
-				this.loop(p.parts![3], [])
+				try {
+					this.loop(p.parts![3], [])
+				} finally {
+					while (this.loopTypes.length > first) { this.loopTypes.pop() }
+				}
 				this.locals.leave()
 			case "switch":
 				const mark = this.undo.length
@@ -4414,6 +4465,7 @@ class Checker {
 		const b = this.locals.get(this.text(pattern.t))!
 		b.static = static
 		b.reflectedSource = static && reflectedSource(p)
+		b.iteration = static
 		if (!static) {
 			return
 		}
@@ -4424,7 +4476,7 @@ class Checker {
 			// additional constraints (e.g. the alternatives of a union).
 			const selected = p.kind == "member" && p.parts![1].ref instanceof Selection
 			const of = if (selected) standsFor(p.parts![0].type!) else null
-			b.type = meta(this.freshMember(pattern, of, if (of == null) "" else this.text(p.parts![1].t)))
+			b.type = meta(this.freshMember(pattern, b, of, if (of == null) "" else this.text(p.parts![1].t)))
 			pattern.type = b.type
 		}
 	}
@@ -4441,7 +4493,7 @@ class Checker {
 		} else if (m.type != Meta) {
 			return
 		}
-		const d = this.freshMember(pattern, m?.owner ?? null, m?.collection ?? "")
+		const d = this.freshMember(pattern, b, m?.owner ?? null, m?.collection ?? "")
 		b.reflected = b
 		const bound = Type.object(members(t).map(f => if (f.name == "type") ({ ...f, type: meta(d) }) else f))
 		b.type = if (b.type!.hasNull()) bound.nullable() else bound
@@ -4449,7 +4501,7 @@ class Checker {
 	}
 
 	/// Two bindings may select different members of the same owner.
-	private freshMember(pattern: Node, of: Type | null, member: string): Type {
+	private freshMember(pattern: Node, b: Binding, of: Type | null, member: string): Type {
 		const d: Type = {
 			...new Type("param"),
 			text: member,
@@ -4457,6 +4509,7 @@ class Checker {
 			base: if (of == null) null else if (member == "members" && of.kind != "param") of else partOf(of, member)
 		}
 		this.localTypes.push(d)
+		if (b.iteration) { this.loopTypes.push(d) }
 		names.set(d, this.text(pattern.t))
 		if (member == "methods") {
 			d.base = methodSignature(d, of!.underlying())
@@ -5204,11 +5257,13 @@ class Checker {
 				const waits = (v: Node) => others.length > 0 && isArrow(v)
 				const called = this.called
 				const { all } = this.cases(p, (v: Node, at: Tok) => {
-					if (beside || waits(v)) {
-						this.besides(v, want ?? Type.union(others.map(o => o.type!)))
-					} else {
-						this.expr(v, want)
-					}
+					this.atSite(v, () => {
+						if (beside || waits(v)) {
+							this.besides(v, want ?? Type.union(others.map(o => o.type!)))
+						} else {
+							this.expr(v, want)
+						}
+					})
 				}, waits)
 				this.kept(called)
 				if (bodies.length == 0) {
@@ -5276,7 +5331,7 @@ class Checker {
 	private branch(p: Node, ns: Narrowing[], want: Type | null, beside = false): Type {
 		const mark = this.undo.length
 		this.narrow(ns)
-		const t = if (beside) this.besides(p, want) else this.expr(p, want)
+		const t = this.atSite(p, () => if (beside) this.besides(p, want) else this.expr(p, want))
 		this.restore(mark)
 		return t
 	}
@@ -5702,7 +5757,7 @@ class Checker {
 			case "as": return this.cast(n)
 			case "??":
 				const l = this.expr(a, if (want == null) null else want.nullable())
-				const r = this.expr(b, want ?? l.nonNull())
+				const r = this.atSite(b, () => this.expr(b, want ?? l.nonNull()))
 				const t = this.shared([a, b], [if (l.hasNull()) l.nonNull() else this.never(l, n.t), r], want, [n.t.loc, n.t.loc])
 				this.convert(a, t.nullable())
 				this.convert(b, t)
@@ -5800,7 +5855,7 @@ class Checker {
 		const b = n.parts![1]
 		const r0 = if (literals(a)) this.expr(b, null) else null // as in binary
 		const l = if (n.kind == "chain") this.compare(a, true) else this.expr(a, context(r0) ?? (if (r0?.isUntyped() == true) null else r0))
-		const r = r0 ?? this.expr(b, context(l) ?? l)
+		const r = r0 ?? this.expr(b, context(l) ?? listView(l))
 		const op = n.t.kind
 		if (op == "==" || op == "!=") {
 			const j = compared(l, r)
@@ -5887,7 +5942,7 @@ class Checker {
 			const mark = this.undo.length
 			const called = this.called
 			this.narrow(if (op == "&&") a.yes else a.no)
-			const b = this.facts(p.parts![1])
+			const b = this.atSite(p.parts![1], () => this.facts(p.parts![1]))
 			this.restore(mark)
 			this.kept(called)
 			const l = boolOf(p.parts![0])
@@ -6203,7 +6258,7 @@ class Checker {
 			return t
 		}
 		const same = erased(v) == erased(t) || stored(erased(v)) == t
-		if (!scalars && !same && !v.fits(t) && !t.fits(constraint(v))) {
+		if (!scalars && !same && !fitsView(v, t) && !t.fits(constraint(v))) {
 			throw this.error(n.t.loc, `cannot cast ${phrase(v)} to \`${show(t)}\`${
 				if (t == String && isScalar(v)) "; use a template string" else ""}`)
 		}
@@ -6249,8 +6304,9 @@ class Checker {
 			a.ref = typeInfoBinding
 			const arg = n.parts![1]
 			// Keep the parameter identity across successive narrowing tests and allow an open generic as a tag.
-			arg.type = if (isTok(arg, "ident") || arg.kind == "member") this.named(arg)[0] else this.typeOfExpr(arg)
-			n.type = meta(arg.type!)
+			arg.type = this.atSite(arg, () => if (isTok(arg, "ident") || arg.kind == "member") this.named(arg)[0]
+				else this.typeOfExpr(arg))
+			n.type = meta(arg.type)
 			this.checkStatic(n)
 			return n.type!
 		}
@@ -6362,25 +6418,52 @@ class Checker {
 		return n.type!
 	}
 
-	/// The type of selection n on o, or the object literal type an embedded field takes when assigned.
-	private field(o: Type, n: Node, assigned: bool): Type {
-		const [a, name] = n.parts!
-		const t = if (isTypeValue(o) && !typeName(a)) this.reflection(o, name, assigned)
-			else this.selection(o, name, assigned, isTok(a, "this"), this.key(name.t))
-		name.type = t
-		return t
+	/// Identity of an immutable metadata receiver. Repeated selections and
+	/// aliases of it have the same size, independently of their evaluation sites.
+	private listOwner(p: Node): Type | null {
+		const q = unparen(p)
+		if (q.kind == "postfix" && q.t.kind == "!") { return this.listOwner(q.parts![0]) }
+		const b = q.ref
+		if (b instanceof Binding && !b.mutable) {
+			if (b.listOwner == null) {
+				b.listOwner = new Type("param")
+				names.set(b.listOwner, this.text(q.t))
+			}
+			return b.listOwner
+		}
+		if (q.kind != "index" && q.kind != "member" || q.parts!.length != 2) { return null }
+		const [a, name] = q.parts!
+		const key = if (q.kind == "member" || isTok(name, "string")) this.key(name.t) else this.constant(name)
+		if (key == null || a.type == null || !holdsType(a.type)) { return null }
+		const owner = standsFor(a.type!) ?? this.listOwner(a)
+		return if (owner == null) null else Type.derived(owner, key, null)
 	}
 
 	/// Dot and constant string selection write the same slot. An inline slot
 	/// accepts a literal of its storage shape and keeps its nominal type on reads.
-	private selection(o: Type, name: Node, assigned: bool, own: bool, key: string): Type {
-		const m = this.member(o, name, assigned, own, key)
-		const t = if (assigned) inlineType(o, key) else null
-		// Only a shared inline layout can be initialized with one structural literal.
-		if (assigned && t == null && arms(o).some(a => inlineType(a, key) != null)) {
-			throw this.error(name.t.loc, `no common embedded storage for \`${key}\` on \`${show(o)}\``)
+	private field(o: Type, n: Node, assigned: bool, literal: string | null = null): Type {
+		const [a, name] = n.parts!
+		const key = literal ?? this.key(name.t)
+		const view = n.kind == "member" && isTypeValue(o) && !typeName(a)
+		let t = if (view) this.reflection(o, name, assigned)
+			else this.member(o, name, assigned, isTok(a, "this"), key)
+		if (assigned && !view) {
+			const slot = inlineType(o, key)
+			if (slot == null && arms(o).some(a => inlineType(a, key) != null)) {
+				throw this.error(name.t.loc, `no common embedded storage for \`${key}\` on \`${show(o)}\``)
+			}
+			if (slot != null) { t = embedding(slot) }
 		}
-		return if (t != null) embedding(t) else m
+		if (t.kind == "array" && holdsType(t) && (view || holdsType(o))) {
+			// A list carries a symbolic size. Only evaluating the selection can
+			// determine it, including any checks along the way to its receiver.
+			const owner = standsFor(o) ?? this.listOwner(a)
+			const count = if (owner == null) ({ ...new Type("param"), base: U32 })
+				else Type.derived(owner, key + ".length", U32)
+			t = Type.sized(t.params![0], count)
+		}
+		if (n.kind == "member" || isTok(name, "string")) { name.type = t }
+		return t
 	}
 
 	/// The type of a member of a Type standing for t where it says more than builtin/type.bob's ([Reflection]).
@@ -6546,13 +6629,11 @@ class Checker {
 		}
 		const i = args[0]
 		if (isTok(i, "string")) {
-			const m = this.selection(o, i, assigned, isTok(n.parts![0], "this"), this.key(i.t))
-			i.type = m
-			return m
+			return this.field(o, n, assigned)
 		}
 		const t = this.value(i)
 		if (isTok(i, "ident") && t.kind == "literal" && t.base == String) {
-			return this.selection(o, i, assigned, isTok(n.parts![0], "this"), unquoted(t.text))
+			return this.field(o, n, assigned, unquoted(t.text))
 		}
 		const r = this.byName(o, n, assigned) ?? this.paramAt(n.parts![0], this.constant(i))
 		if (r != null) {
@@ -6920,7 +7001,7 @@ class Checker {
 	}
 
 	private array(n: Node, want: Type | null): Type {
-		const w = aim(want, ["array", "fixed", "tuple"])
+		const w = aim(if (this.beside == n) listView(want) else want, ["array", "fixed", "tuple"])
 		const len = if (w?.kind == "fixed") w!.params?.at(0) else null // T[N]'s N
 		const spreads = n.parts!.some(e => isSpread(e))
 		const inferred = len != null && len.mentions(this.inferring) && !spreads // of the literal's length
@@ -7285,6 +7366,7 @@ class Checker {
 			}
 		}
 		this.fn = f
+		f.sizeSite = body
 		let t = Null
 		try {
 			const r = if (body.kind == "block") this.naming(() => this.body(body, f), true)[0]
@@ -7401,6 +7483,25 @@ class Checker {
 			cur = cur.parts![0]
 		}
 		return r
+	}
+
+	/// The size parameter of a reflected list, also through an immutable local.
+	private lengthOf(p: Node): Type | null {
+		const q = unparen(p)
+		if (isTok(q, "ident")) {
+			const b = this.find(this.text(q.t))
+			if (b?.length == null) { return null }
+			q.ref = this.lookup(q.t, false)
+			return b!.length
+		}
+		if (q.kind != "member" && !(q.kind == "index" && q.parts!.length == 2 && isTok(q.parts![1], "string"))
+			|| this.key(q.parts![1].t) != "length") { return null }
+		if (q.type == null) { this.expr(q, null) }
+		const xs = q.parts![0].type
+		if (q.type != I32 || xs == null || !holdsType(xs)) { return null }
+		if (xs.kind == "fixed") { return xs.params?.at(0) ?? Type.literal(`${xs.n}`, U32) }
+		// A conditional or an explicit array view can hide its selected list's size.
+		return if (xs.kind == "array" && this.isStatic(q)) ({ ...new Type("param"), base: U32 }) else null
 	}
 
 	/// The type that type expression p stands for.
@@ -7615,6 +7716,29 @@ class Checker {
 				}
 				if (ps0.length == 1) {
 					return Type.array(this.applied(base, ps, [], a))
+				}
+				const count = if (n == null && ps.length == 0 && ps0.length == 2) this.lengthOf(ps0[1]) else null
+				if (count != null) {
+					const length = unparen(ps0[1])
+					if (dependsOnIteration(length, this.loopTypes)) {
+						throw this.error(start(length), "an array length cannot depend on a loop binding")
+					}
+					const stmt = this.fn?.sizeSite
+					if (stmt == null) {
+						throw this.error(start(length), "a reflected length must be local to a function")
+					}
+					// Each read needs its own slot, even if another branch reads the
+					// same list. Array compatibility uses their shared origin.
+					let size = count
+					if (count.kind != "literal") {
+						if (!isTok(length, "ident")) {
+							size = { ...new Type("param"), base: U32, params: [count] }
+							stmt.sizes ??= []
+							stmt.sizes.push([size, length])
+						}
+						this.localTypes.push(size)
+					}
+					return Type.sized(this.applied(base, ps, [], a), size)
 				}
 				if (n != null && ps.length == 0) { // else a generic's type arg
 					const len = small(n)
@@ -8218,8 +8342,9 @@ class Checker {
 		if (v == Null && t.kind == "param" && this.holders.some(h => h.narrowed == Null && memberOf(h.type!, t))) {
 			return true
 		}
-		const fits = v.fits(t, part)
-		if (fits && !v.fitsStrictly(t)) {
+		const source = viewedAs(v, t)
+		const fits = source.fits(t, part)
+		if (fits && !source.fitsStrictly(t)) {
 			this.misfits.push([v, t, { ...at }, unfit ?? (() => mismatch(t, v))])
 		}
 		return fits
@@ -8364,7 +8489,8 @@ class Checker {
 	private shared(ps: Node[], ts: Type[], want: Type | null, ats: Loc[]): Type {
 		let fit = want != null
 		for (const i of 0 ... ps.length - 1) {
-			fit = fit && (this.valueIn(ps[i], ts[i], want!)?.fits(want!) ?? false)
+			const v = if (fit) this.valueIn(ps[i], ts[i], want!) else null
+			fit = v != null && fitsView(v, want!)
 		}
 		if (fit && want != null) {
 			for (const i of 0 ... ts.length - 1) {
@@ -8382,7 +8508,7 @@ class Checker {
 
 	/// What a and b join to.
 	private joined(a: Type, b: Type, at: Loc): Type {
-		const t = a.join(b)
+		const t = joinedLists(a, b)
 		if (t == null) {
 			throw this.error(at, `${phrase(a)} and ${phrase(b)} have no common type`)
 		}
@@ -8856,6 +8982,36 @@ export function fieldParameter(t: Type): bool {
 	return t.kind == "object" && holdsType(t) && t == elementOf(Meta.member("fields")!)
 }
 
+/// Immutable lists of metadata can be compared or iterated together even
+/// when their individual lengths differ or are not known until specialization.
+function joinedLists(a: Type, b: Type): Type | null {
+	const t = a.join(b)
+	if (t != null || !holdsType(a) || !holdsType(b)) { return t }
+	return listView(a)!.join(listView(b)!)
+}
+
+function listView(t: Type | null): Type | null {
+	if (t == null || t.kind != "fixed" && t.kind != "union") { return t }
+	const xs = t.nonNull()
+	if (xs.kind != "fixed" || !holdsType(xs)) { return t }
+	const view = Type.array(xs.base!)
+	return if (t == xs) view else view.nullable()
+}
+
+function viewedAs(v: Type, t: Type): Type {
+	return if ((v.kind == "fixed" || v.kind == "union") && t.nonNull().kind == "array") listView(v)! else v
+}
+
+function fitsView(v: Type, t: Type): bool { return viewedAs(v, t).fits(t) }
+
+/// A size can depend on an iteration through either a static value or
+/// the type of a runtime value, as in typeof v[f.name].
+function dependsOnIteration(p: Node, types: Type[]): bool {
+	if (p.ref instanceof Binding && p.ref.iteration) { return true }
+	if (p.type != null && dependsOnLocal(p.type, types)) { return true }
+	return p.parts?.some(q => dependsOnIteration(q, types)) ?? false
+}
+
 function descriptorFunction(t: Type): bool {
 	return t.kind == "function" && (t.types ?? noTypes).some(fieldParameter)
 }
@@ -8869,7 +9025,7 @@ function reflectedSource(p: Node): bool {
 	if (r instanceof Selection) {
 		return r.member != null || ["_.fields", "_.declaredFields", "_.methods", "_.statics", "_.constructor"].includes(r.key)
 	}
-	return q.kind == "index" && q.parts![0].type?.kind == "array" && reflectedSource(q.parts![0])
+	return q.kind == "index" && ["array", "fixed"].includes(q.parts![0].type?.kind ?? "") && reflectedSource(q.parts![0])
 }
 
 /// The member collection described by a record with an exact owner and kind ([Reflection]).
@@ -9473,7 +9629,7 @@ export function compared(a: Type, b: Type): Type | null {
 	if (a == UntypedInt && b.kind == "range" && b.alias != null) { return b }
 	if (b == UntypedInt && a.kind == "range" && a.alias != null) { return a }
 	const both = a.either(b)
-	const j = if (both != null) both[0] else a.join(b)
+	const j = if (both != null) both[0] else joinedLists(a, b)
 	const set = (t: Type) => Type.union(t.alternatives().map(opened))
 	const o = if (j == null) set(a).join(set(b)) else null
 	// with the param itself, as its arg may be of a type that only fits the set's
