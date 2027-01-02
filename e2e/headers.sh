@@ -61,8 +61,17 @@ X
 # Exercise a relative compiler root without writing to the installation.
 pkg=$(cd "$(dirname "$bober")/.." && pwd -P)
 if [ -f "$pkg/lib/version" ]; then
-	for d in builtin std vendor src lib; do ln -s "$pkg/$d" "$d"; done
+	for d in builtin std src lib; do ln -s "$pkg/$d" "$d"; done
 	[ ! -d "$pkg/build/musl" ] || ln -s "$pkg/build/musl" build/musl
+	# A project's other vendored headers still need its own include directories.
+	mkdir -p vendor/mylib
+	for d in "$pkg"/vendor/*; do ln -s "$d" vendor/; done
+	echo '#include <number.h>
+static inline int twice(void) { return 2 * number(); }' > vendor/mylib/twice.h
+	echo 'import { twice } from "./vendor/mylib/twice.h"
+function main() { print(twice()) }' > vendored.bob
+	"$bober" run -I app vendored.bob > result
+	grep -qx 84 result
 	echo '#error working directory header' > stdint.h
 	"$bober" run -I app decimal.bob > result
 	grep -qx 42 result

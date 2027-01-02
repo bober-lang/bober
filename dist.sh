@@ -24,6 +24,8 @@ build/bin/bober compile-runtime build/dist/bober/lib
 	find vendor/monocypher vendor/mpdecimal vendor/sqlite vendor/mlkem-native vendor/mldsa-native \
 		vendor/mbedtls/include vendor/mbedtls/tf-psa-crypto -name '*.h' -o -name '*.inc'
 } | tar -cf - -T - | tar -xf - -C build/dist/bober
+# Keep a project's directory-wide commands out of an installation unpacked inside it.
+echo '{"name":"@bober-lang/builtin"}' > build/dist/bober/builtin/bober.pkg
 git log -1 --format='bober %h %cs' > build/dist/bober/lib/version
 cp -R skills LICENSE build/dist/bober/
 build/bin/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob > build/dist/bober/spec.xml

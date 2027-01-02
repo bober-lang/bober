@@ -36,6 +36,16 @@ X
 echo both
 "$bober" check app/main.bob lib/lib.bob
 
+# Installed library files inside a project belong to their own packages.
+pkg=$(cd "$(dirname "$bober")/.." && pwd -P)
+if [ -f "$pkg/lib/version" ]; then
+	mkdir -p nested/compiler
+	echo '{"name":"@local/nested"}' > nested/bober.pkg
+	echo 'function main() { print("hello") }' > nested/main.bob
+	cp -R "$pkg/builtin" "$pkg/std" nested/compiler/
+	(cd nested && "$bober" check && "$bober" build)
+fi
+
 cat > errors.bob <<'X'
 const a: i32 = "bad"
 const b: i32 = "bad"
