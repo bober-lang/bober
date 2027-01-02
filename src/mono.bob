@@ -9,13 +9,14 @@ import { combine, hash } from "../std/hash"
 import { ParseError } from "../std/types"
 import { min } from "../std/math"
 import * as decl from "./bc/decl"
+import * as interval from "./bc/interval"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
 import { Imm } from "./bc/op"
 import { Code, ConstComposite, Module, Program, pair } from "./bc/program"
 import { qualified, showType } from "./bc/show"
 import { CompileError, bug } from "./error"
-import { Instances, arrayElement, bases, calledAs, embedded, embeddedType, fieldOf, fits, func, held, heldAs, hidden, memberOwner, projection, redacts, spelledType, tellers, telling } from "./resolve"
+import { Instances, arrayElement, asPart, bases, calledAs, embedded, embeddedType, fieldOf, fits, func, functional, held, heldAs, hidden, memberOwner, projection, redacts, restricted, spelledType, tellers, telling } from "./resolve"
 import { builtin, builtinPath } from "./root"
 
 /// The fact (Names, a, 0) that the code of a module names a, an instance of a generic class.
@@ -68,6 +69,7 @@ export class Mono {
 	private lowUnions: i32[] = []
 	/// Per object type, as conc holds it; 0 while its fields are lowered.
 	private structs = new HashMap[i32, i32]()
+	private restrictions = new HashMap[i32, bool]()
 	private main = 0
 	private units: bool
 	/// If units, whether each module's turn lists it, as nothing made later changes it, rather than finish.
@@ -745,7 +747,11 @@ export class Mono {
 		for (const j of 0 ... (if (c == null) 0 else c.ops.length) - 1) {
 			const o = c!.ops[j]
 			if ((o == op.CallMethod || o == op.Field || o == op.SetField) && info[j] >= 0) {
-				out.append([op.Field, if (o == op.SetField) p.lists[info[j]][0] else info[j], c!.a(j)])
+				const store = if (o == op.SetField) p.lists[info[j]] else noTypes
+				out.append([op.Field, if (store.length > 0) store[0] else info[j], c!.a(j)])
+				// A deferred adaptation contributes the same conversions to the
+				// world of reachable objects as an explicit cast would.
+				if (store.length > 2) { out.append([op.Cast, store[1], store[2]]) }
 			}
 			if (o == op.Taken && info[j] >= 0) {
 				out.append([op.Field, info[j], c!.a(j)]) // as the store after it
@@ -1476,9 +1482,9 @@ export class Mono {
 			throw bug(`the type ${showType(p, t)} is not known at compile time`)
 		} else if (this.ins.nominal(t) == decl.Class) {
 			r = p.type(kind.Named, this.ins.instance(p.a(t), p.b(t)), 0)
-		} else if (k == kind.Union || k == kind.Literal || this.ins.abstract(t)) {
+		} else if (k == kind.Union || restricted(p, t) || this.ins.abstract(t)) {
 			r = p.union(this.ins.flat(t).map(m => this.conc(m)))
-			if (k != kind.Literal) {
+			if (!restricted(p, t)) {
 				if (this.ins.abstract(t) && !this.lowered.includes(t)) {
 					this.lowered.push(t)
 				}
@@ -1637,17 +1643,17 @@ export class Mono {
 		this.facts.set(k, fs)
 	}
 
-	/// A type a value is held as at run time: an object type as the struct its literals make, but one its fields hold
-	/// again as a class of them, made in builtin/type.bob, the same in every program, as a structural type cannot be
-	/// cyclic in the type table.
+	/// An object literal normally becomes a struct. A recursive one needs a class to break the type table cycle.
+	/// An integer-restricted field also needs a distinct receiver tag so a structural store can check the original bounds
+	/// even when other objects have the same lowered fields.
 	private conc(t: i32): i32 throws CompileError {
 		const p = this.p
 		if (p.kind(t) != kind.Object) {
 			return this.low(t)
 		}
 		const found = this.structs.get(t)
-		if (found == 0) {
-			// a field holds it again: a class, its fields' types set once they are lowered
+		if (found == 0 || found == null && this.restrictedStorage(t)) {
+			// Give the class its identity before lowering its fields, which may refer back to it.
 			const m = p.module(builtinPath("type"))
 			const c = p.decl(m, -1, showType(p, t), decl.Class, t)
 			const names = p.names[p.b(t)]
@@ -1656,6 +1662,8 @@ export class Mono {
 			}
 			this.dispatches.push(c)
 			this.structs.set(t, p.type(kind.Named, c, 0))
+		} else if (found == null) {
+			this.structs.set(t, 0)
 		}
 		if (found != null) {
 			// Of one made a struct, its fields lowered again, which notes what they lowered for what lowers t now.
@@ -1664,7 +1672,6 @@ export class Mono {
 			}
 			return this.structs.get(t)!
 		}
-		this.structs.set(t, 0)
 		const r = p.holding(t, x => this.low(x))
 		const c = this.structs.get(t)!
 		if (c == 0) {
@@ -1771,6 +1778,11 @@ export class Mono {
 				x.at = c.pos[j]
 				this.given(m, x, info[j], c.a(j))
 				to = x
+			} else if (o == op.Is && info[j] >= 0 && p.kind(c.a(j)) == kind.Range) {
+				const x = to ?? copied(j)
+				x.at = c.pos[j]
+				this.inRange(x, info[j], c.a(j))
+				to = x
 			} else if (o == op.Is && info[j] >= 0 && p.kind(c.a(j)) != kind.Literal && telling(p, c.a(j))) {
 				const fn = this.told(m, info[j], c.a(j), [])
 				if (to == null) {
@@ -1780,8 +1792,11 @@ export class Mono {
 				}
 			} else if ((o == op.Field || o == op.SetField)
 				&& r >= 0
-				&& (this.needsDispatch(r, c.a(j))
-					|| store.length > 0 && this.ins.flat(r).some(x => this.respells(this.ins.owner(x, c.a(j)), c.a(j), store[1])))) {
+				&& (store.length > 2 || this.needsDispatch(r, c.a(j))
+					|| store.length > 0 && this.ins.flat(r).some(x => {
+						const owner = this.ins.owner(x, c.a(j))
+						return this.respells(owner, c.a(j), store[1]) || this.checkedStore(owner, c.a(j), store[1])
+					}))) {
 				const fn = if (o == op.Field) this.dispatch(m, r, c.a(j), "")
 					else this.dispatch(m, r, c.a(j), "=", store[1])
 				if (to == null) {
@@ -1920,6 +1935,109 @@ export class Mono {
 			|| f >= 0 && this.member(m, name) != f)
 	}
 
+	/// A replacement may carry a range inside a record. Walk shared and
+	/// recursive field types once. An exhausted search proves every visited
+	/// type unrestricted, a match only proves the root restricted.
+	private restrictedStorage(t: i32): bool {
+		const cached = this.restrictions.get(t)
+		if (cached != null) { return cached }
+		const p = this.p
+		const seen = new HashMap[i32, bool]()
+		const work = [t]
+		while (work.length > 0) {
+			const x = work.pop()
+			if (seen.has(x)) { continue }
+			const known = this.restrictions.get(x)
+			if (known == false) { continue }
+			if (known == true || p.integerRestriction(x)) {
+				this.restrictions.set(t, true)
+				return true
+			}
+			seen.set(x, true)
+			if (p.kind(x) == kind.Union || p.kind(x) == kind.Object) {
+				work.append(p.items(x))
+			} else if (this.ins.nominal(x) == decl.Interface && !p.endless(x)) {
+				work.append(bases(p, x))
+				for (const f of p.rawMembersOf(p.a(x))) {
+					if (p.decls[f].kind == decl.Var && (p.decls[f].mods & decl.Static) == 0) {
+						work.push(p.subst(p.rawType(f), p.b(x)))
+					}
+				}
+			}
+		}
+		for (const x of seen.keys().toArray()) { this.restrictions.set(x, false) }
+		return false
+	}
+
+	/// A structural view can admit a wider value than the concrete field accepts.
+	private checkedStore(owner: i32, name: i32, stored: i32): bool {
+		if (this.p.kind(owner) != kind.Object && this.ins.nominal(owner) != decl.Class) { return false }
+		const t = fieldOf(this.p, owner, name)
+		return stored != t && (functional(this.p, t) || this.restrictedStorage(t))
+			&& !fits(this.p, stored, t, asPart)
+	}
+
+	/// Select the payload before converting to the concrete field. Each arm
+	/// either writes one checked value or fails without starting a store.
+	private writeChecked(m: i32, c: Code, stored: i32, t: i32, name: i32, recv: () => void throws CompileError) throws CompileError {
+		const p = this.p
+		const tags = p.members(p.own(stored))
+		const integers = tags.filter(b => kind.isInt(b))
+		const load = (b: i32) => {
+			c.add(op.Local, 1)
+			if (this.low(stored) != b) { c.add(op.Cast, b) }
+		}
+		for (const b of integers) {
+			if (tags.length > 1) {
+				c.add(op.Local, 1)
+				c.add(op.Is, b)
+				c.add(op.If, kind.None)
+			}
+			if (fits(p, b, t, asPart)) {
+				recv()
+				load(b)
+				this.given(m, c, b, t)
+				c.add(op.SetField, name)
+			} else {
+				const parts = p.storeRanges(t, b)
+				if (parts.length == 0) {
+					c.add(op.False)
+					c.add(op.Assert, 1)
+				} else {
+					recv()
+				}
+				for (const i of 0 ... parts.length - 1) {
+					const base = p.a(parts[i])
+					const last = i + 1 == parts.length
+					load(b)
+					this.inRange(c, b, parts[i])
+					if (last) { c.add(op.Assert, 1) } else { c.add(op.If, this.low(t)) }
+					load(b)
+					if (b != base) { c.add(op.Cast, base) }
+					if (base != this.low(t)) { c.add(op.Cast, this.low(t)) }
+					if (!last) { c.add(op.Else) }
+				}
+				for (const _ of 1 ... parts.length - 1) { c.add(op.End) }
+				if (parts.length > 0) { c.add(op.SetField, name) }
+			}
+			if (tags.length > 1) { c.add(op.Else) }
+		}
+		if (integers.length < tags.length) {
+			c.add(op.Local, 1)
+			c.add(op.Call, this.told(m, stored, t, []))
+			c.add(op.Assert, 1)
+			recv()
+			c.add(op.Local, 1)
+			this.given(m, c, stored, t)
+			c.add(op.SetField, name)
+		} else if (tags.length > 1) {
+			c.add(op.Unreachable)
+		}
+		if (tags.length > 1) {
+			for (const _ of integers) { c.add(op.End) }
+		}
+	}
+
 	/// The function of module m that reads (how ""), writes ("=") or calls ("()") member name, a Str, of a value of t by
 	/// a switch on its tag; it takes the value, then the value written or the args.
 	private dispatch(m: i32, t: i32, name: i32, how: string, operand: i32 = -1): i32 throws CompileError {
@@ -1992,6 +2110,8 @@ export class Mono {
 				c.add(op.Field, name)
 				pass()
 				c.add(op.CallRef, takes.length)
+			} else if (!inline && how == "=" && this.checkedStore(o, name, stored)) {
+				this.writeChecked(m, c, stored, ft, name, recv)
 			} else if (copy) {
 				recv()
 				c.add(op.Local, 1)
@@ -2132,6 +2252,27 @@ export class Mono {
 		const way = (x: i32) => this.way(x, from, to)
 		const convert = (x: i32) => {
 			const h = way(x)
+			if (h == to && p.kind(x) == kind.Range && p.kind(to) == kind.Union) {
+				// The scalar represents several destination tags. Check its
+				// original value before converting to the chosen representation.
+				const parts = p.rangeRoutes(to, x, from)
+				const l = c.local(0, this.low(x))
+				c.add(op.SetLocal, l)
+				for (const i of 0 ... parts.length - 1) {
+					const r = parts[i]
+					if (i + 1 < parts.length) {
+						c.add(op.Local, l)
+						this.inRange(c, x, r)
+						c.add(op.If, this.low(to))
+					}
+					c.add(op.Local, l)
+					cast(x, r)
+					cast(r, to)
+					if (i + 1 < parts.length) { c.add(op.Else) }
+				}
+				for (const _ of 1 ... parts.length - 1) { c.add(op.End) }
+				return
+			}
 			if (h != x && func(p, x) != null && func(p, h) != null && this.adapts(x, h)) {
 				c.add(op.Member, this.adapter(m, x, h))
 				c.add(op.Cast, this.low(h))
@@ -2142,7 +2283,7 @@ export class Mono {
 		}
 		const ms = p.members(from)
 		// A literal is held as its base: where another held as that goes another way, its value tells.
-		const told = (x: i32) => p.kind(x) == kind.Literal
+		const told = (x: i32) => restricted(p, x)
 			&& ms.some(y => y != x && this.low(y) == this.low(x) && (way(y) != y || way(x) != x) && way(y) != way(x))
 		const steps = ms.filter(told)
 		for (const x of ms.filter(x => !told(x) && way(x) != x)) {
@@ -2163,12 +2304,10 @@ export class Mono {
 			c.add(op.Local, l)
 			c.add(op.Is, this.low(x))
 			if (told(x)) {
-				const v = this.ins.valueOf(x).op!
 				c.add(op.If, kind.Bool)
 				c.add(op.Local, l)
 				cast(from, x)
-				c.add(v.op, v.a, v.b)
-				c.add(op.Eq)
+				this.matches(c, p.rangeSlice(to, from, x, way(x)))
 				c.add(op.Else)
 				c.add(op.False)
 				c.add(op.End)
@@ -2189,6 +2328,68 @@ export class Mono {
 		for (const _ of tested) {
 			c.add(op.End)
 		}
+	}
+
+	/// Test an unboxed value against a literal or range of the same base.
+	private matches(c: Code, t: i32) throws CompileError {
+		if (this.p.kind(t) == kind.Range) {
+			return this.inRange(c, this.p.a(t), t)
+		}
+		const lit = this.ins.valueOf(t).op!
+		c.add(lit.op, lit.a, lit.b)
+		c.add(op.Eq)
+	}
+
+	/// Compare in the source integer's domain. Clip the bounds instead of narrowing the value, so a large unsigned
+	/// integer can never match a negative interval, even if its bits would represent a member after conversion.
+	private inRange(c: Code, from: i32, t: i32) {
+		const p = this.p
+		const base = p.norm(from)
+		const pairs = interval.convert(p.bounds[p.b(t)], p.a(t), base)
+		if (pairs.length == 0) {
+			c.add(op.Drop)
+			c.add(op.False)
+			return
+		}
+		const l = c.local(0, base)
+		c.add(op.SetLocal, l)
+		this.between(c, l, pairs, 0, pairs.length / 2)
+	}
+
+	/// A balanced search over pairs [start, end). Each comparison consumes one endpoint.
+	private between(c: Code, l: i32, bounds: i64[], start: i32, end: i32) {
+		const mid = (start + end) / 2
+		const lo = bounds[2 * mid]
+		const hi = bounds[2 * mid + 1]
+		const base = c.locals[l].type
+		const compare = (key: i64, o: op.Opcode) => {
+			c.add(op.Local, l)
+			c.add(op.Int, base, this.p.int(interval.raw(key, base)))
+			c.add(o)
+		}
+		if (end == start + 1) {
+			if (lo == hi) {
+				compare(lo, op.Eq)
+			} else {
+				compare(lo, op.Ge)
+				compare(hi, op.Le)
+				c.add(op.And)
+			}
+			return
+		}
+		compare(lo, op.Lt)
+		c.add(op.If, kind.Bool)
+		this.between(c, l, bounds, start, mid)
+		c.add(op.Else)
+		compare(hi, op.Le)
+		if (mid + 1 < end) {
+			c.add(op.If, kind.Bool)
+			c.add(op.True)
+			c.add(op.Else)
+			this.between(c, l, bounds, mid + 1, end)
+			c.add(op.End)
+		}
+		c.add(op.End)
 	}
 
 	/// The function of module m that tells whether a value of type v is a t, both as written: of what it may be held as,
@@ -2243,11 +2444,11 @@ export class Mono {
 		}
 		// The members of t that x may be one of, by value; of one that it is anyway, no test.
 		const ts = p.members(t).filter(u => {
-			return if (p.kind(u) == kind.Literal) p.a(u) == x
+			return if (restricted(p, u)) p.a(u) == x
 				else this.conc(x) == this.conc(u) || this.ins.abstract(u) && fits(p, x, u)
 		})
 		const fields = (u: i32) => if (p.kind(x) == kind.Object && this.ins.abstract(u)) tellers(p, u, seen) else []
-		if (ts.length == 0 || ts.some(u => p.kind(u) != kind.Literal && fields(u).length == 0)) {
+		if (ts.length == 0 || ts.some(u => !restricted(p, u) && fields(u).length == 0)) {
 			c.add(if (ts.length == 0) op.False else op.True)
 			return
 		}
@@ -2257,11 +2458,9 @@ export class Mono {
 				c.add(op.True)
 				c.add(op.Else)
 			}
-			if (p.kind(u) == kind.Literal) {
-				const lit = this.ins.valueOf(u).op!
+			if (restricted(p, u)) {
 				value()
-				c.add(lit.op, lit.a, lit.b)
-				c.add(op.Eq)
+				this.matches(c, u)
 				continue
 			}
 			const fs = fields(u)
@@ -2272,7 +2471,13 @@ export class Mono {
 				value()
 				c.add(op.Field, f[0])
 				const within = if (p.kind(u) == kind.Named) [...seen, u] else seen
-				c.add(op.Call, this.told(m, this.ins.fieldType(x, f[0]), f[1], within))
+				const from = this.ins.fieldType(x, f[0])
+				const range = p.fieldRange(from, f[1])
+				if (range >= 0) {
+					this.inRange(c, from, range)
+				} else {
+					c.add(op.Call, this.told(m, from, f[1], within))
+				}
 			}
 			for (const _ of 1 ... fs.length - 1) {
 				c.add(op.Else)

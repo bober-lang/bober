@@ -13,7 +13,7 @@
 //! for defs, one item per decl. Integers are ULEB128, signed ones SLEB128 and hashes 8
 //! bytes little-endian; a string is its length and its bytes, a list its length and its items, and an owner 0 for
 //! none, else 1 + its decl. A type's parts, an op's immediates and a def's fields are each written as what it is: a
-//! type, decl, string, int or names entry as its id, a list of types inline, a number as it is.
+//! type, decl, string, int or names entry as its id, a list of types or signed range bounds inline, a number as it is.
 //!
 //! ```
 //! header   "bober", compiler hash, source hash, ABI hash, path
@@ -90,6 +90,7 @@ import { CompileError } from "../error"
 import { builtin, runtime } from "../root"
 import { targetName } from "../target"
 import * as decl from "./decl"
+import * as interval from "./interval"
 import * as kind from "./kind"
 import * as op from "./op"
 import { Code, Comment, ConstBlob, ConstBool, ConstComposite, ConstFloat, ConstInt, ConstKind, ConstNull, ConstStr,
@@ -99,14 +100,17 @@ const magic = "bober"
 const seed: u64 = 14695981039346656037
 /// A names entry, as a part of an Object type.
 const Names: u8 = 10
+/// A range's normalized pairs of signed i64 keys.
+const Bounds: u8 = 11
 
 /// What a type's part or an op's immediate is, and so how a file holds it.
-type Part = op.Imm | Names
+type Part = op.Imm | Names | Bounds
 
 /// The parts of a type of kind k, its a and b, a Literal's b by its base a.
 function parts(k: kind.Kind, a: i32): Part[] {
 	return switch (k) {
 		case kind.FixedArray: [op.TypeId, op.Num]
+		case kind.Range: [op.TypeId, Bounds]
 		case kind.Tuple, kind.Union, kind.Sum: [op.TypeList]
 		case kind.Object: [op.TypeList, Names]
 		case kind.Func, kind.Join: [op.TypeList, op.TypeId]
@@ -716,6 +720,11 @@ class Out {
 	private part(w: Writer, k: Part, x: i32) {
 		switch (k) {
 			case op.TypeList: ids(w, this.p.lists[x].map(t => this.type(t)))
+			case Bounds:
+				uleb(w, this.p.bounds[x].length)
+				for (const n of this.p.bounds[x]) {
+					w.sleb(n)
+				}
 			case op.TypeId: uleb(w, this.type(x))
 			case op.DeclId: uleb(w, this.decl(x))
 			case op.StrId: uleb(w, this.str(x))
@@ -944,11 +953,14 @@ export class In {
 		})
 		this.table(this.types, () => {
 			const k = this.r.u8()
-			if (k <= kind.Float || k > kind.Join) {
+			if (k <= kind.Float || k > kind.Range) {
 				throw this.bad()
 			}
 			const a = this.part(parts(k as kind.Kind, 0)[0])
 			const s = parts(k as kind.Kind, a)
+			if (s.length > 1 && s[1] == Bounds) {
+				return this.range(a)
+			}
 			return p.type(k as kind.Kind, a, if (s.length > 1) this.part(s[1]) else 0)
 		})
 		this.table(this.consts, () => {
@@ -1120,6 +1132,33 @@ export class In {
 
 	/// Immediate j of an op of shape s, 0 if it has none.
 	private imm(s: op.Imm[], j: i32): i32 throws ParseError { return if (j < s.length) this.part(s[j]) else 0 }
+
+	/// A range must already be normalized in the file. Check order before adding one to avoid overflow.
+	private range(base: i32): i32 throws ParseError {
+		const n = this.n()
+		if (base < kind.I8 || base > kind.U64 || n == 0 || n % 2 != 0) {
+			throw this.bad()
+		}
+		const bounds: i64[] = []
+		const min = interval.low(base)
+		const max = interval.high(base)
+		for (const _ of 1 ... n / 2) {
+			const lo = this.r.sleb()
+			const hi = this.r.sleb()
+			if (lo < min || lo > hi || hi > max) {
+				throw this.bad()
+			}
+			if (bounds.length > 0) {
+				const prev = bounds[bounds.length - 1]
+				if (lo <= prev || lo == prev + 1) {
+					throw this.bad()
+				}
+			}
+			bounds.push(lo)
+			bounds.push(hi)
+		}
+		return this.p.range(base, bounds)
+	}
 
 	/// A part of kind k: a list of types inline, a number as it is, else the Program's id of the file's id next.
 	private part(k: Part): i32 throws ParseError {

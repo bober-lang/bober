@@ -1,0 +1,104 @@
+//! Range bytecode written and read independently of lowering.
+
+import { ParseError } from "../../std/types"
+import * as decl from "./decl"
+import { abi, read, write } from "./file"
+import * as interval from "./interval"
+import * as kind from "./kind"
+import { Program } from "./program"
+import { showType } from "./show"
+
+test "range types round trip as signed bounds and affect exported signatures" {
+	const make = (hi: i64) => {
+		const p = new Program()
+		const m = p.addModule("ranges.bob")
+		const d = p.decl(m, -1, "Offset", decl.Alias)
+		p.modules[m].decls.push(d)
+		p.decls[d].mods = decl.Export
+		const t = p.range(kind.I32, [-2147483648, hi, 1, 2147483647])
+		const b = p.range(kind.U8, [0, 0, 97, 122])
+		p.decls[d].type = p.union([kind.Null, t, b])
+		p.decls[d].exact = p.decls[d].type
+		p.decls[d].spelled = p.type(kind.Sum, p.list([b, t, kind.Null]))
+		return p
+	}
+	const p = make(-1)
+	const q = new Program()
+	q.type(kind.Array, kind.String)
+	q.list([kind.Null, kind.I32])
+	const file = write(p, 0, 1)
+	const m = read(q, [file], 1, [0])![0]
+	const d = q.decls[q.find(m, -1, "Offset")]
+	const t = q.range(kind.I32, [-2147483648, -1, 1, 2147483647])
+	const b = q.range(kind.U8, [0, 0, 97, 122])
+	assert d.exact == q.union([t, b, kind.Null]) && d.type == d.exact
+	assert d.spelled == q.type(kind.Sum, q.list([b, t, kind.Null]))
+	assert q.hash(d.exact) == p.hash(p.decls[0].exact)
+	assert abi(p, 0) != abi(make(-2), 0)
+}
+
+test "range types reject invalid and noncanonical bounds in bytecode" {
+	const invalid = (base: i32, bounds: i64[]) => {
+		const p = new Program()
+		const m = p.addModule("ranges.bob")
+		const d = p.decl(m, -1, "Invalid", decl.Alias)
+		p.modules[m].decls.push(d)
+		// Build a malformed row directly, bypassing Program.range's normalization.
+		p.bounds.push(bounds)
+		p.decls[d].exact = p.type(kind.Range, base, 0)
+		const file = write(p, m, 1)
+		try {
+			read(new Program(), [file], 1, [0])
+			return false
+		} catch (e: ParseError) {
+			return true
+		}
+	}
+	assert invalid(kind.I32, []) && invalid(kind.I32, [1])
+	assert invalid(kind.I32, [2, 1]) && invalid(kind.I32, [-2, 0, 1, 3])
+	assert invalid(kind.U8, [-1, 0]) && invalid(kind.U8, [0, 256])
+	assert invalid(kind.Int, [0, 1]) && invalid(kind.Bool, [0, 1]) && invalid(kind.F32, [0, 1])
+	for (const base of [kind.I8, kind.I16, kind.I32, kind.U8, kind.U16, kind.U32]) {
+		const lo = interval.low(base)
+		const hi = interval.high(base)
+		assert invalid(base, [lo - 1, hi]) && invalid(base, [lo, hi + 1])
+	}
+	for (const base of [kind.I64, kind.U64]) {
+		const lo = interval.low(base)
+		const hi = interval.high(base)
+		assert invalid(base, [lo, hi, hi, hi]) && invalid(base, [hi, hi, lo, lo])
+		assert invalid(base, [lo, hi - 1, hi, hi]) && invalid(base, [lo, lo, lo + 1, hi])
+	}
+}
+
+test "range types preserve all integer limits when linked into a different bounds pool" {
+	const p = new Program()
+	const m = p.addModule("ranges.bob")
+	const d = p.decl(m, -1, "Limits", decl.Alias)
+	p.modules[m].decls.push(d)
+	p.decls[d].mods = decl.Export
+	const ranges: i32[] = []
+	for (const base of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		const lo = interval.low(base)
+		const hi = interval.high(base)
+		ranges.push(p.range(base, [lo, lo + 1, hi - 1, hi]))
+	}
+	p.decls[d].exact = p.type(kind.Tuple, p.list(ranges))
+	const q = new Program()
+	q.range(kind.U16, [3, 5])
+	const loaded = read(q, [write(p, m, 1)], 1, [0])![0]
+	const t = q.decls[q.find(loaded, -1, "Limits")].exact
+	assert q.hash(t) == p.hash(p.decls[d].exact)
+	const items = q.items(t)
+	assert items.length == 8
+	for (const i of 0 ... 7) {
+		const base = kind.I8 + i
+		const keys = p.bounds[p.b(ranges[i])]
+		assert q.bounds[q.b(items[i])] == keys
+		assert items[i] == q.range(base, keys)
+	}
+	assert q.b(items[3]) == q.b(items[7])
+	assert showType(q, items[3])
+		== "-9223372036854775808 ... -9223372036854775807 as i64 | 9223372036854775806 ... 9223372036854775807 as i64"
+	assert showType(q, items[7]) == "0 ... 1 as u64 | 18446744073709551614 ... 18446744073709551615 as u64"
+}

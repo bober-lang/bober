@@ -11,8 +11,9 @@
 //! A type is a row (kind, a, b), of the parts its kind says (src/bc/kind.bob), hash-consed. Alongside each is its hash,
 //! made of its kind and its parts' hashes, a decl's being of its module's path and its name, the same in every run; and
 //! whether a Param occurs in it, or an Of or a Member, which make it depend on args or on what locals hold. A type
-//! with neither is closed. An Of names a local of the code it is in, so a type with one means something only there. An interned list holds types only, an object's names and mods are a names entry, and the
-//! lists ops use are their code's.
+//! with neither is closed. An Of names a local of the code it is in, so a type with one means something only there.
+//! An interned list holds types. Range bounds and an object's names and mods have their own pools. The lists
+//! ops use are their code's.
 //!
 //! The checker's types (src/type.bob) are still apart: lower translates them into Program types. Once they are one,
 //! a module read from a file needs no checking; that comes with the cache.
@@ -27,12 +28,15 @@
 import { lowerBound, sort, sortBy } from "../../std/algo"
 import { space } from "../../std/ascii"
 import { HashMap } from "../../std/collections/hashmap"
-import { ParseError } from "../../std/types"
 import { combine, hash } from "../../std/hash"
+import { ParseError } from "../../std/types"
 import { CompileError, bug } from "../error"
+import { defaultRangeLimit } from "../rangeconfig"
 import { builtin, builtinModules, builtinPath, shown } from "../root"
 import * as decl from "./decl"
+import * as interval from "./interval"
 import * as kind from "./kind"
+import { containing, mergeRanges, partition, pieces } from "./number"
 import { End, Opcode, opens, splits } from "./op"
 
 /// A type param: its name, its constraint and its default, each 0 for none, and those with every literal type in them
@@ -224,12 +228,16 @@ export class Const {
 }
 
 export class Program {
+	/// The checker's limit also applies to unions formed later by specialization.
+	intervalLimit = defaultRangeLimit
 	modules: Module[] = []
 	decls: Decl[] = []
 	/// Str 0 is "", int 0 is 0, list 0 and names 0 are empty.
 	strings: string[] = []
 	ints: i64[] = []
 	lists: i32[][] = []
+	/// Normalized inclusive pairs of integer keys (src/bc/interval.bob), indexed by a Range's b.
+	bounds: i64[][] = []
 	/// Per entry, (Str name, mods) pairs.
 	names: i32[][] = []
 	/// Interned constant values referenced by op.Const.
@@ -281,6 +289,7 @@ export class Program {
 	private stringIds = new HashMap[string, i32]()
 	private intIds = new HashMap[i64, i32]()
 	private listIds = new HashMap[i32[], i32]()
+	private boundIds = new HashMap[i64[], i32]()
 	private nameIds = new HashMap[i32[], i32]()
 	private constIds = new HashMap[i32[], i32]()
 	private paths = new HashMap[string, i32]()
@@ -305,7 +314,7 @@ export class Program {
 	private langs = new HashMap[string, i32]()
 
 	constructor() {
-		for (const _ of 0 ... (kind.Join as i32)) {
+		for (const _ of 0 ... (kind.Range as i32)) {
 			this.typeIds.push(new HashMap[i64, i32]())
 		}
 		this.intern("")
@@ -367,6 +376,20 @@ export class Program {
 		this.listFlags.push(f)
 		this.listIds.set(own, this.lists.length - 1)
 		return this.lists.length - 1
+	}
+
+	/// A range over base from nonempty inclusive pairs of keys. Normalization makes a fresh array, so
+	/// the caller can change bounds afterwards.
+	range(base: i32, bounds: i64[]): i32 {
+		const own = interval.normalize(bounds)
+		const found = this.boundIds.get(own)
+		if (found != null) {
+			return this.row(kind.Range, base, found)
+		}
+		const id = this.bounds.length
+		this.bounds.push(own)
+		this.boundIds.set(own, id)
+		return this.row(kind.Range, base, id)
 	}
 
 	/// The names entry of (Str name, mods) pairs.
@@ -433,7 +456,7 @@ export class Program {
 	}
 
 	/// The type of kind k and parts a and b; a union's as union makes it, a Member resolved where its type tells it, a
-	/// Sized a FixedArray where its length is a Literal.
+	/// Sized a FixedArray where its length is a Literal. Use range for a Range.
 	type(k: kind.Kind, a: i32 = 0, b: i32 = 0): i32 {
 		return if (k == kind.Union) this.union(this.lists[a])
 			else if (k == kind.Member) this.typeMember(a, b)
@@ -453,13 +476,20 @@ export class Program {
 	/// The union of ts: flattened, each member once, sorted by hash, which no two types share (headOf), so in the same
 	/// order in every run, but by a 64-bit collision, which the id orders; one type stands for itself.
 	union(ts: i32[]): i32 {
-		const ms: i32[] = []
+		let ms: i32[] = []
 		for (const t of ts) {
 			if (this.kinds[t] == kind.Union) {
 				ms.append(this.lists[this.as[t]])
 			} else {
 				ms.push(t)
 			}
+		}
+		if (ms.length > 1 && ms.some(m => this.kinds[m] == kind.Range)) {
+			ms = mergeRanges(ms,
+				m => if (this.integerRestriction(m)) this.as[m] else kind.None,
+				m => if (this.kinds[m] == kind.Range) this.bounds[this.bs[m]] else null,
+				m => interval.key(this.ints[this.bs[m]], this.as[m]),
+				(b, bounds) => this.range(b, bounds))
 		}
 		sortBy(ms, (x, y) => this.hashes[x] < this.hashes[y] || this.hashes[x] == this.hashes[y] && x < y)
 		const out: i32[] = []
@@ -471,21 +501,34 @@ export class Program {
 		return if (out.length == 1) out[0] else this.row(kind.Union, this.list(out), 0)
 	}
 
-	/// t as map makes it, f giving what a value of each type is held as, but the literal types an array's or tuple's
+	private restricted(t: i32): bool { return this.kinds[t] == kind.Literal || this.kinds[t] == kind.Range }
+
+	/// A point or interval set with a concrete integer storage type.
+	integerRestriction(t: i32): bool {
+		return this.restricted(t) && this.as[t] >= kind.I8 && this.as[t] <= kind.U64
+	}
+
+	/// A numeric field can be narrowed to literal points as well as ranges.
+	hasIntegerRestriction(t: i32): bool {
+		return this.integerRestriction(t) || this.kinds[t] == kind.Union && this.items(t).some(m => this.integerRestriction(m))
+	}
+
+	/// t as map makes it, f giving what a value of each type is held as, but the restrictions an array's or tuple's
 	/// elements, an object's fields or a function's params and result are of, or a distinct type's args, which only its
 	/// type tells once it is in a union ([Literal types]).
 	holding[E](t: i32, f: (t: i32) => i32 throws E): i32 throws E {
-		const ks = [kind.Array, kind.FixedArray, kind.Tuple, kind.Object, kind.Func, kind.Optional, kind.Alias]
+		const ks = [kind.Array, kind.FixedArray, kind.Sized, kind.Tuple, kind.Object, kind.Func, kind.Optional,
+			kind.Alias]
 		if (!ks.includes(this.kinds[t])) {
 			return this.map(t, f)
 		}
 		return this.map(t, x => {
 			const ms = this.members(x)
-			const ls = ms.filter(m => this.kinds[m] == kind.Literal)
+			const ls = ms.filter(m => this.restricted(m))
 			if (ls.length == 0 || ls.length == ms.length) {
 				return if (ls.length == 0) f(x) else x
 			}
-			return this.union([...ls, f(this.union(ms.filter(m => !ls.includes(m))))])
+			return this.union([...ls, f(this.union(ms.filter(m => !this.restricted(m))))])
 		})
 	}
 
@@ -615,13 +658,12 @@ export class Program {
 	}
 
 	/// Whether t is of others, or has members: one a value of a type param mixed in could be in.
-	composed(t: i32): bool {
-		return ![kind.String, kind.Literal].includes(this.kinds[t]) && this.kinds[t] >= kind.Array
-	}
+	composed(t: i32): bool { return this.kinds[t] >= kind.Array && !this.restricted(t) }
 
 	/// The base of distinct type t, an Alias (src/check.bob, [Type aliases]): its alias's exact type, of t's args.
 	baseOf(t: i32): i32 { return this.subst(this.decls[this.as[t]].exact, this.bs[t]) }
-	/// t as its values are held: a literal type or distinct one as its base, a rest or embed as what it holds, another
+
+	/// t as its values are held: a literal, range or distinct type as its base, a rest or embed as what it holds, another
 	/// re-made of its parts as tagged (own; holding), a union's of which may collapse; equal types have equal ids. What the back
 	/// ends tell the members of a union by, and so what a type test compares.
 	norm(t: i32): i32 {
@@ -630,7 +672,7 @@ export class Program {
 		}
 		if (this.norms[t] < 0) {
 			const n = switch (this.kinds[t]) {
-				case kind.Literal, kind.Rest, kind.Embed: this.norm(this.as[t])
+				case kind.Literal, kind.Range, kind.Rest, kind.Embed: this.norm(this.as[t])
 				case kind.Alias: this.norm(this.baseOf(t))
 				case kind.Named: t
 				default: this.holding(t, x => this.own(x))
@@ -659,31 +701,266 @@ export class Program {
 			else ms[0]
 	}
 
-	/// t with each literal type in it as its base: types of one erased are made alike, so that a value of one is, as it is,
-	/// one of the other. A union in it keeps the literals its members hold, as its values are tagged with those.
-	erased(t: i32): i32 {
+	/// Storage erases both kinds of restriction. A writable view can erase
+	/// literal spellings but must preserve range checks, including nested ones.
+	erased(t: i32, keepRanges = false): i32 {
 		const k = this.kinds[t]
 		const a = this.as[t]
 		const b = this.bs[t]
-		const list = () => this.list(this.lists[a].map(x => this.erased(x)))
+		const erase = (x: i32) => this.erased(x, keepRanges)
+		const list = () => this.list(this.lists[a].map(erase))
 		return switch (k) {
 			case kind.Literal: a
-			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray: this.type(k, this.erased(a), b)
+			case kind.Range: if (keepRanges) t else a
+			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray: this.type(k, erase(a), b)
 			case kind.Tuple, kind.Object: this.type(k, list(), b)
-			case kind.Func: this.type(k, list(), this.erased(b))
-			case kind.Union: this.union(this.lists[a].map(m => if (this.kinds[m] == kind.Literal) this.as[m] else m))
+			case kind.Func: this.type(k, list(), erase(b))
+			case kind.Union: this.union(this.lists[a].map(m => if (this.restricted(m)) erase(m) else m))
 			default: t
 		}
 	}
 
+	/// Which range of t can hold every value of m? Retain the source tag when
+	/// possible. Otherwise select by inclusion before erasure, independent of union hash order.
+	rangeMember(t: i32, m: i32): i32 {
+		if (!this.integerRestriction(m)) { return -1 }
+		const b = this.as[m]
+		return containing(this.members(t), b, this.integerBounds(m),
+			x => if (this.kinds[x] == kind.Range) this.as[x] else kind.None, x => this.bounds[this.bs[x]]) ?? -1
+	}
+
+	/// Inclusion must agree with the forward conversions in heldIn. An
+	/// inverse route for a narrowed value proves nothing about the whole set.
+	fitsRange(s: i32, t: i32): bool {
+		const b = this.as[s]
+		return t == b || kind.widens(b, t) || this.numberDestination(t, s, b) >= 0
+			|| this.rangeParts(t, s).length > 0
+	}
+
+	/// A wider structural view can combine several original tags. Use the
+	/// same disjoint partition and tag preference as a range conversion.
+	storeRanges(t: i32, base: i32): i32[] {
+		const parts = partition(this.members(t), base, [interval.low(base), interval.high(base)],
+			x => if (this.integerRestriction(x)) this.as[x] else if (x >= kind.I8 && x <= kind.U64) x else kind.None,
+			x => if (this.integerRestriction(x)) this.integerBounds(x) else [interval.low(x), interval.high(x)], false)
+		return parts.map(part => this.range(part[0], part[1]))
+	}
+
+	/// Select one destination for the entire source before considering any
+	/// inverse routes. Several source tags can fit the same literal even
+	/// though only one of them would own it in a merge.
+	private numberDestination(t: i32, m: i32, b: i32): i32 {
+		const range = this.rangeMember(t, m)
+		if (range >= 0) { return range }
+		const n = this.numberIn(t, b)
+		if (n != t) { return n }
+		if (this.kinds[m] != kind.Range) { return -1 }
+
+		// A singleton fits a literal member by value, even in a mixed union.
+		const ms = this.members(t)
+		const inner = this.bounds[this.bs[m]]
+		if (inner.length == 2 && inner[0] == inner[1]) {
+			const r = containing(ms, b, inner,
+				x => if (this.kinds[x] == kind.Literal && this.integerRestriction(x)) this.as[x] else kind.None,
+				x => this.integerBounds(x))
+			return if (r == null) -1 else this.range(this.as[r], this.integerBounds(r))
+		}
+		// Several points can cover a range across widths only when they
+		// share one untagged representation, as in Type.fits.
+		const first = ms.at(0) ?? kind.None
+		const base = if (this.integerRestriction(first) && ms.every(x => this.kinds[x] == kind.Literal
+			&& this.as[x] == this.as[first])) this.as[first] else b
+		const outer = this.tagBounds(ms, base)
+		return if (interval.subset(inner, b, outer, base)) this.range(base, outer) else -1
+	}
+
+	/// Collect restrictions on a single tag without rebuilding a union
+	/// that could absorb its literal points into another tag.
+	private tagBounds(ms: i32[], base: i32): i64[] {
+		const bounds: i64[] = []
+		for (const x of ms) {
+			if (this.integerRestriction(x) && this.as[x] == base) { bounds.append(this.integerBounds(x)) }
+		}
+		return interval.normalize(bounds)
+	}
+
+	/// A standalone range field has no tag. Like a direct value guard,
+	/// compare the entire label in the field's width. A mixed union on
+	/// either side still needs the ordinary tag test.
+	fieldRange(from: i32, target: i32): i32 {
+		if (this.kinds[from] != kind.Range) { return -1 }
+		const ms = this.members(target)
+		const first = ms.at(0) ?? kind.None
+		if (!this.integerRestriction(first) || !ms.every(m => this.integerRestriction(m)
+			&& this.as[m] == this.as[first])) { return -1 }
+		const b = this.as[first]
+		const bounds = if (ms.length == 1) this.integerBounds(first) else this.tagBounds(ms, b)
+		const base = this.as[from]
+		const common = interval.intersect(this.bounds[this.bs[from]], interval.convert(bounds, b, base))
+		return if (common.length == 0) -1 else this.range(base, common)
+	}
+
+	/// The tags that collectively contain range m when no one tag suffices.
+	rangeParts(t: i32, m: i32): i32[] {
+		if (this.kinds[t] != kind.Union || this.kinds[m] != kind.Range) { return [] }
+		const parts = pieces(this.members(t), this.as[m], this.bounds[this.bs[m]],
+			x => if (this.kinds[x] == kind.Range) this.as[x] else kind.None, x => this.bounds[this.bs[x]])
+		return parts.map(part => this.range(part[0], part[1]))
+	}
+
+	/// Conversion from a merged member can be a widening to several tags,
+	/// or the inverse of an earlier merge. In the latter case only the original
+	/// alternatives held in this member are eligible. The checker of a cast and
+	/// the code choosing its tag must use the same partition.
+	rangeRoutes(t: i32, m: i32, from: i32): i32[] {
+		if (this.kinds[m] != kind.Range) { return [] }
+		const r = this.numberDestination(t, m, this.as[m])
+		if (r >= 0) { return if (this.kinds[r] == kind.Range) [r] else [] }
+		return this.splitRoutes(t, m, from)
+	}
+
+	private splitRoutes(t: i32, m: i32, from: i32): i32[] {
+		const split = this.rangeParts(t, m)
+		if (split.length > 0 || this.kinds[from] != kind.Union && this.kinds[t] != kind.Union) { return split }
+		const targets: i32[] = []
+		for (const x of this.members(t)) {
+			if (!this.integerRestriction(x)) { continue }
+			const owner = this.rangeMember(from, x)
+			if (owner == m) { targets.push(x) }
+			else if (owner < 0) {
+				// A split label can match only a slice of this source tag.
+				// Invert that slice into the label's original representation.
+				for (const part of this.rangeParts(from, x)) {
+					if (this.as[part] == this.as[m]) {
+						const bs = interval.convert(this.bounds[this.bs[part]], this.as[m], this.as[x])
+						targets.push(this.range(this.as[x], bs))
+					}
+				}
+			}
+		}
+		if (targets.length == 0) { return [] }
+		const parts = partition(targets, this.as[m], this.bounds[this.bs[m]],
+			x => this.as[x], x => this.integerBounds(x), false)
+		return parts.map(part => this.range(part[0], part[1]))
+	}
+
+	/// The source values eligible for this conversion, in their original width.
+	/// A restricted and a primitive member can share a tag. Dispatch may take
+	/// the restricted route only where its destination accepts the value.
+	rangeSlice(t: i32, from: i32, s: i32, via: i32): i32 {
+		if (this.kinds[s] == kind.Literal && kind.isInt(this.as[s])) {
+			return this.range(this.as[s], this.integerBounds(s))
+		}
+		if (this.kinds[s] != kind.Range || s == via) { return s }
+		const routes: i32[] = if (via == t && this.kinds[t] == kind.Union) this.rangeRoutes(t, s, from)
+			else if (this.kinds[via] == kind.Range) [via] else []
+		if (routes.length == 0) { return s }
+		const b = this.as[s]
+		const accepted: i64[] = []
+		for (const r of routes) {
+			accepted.append(interval.convert(this.bounds[this.bs[r]], this.as[r], b))
+		}
+		// Each route is either a containing range or a nonempty part of s.
+		return this.range(b, interval.intersect(this.bounds[this.bs[s]], interval.normalize(accepted)))
+	}
+
+	/// Which values on one numeric tag survive a checked conversion? Both
+	/// restricted and unrestricted alternatives can occupy it. Use each
+	/// alternative's route just as the eventual conversion does.
+	rangeGuard(t: i32, from: i32, tag: i32, sources: i32[], recheck: bool): i32 {
+		if (this.kinds[t] == kind.Range) { return t }
+		const ms = this.members(t)
+		const b = this.norm(tag)
+		const checks: i32[] = []
+		let checkTag = false
+		for (const s of sources) {
+			const via = if (recheck) tag else this.heldIn(t, s, from)
+			if (via != s && (this.kinds[via] == kind.Range || via == t && this.kinds[t] == kind.Union)) {
+				checks.push(if (this.restricted(s)) this.rangeSlice(t, from, s, via) else via)
+			} else if (ms.includes(via)) {
+				if (!this.integerRestriction(via)) { return -1 }
+				checks.push(this.range(this.as[via], this.integerBounds(via)))
+			} else {
+				checkTag = true
+			}
+		}
+		if (checkTag) {
+			const to = if (recheck) b else this.numberIn(this.own(t), b)
+			const bounds = this.tagBounds(ms, to)
+			if (bounds.length > 0) { checks.push(this.range(to, bounds)) }
+		}
+		if (checks.length < 2) { return checks.at(0) ?? -1 }
+		const accepted: i64[] = []
+		for (const r of checks) {
+			accepted.append(interval.convert(this.bounds[this.bs[r]], this.as[r], b))
+		}
+		// If all checks are disjoint from b, any one of them rejects every value.
+		return if (accepted.length == 0) checks[0] else this.range(b, interval.normalize(accepted))
+	}
+
+	/// Apply a guard to each original alternative before projecting matches onto
+	/// the specialized tags. A tag can gain values as well as lose them. Testing
+	/// the whole destination would admit values from unrelated alternatives.
+	projectTests(source: i32, originals: i32[], tests: i32[]): i32[] {
+		const accepted = new i64[][](kind.U64 + 1)
+		const projected = new i64[][](kind.U64 + 1)
+		const out: i32[] = []
+		for (const t of tests) {
+			const b = if (this.restricted(t)) this.as[t] else t
+			if (b < kind.I8 || b > kind.U64) { out.push(t); continue }
+			if (t == b) { accepted[b].append([interval.low(b), interval.high(b)]) }
+			else { accepted[b].append(this.integerBounds(t)) }
+		}
+		for (const b of (kind.I8 as i32) ... (kind.U64 as i32)) {
+			if (accepted[b].length > 0) { accepted[b] = interval.normalize(accepted[b]) }
+		}
+		for (const m of originals) {
+			if (m >= kind.I8 && m <= kind.U64) {
+				projected[m].append(accepted[m])
+				continue
+			}
+			if (!this.restricted(m)) { continue }
+			const b = this.as[m]
+			if (b < kind.I8 || b > kind.U64 || accepted[b].length == 0) { continue }
+			const match = interval.intersect(this.integerBounds(m), accepted[b])
+			if (match.length == 0) { continue }
+			const owner = this.rangeMember(source, m)
+			if (owner >= 0) {
+				const to = this.as[owner]
+				projected[to].append(interval.convert(match, b, to))
+				continue
+			}
+			const parts = this.rangeParts(source, m)
+			if (parts.length == 0) { projected[b].append(match) }
+			for (const part of parts) {
+				const to = this.as[part]
+				projected[to].append(interval.intersect(interval.convert(match, b, to), this.bounds[this.bs[part]]))
+			}
+		}
+		// Keep predicates separate. A union here would infer storage all over again.
+		for (const b of (kind.I8 as i32) ... (kind.U64 as i32)) {
+			if (projected[b].length == 0) { continue }
+			const bs = interval.normalize(projected[b])
+			const full = bs.length == 2 && bs[0] == interval.low(b) && bs[1] == interval.high(b)
+			out.push(if (full) b else this.range(b, bs))
+		}
+		return out
+	}
+
+	private integerBounds(m: i32): i64[] {
+		if (this.kinds[m] == kind.Range) { return this.bounds[this.bs[m]] }
+		const n = interval.key(this.ints[this.bs[m]], this.as[m])
+		return [n, n]
+	}
+
 	/// The type a value of type m is held as in t, or in union t the member, as src/check.bob's heldAs has it, where a
-	/// type arg may be any type ([Assignability]): m if a member, or a literal of one; else of a distinct type, what its
+	/// type arg may be any type ([Assignability]): m if a member or a restriction of one; else of a distinct type, what its
 	/// base is, as is one where t lists literals of that, read as one; of a number, the member it widens to; of a string
 	/// or bool literal, the distinct type of its base; m where none is.
-	heldIn(t: i32, m: i32): i32 {
+	heldIn(t: i32, m: i32, from = m): i32 {
 		const ms = this.members(t)
 		const k = this.kinds[m]
-		if (ms.includes(m) || k == kind.Literal && ms.includes(this.as[m])) {
+		if (ms.includes(m) || this.restricted(m) && ms.includes(this.as[m])) {
 			return m
 		}
 		if (k == kind.Alias) {
@@ -691,10 +968,14 @@ export class Program {
 			const h = this.heldIn(t, b)
 			return if (ms.includes(h) || ms.some(x => this.kinds[x] == kind.Literal && this.as[x] == h)) h else m
 		}
-		const b = if (k == kind.Literal) this.as[m] else m
+		const b = if (this.restricted(m)) this.as[m] else m
 		if (kind.isInt(b) || kind.isFloat(b)) {
-			const n = this.numberIn(t, b)
-			return if (n == t) m else n
+			const r = this.numberDestination(t, m, b)
+			if (r >= 0) { return if (this.kinds[r] == kind.Range && this.as[r] == b) m else r }
+			if (k != kind.Range) { return m }
+			const routes = this.splitRoutes(t, m, from)
+			if (routes.length > 1) { return t }
+			return if (routes.length == 1 && this.as[routes[0]] != b) routes[0] else m
 		}
 		return if (k != kind.Literal) m else ms.find(x => this.kinds[x] == kind.Alias && this.baseOf(x) == b) ?? m
 	}
@@ -714,7 +995,8 @@ export class Program {
 		let extra2 = 0
 		let ex = 0
 		switch (this.kinds[t]) {
-			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray, kind.Literal, kind.Member, kind.TypeOf:
+			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray, kind.Literal, kind.Range,
+				kind.Member, kind.TypeOf:
 				extra = a
 				ex = 1
 			case kind.Tuple, kind.Union, kind.Object: li = a
@@ -831,6 +1113,12 @@ export class Program {
 		}
 		switch (k) {
 			case kind.Array, kind.Optional, kind.Rest, kind.Embed, kind.FixedArray, kind.Literal, kind.Member: part(a)
+			case kind.Range:
+				part(a)
+				// Mix halves separately so toggling the top bit of both endpoints cannot cancel.
+				for (const bound of this.bounds[b]) {
+					h = combine(combine(h, bound as u32), (bound >> 32) as u32)
+				}
 			case kind.Sig, kind.TypeOf: part(a)
 			case kind.Tuple, kind.Union, kind.Object, kind.Sum: list(a)
 			case kind.Func, kind.Join:

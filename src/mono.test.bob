@@ -1,6 +1,7 @@
 import { bits } from "../builtin/math"
 import { endsWith, indexOf, sort, startsWith } from "../std/algo"
 import * as decl from "./bc/decl"
+import * as interval from "./bc/interval"
 import { F64, I32, Int, None, Null, String, Type, U8 } from "./bc/kind"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
@@ -1057,4 +1058,174 @@ function f[T extends Input](${param}, other: T, flag: bool): i32 {
 function main() { const a: i32[2] = [3, 5]; print(f[i32[2] | i32](${arg}, a, true)) }
 `, "i32[2]")
 	}
+}
+
+test "range types check the original integer once before conversion" {
+	const src = `type Letter = "A" ... "Z"
+function next(n: i64): i64 { return n }
+function checked(n: i64): Letter { return next(n) as Letter }
+function main() { print(checked(65)) }
+`
+	const p = lower(["main.bob"], [], [], path => if (path == "main.bob") src else readSource(path))
+	const m = p.module("main.bob")
+	const d = p.find(m, -1, "checked")
+	mono(p, m, true, 0, true)
+	const c = p.decls[d].code()!
+	assert c.ops.filter(o => o == op.Call).length == 1
+	const check = c.ops.indexOf(op.Assert)
+	assert check > 0 && c.ops.indexOf(op.Cast) > check
+	assert c.ops.filter(o => o == op.Int).length == 2
+	for (const i of 0 ... check - 1) {
+		if (c.ops[i] == op.Int) { assert c.a(i) == kind.I64 }
+	}
+}
+
+test "range types distinguish coverage from equal storage" {
+	const p = new Program()
+	const range = (bounds: i64[]) => p.range(I32, bounds)
+	const point = (n: i32) => p.type(kind.Literal, I32, p.int(n))
+	const both = range([-2, -1, 1, 2])
+	const points = p.union([point(-2), point(-1), point(1), point(2)])
+	assert both != points && fits(p, both, points) && fits(p, points, both)
+	assert fits(p, both, I32) && fits(p, both, kind.I64) && !fits(p, I32, both)
+	assert fits(p, range([-2, -1]), both) && !fits(p, range([-1, 1]), both)
+	const small = p.range(kind.I8, [-2, -1, 1, 2])
+	assert fits(p, both, small) && fits(p, small, both)
+	assert !fits(p, range([-1, 1]), small) && !fits(p, both, p.range(U8, [1, 2]))
+	assert !fits(p, point(0), both) && !fits(p, both, point(1))
+	assert !fits(p, p.union([I32, Null]), p.union([both, Null]))
+	assert !fits(p, fn(p, [both], I32), fn(p, [I32], both))
+	assert fits(p, fn(p, [I32], both), fn(p, [both], I32))
+}
+
+test "range types use immediate comparisons after selecting a numeric tag" {
+	const p = new Program()
+	const m = p.addModule("main")
+	const u = p.union([I32, U8, String])
+	const testOf = (name: string, from: i32, bounds: i64[]) => {
+		const r = p.range(I32, bounds)
+		return add(p, m, -1, name, decl.Function, fn(p, [from], kind.Bool),
+			code(p, [["x", from]], [[op.Local, 0], [op.Is, r], [op.Return], [op.End]]))
+	}
+	const wide = testOf("wide", I32, [-2147483648, 2147483647])
+	const short = testOf("short", I32, [1, 2])
+	const mixed = testOf("main", u, [-7, -1, 1, 7])
+	const equalValues = p.union([p.range(I32, [1, 7]), p.range(U8, [1, 7])])
+	const tagged = testOf("tagged", equalValues, [1, 7])
+	const r = p.range(I32, [-7, -1, 1, 7])
+	const known = add(p, m, -1, "known", decl.Function, fn(p, [], kind.Bool),
+		code(p, [], [[op.Int, I32, p.int(0)], [op.Is, r], [op.Return], [op.End]]))
+	mono(p, m, true)
+	assert p.decls[known].code()!.ops == [op.False, op.Return, op.End]
+	const wideCode = p.decls[wide].code()!
+	assert wideCode.ops == p.decls[short].code()!.ops
+	assert wideCode.ops.filter(o => o == op.Int).length == 2 && !wideCode.ops.includes(op.Call)
+	const c = p.decls[mixed].code()!
+	assert c.ops.filter(o => o == op.Int).length == 4 && !c.ops.includes(op.Call)
+	const tag = c.ops.indexOf(op.Is)
+	assert tag >= 0 && c.a(tag) == I32 && tag < c.ops.indexOf(op.Cast)
+	const tags = p.decls[tagged].code()!
+	assert tags.ops.includes(op.Is) && tags.a(tags.ops.indexOf(op.Is)) == I32
+}
+
+test "range types take priority for a matching untyped constant in a union" {
+	const p = new Program()
+	const m = p.addModule("main")
+	const letter = p.range(U8, [65, 90])
+	const u = p.union([letter, I32])
+	const d = add(p, m, -1, "main", decl.Function, fn(p, [], u), code(p, [], [
+		[op.Int, Int, p.int(65)], [op.Cast, u], [op.Drop],
+		[op.Int, Int, p.int(64)], [op.Cast, u], [op.Return], [op.End]
+	]))
+	mono(p, m)
+	const c = p.decls[d].code()!
+	assert c.a(c.ops.indexOf(op.Int)) == U8
+	assert c.a(c.ops.indexOf(op.Drop) + 1) == I32
+}
+
+test "range types lose their membership proof after arithmetic" {
+	const p = new Program()
+	const m = p.addModule("main")
+	const r = p.range(I32, [1, 7])
+	const d = add(p, m, -1, "main", decl.Function, fn(p, [r], r), code(p, [["x", r]], [
+		[op.Local, 0], [op.Check, r], [op.Int, I32, p.int(1)], [op.Add], [op.Check, r], [op.Return], [op.End]
+	]))
+	mono(p, m)
+	const c = p.decls[d].code()!
+	assert c.ops.filter(o => o == op.Assert).length == 1
+	assert c.ops.indexOf(op.Assert) > c.ops.indexOf(op.Add)
+}
+
+test "range types check an untyped constant against a substituted union" {
+	const p = new Program()
+	const m = p.addModule("main")
+	const letter = p.range(U8, [65, 90])
+	const d = add(p, m, -1, "checked", decl.Function, 0, null, ["T"])
+	const t = p.type(kind.Param, d, 0)
+	const u = p.union([t, Null])
+	p.decls[d].type = fn(p, [], u)
+	p.decls[d].held = code(p, [], [
+		[op.Int, Int, p.int(96)], [op.Check, u], [op.Cast, u], [op.Drop],
+		[op.Int, Int, p.int(-1)], [op.Check, u], [op.Cast, u], [op.Return], [op.End]
+	])
+	add(p, m, -1, "main", decl.Function, fn(p, [], p.union([letter, Null])),
+		code(p, [], [[op.Call, d, p.list([letter])], [op.Return], [op.End]]))
+	mono(p, m)
+	const c = p.decls[p.modules[m].decls.find(k => p.decls[k].generic == d)!].code()!
+	assert c.ops.filter(o => o == op.Assert).length == 2
+	for (const i of 0 ... c.ops.length - 1) {
+		if (c.ops[i] == op.Assert) { assert i > 0 && c.ops[i - 1] == op.False && c.a(i) == 1 }
+	}
+}
+
+test "range types compare original endpoint bits and fold constants at every integer width" {
+	for (const base of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		const p = new Program()
+		const m = p.addModule("main")
+		const lo = interval.low(base)
+		const hi = interval.high(base)
+		const r = p.range(base, [lo, lo, hi, hi])
+		const first = p.int(interval.raw(lo, base))
+		const last = p.int(interval.raw(hi, base))
+		const point = (n: i32) => p.type(kind.Literal, base, n)
+		const ends = p.union([point(first), point(last)])
+		assert fits(p, ends, r) && fits(p, r, ends)
+		assert !fits(p, point(p.int(interval.raw(lo + 1, base))), r)
+		const test = add(p, m, -1, "main", decl.Function, fn(p, [base], kind.Bool),
+			code(p, [["x", base]], [[op.Local, 0], [op.Is, r], [op.Return], [op.End]]))
+		const known = add(p, m, -1, "known", decl.Function, fn(p, [], kind.Bool), code(p, [], [
+			[op.Int, base, first], [op.Is, r], [op.Int, base, last], [op.Is, r], [op.And], [op.Return], [op.End]
+		]))
+		mono(p, m, true)
+		assert p.decls[known].code()!.ops == [op.True, op.Return, op.End]
+		const c = p.decls[test].code()!
+		const values: i32[] = []
+		for (const i of 0 ... c.ops.length - 1) {
+			if (c.ops[i] == op.Int) {
+				assert c.a(i) == base
+				values.push(c.b(i))
+			}
+		}
+		assert values == [last, first, last]
+	}
+}
+
+test "range types check typed and untyped constants before changing their signs" {
+	const p = new Program()
+	const m = p.addModule("main")
+	const hi: i64 = 9223372036854775807
+	const large = p.range(kind.U64, [hi, hi])
+	const negative = p.range(kind.I64, [-1, -1])
+	const u = p.union([negative, large])
+	const d = add(p, m, -1, "main", decl.Function, fn(p, [], u), code(p, [], [
+		[op.Int, kind.U64, p.int(-1)], [op.Check, negative], [op.Drop],
+		[op.Int, kind.I64, p.int(-1)], [op.Check, large], [op.Drop],
+		[op.Int, Int, p.int(1)], [op.Neg], [op.Check, u], [op.Cast, u], [op.Drop],
+		[op.Int, Int, p.int(-1)], [op.Check, u], [op.Cast, u], [op.Return], [op.End]
+	]))
+	mono(p, m)
+	const c = p.decls[d].code()!
+	assert c.ops.filter(o => o == op.Assert).length == 2
+	assert c.a(c.ops.indexOf(op.Cast) - 1) == kind.I64
+	assert c.a(c.ops.indexOf(op.Return) - 2) == kind.U64
 }

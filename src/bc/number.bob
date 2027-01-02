@@ -2,12 +2,252 @@
 //! src/type.bob and src/check.bob ask of types as written, for each type a type param in them may be given, and
 //! src/resolve.bob of the type one was given.
 
+import { contains, convert, covers, intersect, key, normalize, raw, subset, subtract } from "./interval"
+import * as kind from "./kind"
+
 /// An integer constant, by its sign and its size, null where that is past every type.
 export type Integer = { negative: bool, size: u64 | null }
 
 /// A number type, of 0 bits if untyped, whether a distinct one ([Type aliases]), and the value of a literal type of it,
 /// null for one of all its values.
-export type Number = { float: bool, bits: i32, signed: bool, distinct: bool, value: Integer | null }
+export type Number = { float: bool, bits: i32, signed: bool, distinct: bool, value: Integer | null, bounds: i64[] | null }
+
+/// Primitive kind for a checked integer, or Int for an untyped one.
+export function integerKind(bits: i32, signed: bool): i32 {
+	return switch (bits) {
+		case 0: kind.Int
+		case 8: if (signed) kind.I8 else kind.U8
+		case 16: if (signed) kind.I16 else kind.U16
+		case 32: if (signed) kind.I32 else kind.U32
+		default: if (signed) kind.I64 else kind.U64
+	}
+}
+
+/// The extrema of a group of integer literals, before choosing storage. Track magnitudes independently
+/// so a group can include the entire signed or unsigned 64-bit domain without wrapping.
+export class Domain {
+	private negative: u64 = 0
+	private positive: u64 = 0
+
+	add(v: Integer) {
+		const n = v.size!
+		if (v.negative) {
+			if (n > this.negative) { this.negative = n }
+		} else if (n > this.positive) { this.positive = n }
+	}
+
+	accepts(base: i32): bool {
+		const width = kind.width(base)
+		const signed = kind.isSigned(base)
+		return fits(width, signed, { negative: true, size: this.negative })
+			&& fits(width, signed, { negative: false, size: this.positive })
+	}
+
+	smallest(): i32 {
+		for (const bits of [8, 16, 32, 64]) {
+			const base = integerKind(bits, this.negative != 0)
+			if (this.accepts(base)) { return base }
+		}
+		return kind.None
+	}
+}
+
+/// Choose a containing range by mathematical inclusion. Prefer the original tag,
+/// then primitive order. Checker IDs and bytecode hash order must never break ties.
+export function containing[T](ms: T[], from: i32, inner: i64[], baseOf: (m: T) => i32,
+	boundsOf: (m: T) => i64[]): T | null {
+	let best: T | null = null
+	let lowest: i32 = kind.U64 + 1
+	for (const m of ms) {
+		const b = baseOf(m)
+		if (b == kind.None || b != from && b >= lowest || !subset(inner, from, boundsOf(m), b)) { continue }
+		if (b == from) { return m }
+		lowest = b
+		best = m
+	}
+	return best
+}
+
+/// A set originally held in one scalar can straddle the tags of a union that
+/// also contains a negative integer and a value above i64.MAX. Return the parts
+/// in their destination domains only when they collectively cover the source.
+export function pieces[T](ms: T[], from: i32, inner: i64[], baseOf: (m: T) => i32,
+	boundsOf: (m: T) => i64[]): [i32, i64[]][] {
+	if (!ms.some(m => baseOf(m) == kind.U64 && boundsOf(m)[boundsOf(m).length - 1] >= 0)
+		|| !ms.some(m => kind.isSigned(baseOf(m)) && boundsOf(m)[0] < 0)) { return [] }
+	return partition(ms, from, inner, baseOf, boundsOf, true)
+}
+
+/// Assign each accepted value to exactly one destination, in the same order
+/// as containing. Assignment requires full coverage. A guard or checked cast
+/// can instead select a subset, with other values failing the predicate.
+export function partition[T](ms: T[], from: i32, inner: i64[], baseOf: (m: T) => i32,
+	boundsOf: (m: T) => i64[], complete: bool): [i32, i64[]][] {
+	const byBase = new i64[][](kind.U64 + 1)
+	for (const m of ms) {
+		const b = baseOf(m)
+		if (b == kind.None) { continue }
+		const outer = convert(boundsOf(m), b, from)
+		if (complete && covers(outer, inner)) { return [] }
+		byBase[b].append(outer)
+	}
+	const parts: [i32, i64[]][] = []
+	let left = inner
+	const take = (b: i32) => {
+		if (byBase[b].length == 0 || left.length == 0) { return }
+		const common = intersect(left, normalize(byBase[b]))
+		if (common.length == 0) { return }
+		parts.push([b, convert(common, from, b)])
+		left = subtract(left, common)
+	}
+	take(from)
+	for (const b of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		if (b != from) { take(b) }
+	}
+	return if (!complete || left.length == 0) parts else []
+}
+
+/// The same union operation runs on checker types and bytecode rows. Only an ordinary
+/// range starts a group. Keep nominal types and unrelated literal types outside it.
+/// Two groups per integer base suffice, regardless of the number of written arms.
+export function mergeRanges[T](ms: T[], baseOf: (m: T) => i32, boundsOf: (m: T) => i64[] | null,
+	pointOf: (m: T) => i64, make: (base: i32, bounds: i64[]) => T): T[] {
+	// Classify each complete input before concatenating equal-width groups.
+	// An inferred i16 spanning two runs can split later, while an independent
+	// interval forced to i16 must keep that representation.
+	const fixed = new i64[][](kind.U64 + 1)
+	const bins = new i64[][](kind.U64 + 1)
+	const minimal = (b: i32, bs: i64[]) => {
+		const part = new Domain()
+		part.add(integerAt(bs[0], b))
+		part.add(integerAt(bs[bs.length - 1], b))
+		return part.smallest() == b
+	}
+	const add = (b: i32, bs: i64[]) => {
+		if (minimal(b, bs)) { bins[b].append(bs) } else { fixed[b].append(bs) }
+	}
+	let anchor = 0
+	for (const m of ms) {
+		const b = baseOf(m)
+		if (b == kind.None) { continue }
+		const bs = boundsOf(m)
+		if (bs == null) { continue }
+		add(b, bs)
+		if (anchor != b) { anchor = if (anchor == 0) b else -1 }
+	}
+	if (anchor == 0) { return ms }
+	const rest: T[] = []
+	const points: i64[] = []
+	const values = new Domain()
+	for (const m of ms) {
+		const b = baseOf(m)
+		if (b == kind.None) { rest.push(m); continue }
+		if (boundsOf(m) != null) { continue }
+		const n = pointOf(m)
+		if (b == kind.I32) {
+			// A bare point has i32 as its default, even through an alias or parameter.
+			values.add(integerAt(n, b))
+			points.push(n)
+			points.push(n)
+		} else if (bins[b].length > 0 || fixed[b].length > 0) {
+			const dest = if (bins[b].length > 0) bins[b] else fixed[b]
+			dest.push(n)
+			dest.push(n)
+		} else {
+			rest.push(m)
+		}
+	}
+	if (points.length > 0) {
+		const base = if (anchor > 0 && values.accepts(anchor)) anchor else values.smallest()
+		add(base, convert(normalize(points), kind.I32, base))
+	}
+	const inferred: i32[] = []
+	const all = new Domain()
+	for (const b of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		// Individually small runs can require b together, e.g. -1 and 255 in i16.
+		if (bins[b].length == 0) {
+			if (fixed[b].length == 0) { continue }
+			const group = normalize(fixed[b])
+			if (!minimal(b, group)) { continue }
+			bins[b] = group
+			fixed[b] = []
+		}
+		const bs = normalize(bins[b])
+		bins[b] = bs
+		inferred.push(b)
+		all.add(integerAt(bs[0], b))
+		all.add(integerAt(bs[bs.length - 1], b))
+	}
+	const common = all.smallest()
+	if (common == kind.None) {
+		separate(bins, inferred, fixed)
+	} else {
+		// A compatible widening moves the whole original member. No value
+		// of that member should remain behind on a second tag.
+		for (const b of inferred) {
+			fixed[common].append(convert(bins[b], b, common))
+			if (b != common && fixed[b].length > 0) {
+				fixed[common].append(convert(normalize(fixed[b]), b, common))
+				fixed[b] = []
+			}
+		}
+	}
+	for (const b of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		if (fixed[b].length > 0) { rest.push(make(b, normalize(fixed[b]))) }
+	}
+	return rest
+}
+
+/// No primitive holds both a negative integer and the upper half of u64. In that
+/// case an alias may already have packed several intervals together. Recover the
+/// disjoint runs on each side of zero before choosing a storage type for each run,
+/// so no intermediate grouping of the union determines its tags.
+function separate(bins: i64[][], inferred: i32[], out: i64[][]) {
+	const neg: i64[] = []
+	const pos: i64[] = []
+	for (const b of inferred) {
+		const bs = bins[b]
+		if (kind.isSigned(b)) {
+			for (let i = 0; i < bs.length && bs[i] < 0; i += 2) {
+				neg.push(bs[i])
+				neg.push(if (bs[i + 1] < 0) bs[i + 1] else -1)
+			}
+		}
+		pos.append(convert(bs, b, kind.U64))
+	}
+	const distribute = (source: i32, bs: i64[]) => {
+		for (let i = 0; i < bs.length; i += 2) {
+			const d = new Domain()
+			d.add(integerAt(bs[i], source))
+			d.add(integerAt(bs[i + 1], source))
+			const b = d.smallest()
+			out[b].push(key(raw(bs[i], source), b))
+			out[b].push(key(raw(bs[i + 1], source), b))
+		}
+	}
+	distribute(kind.I64, normalize(neg))
+	distribute(kind.U64, normalize(pos))
+}
+
+/// The mathematical value of an ordered key, including both 64-bit extremes.
+function integerAt(k: i64, base: i32): Integer {
+	const n = raw(k, base)
+	const negative = kind.isSigned(base) && n < 0
+	return { negative, size: (if (negative) -n else n) as u64 }
+}
+
+/// Check the original magnitude before converting the bits to an ordered interval key.
+export function endpoint(v: Integer, base: i32): i64 | null {
+	if (!fits(kind.width(base), kind.isSigned(base), v)) { return null }
+	const n = v.size! as i64
+	return key(if (v.negative) -n else n, base)
+}
+
+/// Whether an integer constant belongs to the given normalized intervals.
+export function inRange(bounds: i64[], v: Integer, base: i32): bool {
+	const n = endpoint(v, base)
+	return n != null && contains(bounds, n)
+}
 
 /// The ranks of a type a constant is of: a literal type of its value, then a type of all numbers that holds it.
 export const Literal = 0
@@ -35,7 +275,8 @@ export function rank(n: Number | null, float: bool, v: Integer | null): i32 {
 	}
 	const usual = n.bits == 0 || (if (float) n.bits == 64 else n.bits == 32 && n.signed)
 	return s + (if (usual) 0 else 1 + n.bits / 8 + (if (n.signed) 0 else 10))
-		+ (if (l == null) Plain
+		+ (if (n.bounds != null) (if (v != null && inRange(n.bounds, v, integerKind(n.bits, n.signed))) Literal else Other)
+			else if (l == null) Plain
 			else if (v != null && l.negative == v.negative && l.size == v.size) Literal
 			else Other)
 }
@@ -47,8 +288,12 @@ export function misses(r: i32): bool { return r != None && r % Distinct == Unfit
 
 /// Whether integer type n, or a literal type's base, holds v, as an untyped one does any.
 export function holds(n: Number, v: Integer): bool {
+	return n.bits == 0 || fits(n.bits, n.signed, v)
+}
+
+function fits(bits: i32, signed: bool, v: Integer): bool {
 	const m = v.size
-	const w = if (n.signed) n.bits - 1 else n.bits
-	return n.bits == 0 || m != null && (if (v.negative) n.signed && m <= (1 as u64) << w || m == 0
+	const w = if (signed) bits - 1 else bits
+	return m != null && (if (v.negative) signed && m <= (1 as u64) << w || m == 0
 		else w == 64 || m < (1 as u64) << w)
 }

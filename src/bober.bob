@@ -70,6 +70,7 @@ import { lower, readSource } from "./lower"
 import { serve } from "./lsp"
 import { Mono, digest, mono, shapes } from "./mono"
 import { Parser } from "./parse"
+import { defaultRangeLimit, rangeLimit } from "./rangeconfig"
 import { builtin, root, shown } from "./root"
 import { CLib, Identity, Package, builds, dir, given, here, isName, load, misnamed, nearest, out,
 	librarySources } from "./pkg"
@@ -153,7 +154,7 @@ class Backend @optarg.Cc {
 	verify: bool @optarg.Verbose @optarg.Group["compiler development"] = false
 	/// pass an option to LLVM
 	mllvm: string[] @optarg.Verbose @optarg.Value["<option>"] = []
-	/// set an optimizer limit:
+	/// set a compiler limit:
 	tune: string[] @optarg.Verbose @optarg.Value["<key=n>"] = [] // the last, as usage lists Tune's after it
 	/// What a release build makes: a static library, or a shared one if not "", the name it gives itself; else a program.
 	archive: bool @optarg.Skip = false
@@ -211,6 +212,8 @@ class Test @optarg.Cc {
 /// report type and lint errors
 class Check @optarg.Cc {
 	headers: ...Headers
+	/// max disjoint intervals per integer base after merging (default 32)
+	tune: string[] @optarg.Verbose @optarg.Value["<ranges=n>"] = []
 	args: string[] @optarg.Rest @optarg.Value["[file | dir ...]"] = []
 }
 
@@ -290,7 +293,7 @@ class CompileMusl @optarg.Cc @optarg.Verbose @optarg.Name["compile-musl"] {}
 /// optimize unchanged modules in the background; started by builds
 export class Reconcile @optarg.Verbose {
 	headers: ...Headers
-	/// set an optimizer limit
+	/// set a compiler limit
 	tune: string[] @optarg.Value["<key=n>"] = []
 	/// a module found unchanged
 	unchanged: string[] @optarg.Value["<file>"] = []
@@ -368,11 +371,11 @@ function limits(options: string): string {
 	const tuneInfo = Tune
 	for (const f of tuneInfo.fields) {
 		let line = ""
-		while (line.length < indexOf(last, "set an") + 2) {
+		while (line.length < indexOf(last, "set a") + 2) {
 			line += " "
 		}
 		line += f.name
-		while (line.length < indexOf(last, "set an") + 9) {
+		while (line.length < indexOf(last, "set a") + 9) {
 			line += " "
 		}
 		lines.push(line + f.doc)
@@ -682,18 +685,36 @@ function start(argv: string[]): i32 {
 	if (c instanceof Builds) {
 		bober_reserve(512 << 20) // a build of little, as of one module edited, ends before it would collect
 		c.compile.headers.I = c.compile.headers.I.map(given)
+		deflation = if (c.compile.release) 9 else 1
+	}
+	if (c instanceof Builds || c instanceof Check) {
+		const args = if (c instanceof Check) c.tune else c.compile.tune
 		try {
-			c.compile.tuned = optarg.decode[Tune](c.compile.tune.map(t => `--${t}`))
+			const tuned = optarg.decode[Tune](args.map(t => `--${t}`))
+			if (tuned.ranges < 1) {
+				misused(c, "`-tune ranges` needs a positive interval limit")
+				return 2
+			}
+			if (c instanceof Check) {
+				const bad = args.find(t => !startsWith(t, "ranges="))
+				if (bad != null) {
+					throw new ParseError("syntax", args.indexOf(bad))
+				}
+				rangeLimit = tuned.ranges
+			} else {
+				c.compile.tuned = tuned
+			}
 		} catch (e: ParseError) {
 			const limits: string[] = []
 			const tuneInfo = Tune
 			for (const l of tuneInfo.fields) {
-				limits.push(`${l.name}=<n>`)
+				if (!(c instanceof Check) || l.name == "ranges") {
+					limits.push(`${l.name}=<n>`)
+				}
 			}
-			misused(c, `\`-tune\` takes ${limits.join(", ")}, not \`${c.compile.tune[e.at]}\``)
+			misused(c, `\`-tune\` takes ${limits.join(", ")}, not \`${args[e.at]}\``)
 			return 2
 		}
-		deflation = if (c.compile.release) 9 else 1
 	}
 	notice()
 	const mllvm = if (c instanceof Builds) c.compile.mllvm else []
@@ -1146,10 +1167,10 @@ function failed(m: yaml.Map): i32 {
 	return keys.length
 }
 
-/// The report of a program's tests kept (runTests), by compiler, release mode, include directories and args: whole
-/// while the files their build and they read are as they were, else of each test that passed, while the code it runs
-/// (Reached) and the files it read are, and those of the build that are not bober's sources or are builtin/'s, which
-/// the compiler calls by name.
+/// The report of a program's tests kept (runTests), by compiler, release mode, range limit, include directories and
+/// args: whole while the files their build and they read are as they were, else of each test that passed, while the
+/// code it runs (Reached) and the files it read are, and those of the build that are not bober's sources or are
+/// builtin/'s, which the compiler calls by name.
 class TestCache {
 	code = ""
 	/// The report, if every test passed, else "".
@@ -1170,7 +1191,8 @@ export function runTests(mains: string[], args: string[], f: Compile, jobs = 0,
 	names = new HashMap[string, Set[string]](), explain = false):
 	(() => [i32, string] throws CompileError | IoError)[] throws IoError | ParseError {
 	const code = if (f.wasm || f.js) ""
-		else [`${compilerId()}`, `${f.release}`, ...f.headers.I, "--", ...args].map(quoted).join(" ")
+		else [`${compilerId()}`, `${f.release}`, `${f.tuned.ranges}`, ...f.headers.I, "--",
+			...args].map(quoted).join(" ")
 	const held = mains.map(main => hold(main, code, names.get(main), explain))
 	const command = together(held.filter(h => h instanceof Held).map(h => (h as Held).main), f)
 	const started: (() => [i32, string] throws CompileError | IoError)[] = []
@@ -1290,6 +1312,7 @@ function hold(main: string, code: string, selected: Set[string] | null, explain:
 			} else if (code != "") {
 				miss = if (split(k.code, " ")[0] != split(code, " ")[0]) "compiler changed"
 					else if (split(k.code, " ").at(1) != split(code, " ").at(1)) "release mode changed"
+					else if (split(k.code, " ").at(2) != split(code, " ").at(2)) "range limit changed"
 					else "include paths or test arguments changed"
 			}
 		} catch (e: IoError | ParseError) {
@@ -1682,6 +1705,22 @@ export function programs(mains: string[], tests: bool, f: Compile, pin: Pin,
 	}
 }
 
+/// Scope the checker's limit to this lowering, including retries and programmatic builds in the same process.
+function withRangeLimit[E](f: Compile, load: () => Program throws E): Program throws E | CompileError {
+	if (f.tuned.ranges < 1) {
+		throw new CompileError("`-tune ranges` needs a positive interval limit")
+	}
+	const was = rangeLimit
+	rangeLimit = f.tuned.ranges
+	try {
+		const p = load()
+		p.intervalLimit = f.tuned.ranges
+		return p
+	} finally {
+		rangeLimit = was
+	}
+}
+
 /// The Program of mains as programs compiles it, lowered, and with tests of each of mains the hashes of its tests
 /// (testHashes); monomorphized as one of their package, the modules kept that the image holds as they are (keep), but
 /// those stale, and none from round 3 on, nor once mono found an error with some kept, as it may be of an instance only
@@ -1695,7 +1734,8 @@ function monomorphized(mains: string[], tests: bool, f: Compile, streams: HashMa
 		monoRead = 0
 	}
 	while (true) {
-		const p = if (f.release) lowered(mains, f.headers.I, streams) else ofWorld(mains, f.headers.I, streams, part)
+		const p = withRangeLimit(f,
+			() => if (f.release) lowered(mains, f.headers.I, streams) else ofWorld(mains, f.headers.I, streams, part))
 		p.compares = if (f.release) comparing.has(hash(mains[0]) | 1) else (p.world & 1) != 0
 		const ms = mains.map(m => p.module(normal(m)))
 		if (p.need != null && !sought(p, ms)) {
@@ -1819,7 +1859,7 @@ function keep(p: Program, mains: i32[], f: Compile, stale: string[], none: bool)
 			const x = p.modules[m]
 			const spec = symbolPath(p, m)
 			const v = unitVersion(p, m, x.bc, tuned)
-			const bc = `${x.path}^bc@${hash(madeOf(p, m, x.bc))}`
+			const bc = bytecodeName(p, m, x.bc, f.tuned)
 			const alone = has(bc)
 			const e = recorded(l, x.path, p.world)
 			if (p.need != null && !endsWith(e[0], marker(p.marks[1]))) {
@@ -2117,6 +2157,14 @@ function madeOf(p: Program, m: i32, bc: string): string {
 	return header(bc) + (bound.get(p.modules[m].path)?.bytes(p.modules[m].path, true) ?? "")
 }
 
+/// Checked bytecode can bypass the checker. Select only sections checked at this limit, and replace the
+/// bytecode object when its limit changes even if the source and ABI stayed the same.
+function rangeSuffix(limit: i32): string { return if (limit == defaultRangeLimit) "" else `.ranges${limit}` }
+
+function bytecodeName(p: Program, m: i32, bc: string, tuned: Tune): string {
+	return `${p.modules[m].path}^bc@${hash(madeOf(p, m, bc))}${rangeSuffix(tuned.ranges)}`
+}
+
 /// The version of module m's unit of bytecode bc, compiled as rest says: of its source, and the hash of what it is
 /// made of (madeOf) and rest.
 function unitVersion(p: Program, m: i32, bc: string, rest: string): string {
@@ -2157,7 +2205,7 @@ function marksOf(p: Program): [u64[][], u64] {
 export function toTarget(main: string, tests: bool, f: Compile, file: string,
 	own = false): string[] throws CompileError | IoError | ParseError {
 	bundleName = if (f.js) "js" else "wasm"
-	const p = lower([main], f.headers.I, [], targetSource(f.js))
+	const p = withRangeLimit(f, () => lower([main], f.headers.I, [], targetSource(f.js)))
 	const m = p.module(normal(main))
 	p.compares = comparing.has(hash(main) | 1)
 	p.hostSums = true
@@ -2467,7 +2515,7 @@ function sourcesOf(args: string[]): string[] {
 /// with its bytecode as lowered (src/bc/file.bob), which has its generics, in section bober_bc; or if ir,
 /// LLVM's module of it, as LLVM gets it, unoptimized, as text.
 function inspect(path: string, out: string, f: Compile, ir: bool): void {
-	const p = lowered([path], f.headers.I, streamSources([path]))
+	const p = withRangeLimit(f, () => lowered([path], f.headers.I, streamSources([path])))
 	const m = p.module(normal(path))
 	const bc = write(p, m, compilerId())
 	p.compares = comparing.has(hash(path) | 1)
@@ -2595,7 +2643,7 @@ function lowered(mains: string[], includes: string[], streams: HashMap[string, s
 		const read = (path: string) => streams.get(path) ?? readSource(path)
 		const digest = (path: string) => if (streams.has(path)) hash(streams.get(path)!) else hashed(path)
 		return hashing(`${dir}/hashes`,
-			() => lower(mains, includes, l.sections("bober_bc"), read, digest, pick, holds))
+			() => lower(mains, includes, l.sections("bober_bc" + rangeSuffix(rangeLimit)), read, digest, pick, holds))
 	} finally {
 		if (f != null && decoded?.held != f) {
 			f.file.close()
@@ -2924,10 +2972,11 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]] th
 		const path = p.modules[m].path
 		const bc = if (p.modules[m].bc != "") p.modules[m].bc else write(p, m, compiler)
 		p.modules[m].bc = if (fine) "" else bc
-		names.push(`${path}^bc@${hash(madeOf(p, m, bc))}`)
+		names.push(bytecodeName(p, m, bc, c.tuned))
 		versions.push(unitVersion(p, m, bc, told) + marker(lang))
 		if ((fine || !ms.includes(m)) && lacks(names[m])) {
-			l.add(cached(new Object(names[m], machine.arch), l.sink, bc, bound.get(path)?.bytes(path) ?? "", ""))
+			l.add(cached(new Object(names[m], machine.arch), l.sink, bc, bound.get(path)?.bytes(path) ?? "", "",
+				c.tuned.ranges))
 		}
 	}
 	// Module m is over: its record.
@@ -3139,7 +3188,14 @@ function relink(p: Program, mains: i32[], linking: () => [string[], string[]] th
 			if (found.length > 0) {
 				const r = new Reconcile()
 				r.headers.I = c.headers.I
-				r.tune = c.tune
+				// A programmatic build may set tuned directly, without command-line arguments.
+				const tuneInfo = Tune
+				const defaults = new Tune()
+				for (const field of tuneInfo.fields) {
+					if (c.tuned[field.name] != defaults[field.name]) {
+						r.tune.push(`${field.name}=${c.tuned[field.name]}`)
+					}
+				}
 				r.unchanged = found
 				r.archives = archives
 				r.stubs = stubs
@@ -3468,7 +3524,7 @@ function unit(p: Program, m: i32, name: string, o: Options, bc: string, bound: s
 	const b = releaseModule(p, m, o, f, facts)
 	const bytes = b.object()
 	b.dispose()
-	return cached(new Object(name, machine.arch), sink, bc, bound, "", bytes)
+	return cached(new Object(name, machine.arch), sink, bc, bound, "", f.tuned.ranges, bytes)
 }
 
 /// Module m of p, compiled into units apart (emitUnits) by the maker of f's level, but those lacks finds held, asked
@@ -3728,8 +3784,14 @@ function anchor(p: Program, m: i32): u64 { return hash(`${symbolPath(p, m)}^G`) 
 
 /// x, holding a module's bytecode as lowered bc in section bober_bc, its Bound, if any, in bober_bound, its record
 /// (record), if any, in bober_record, and the object file made of it, if any, in bober_obj; their bytes put in sink.
-function cached(x: Object, sink: Sink, bc: string, bound: string, record: string, made = ""): Object {
-	for (const [n, bytes] of [["bober_bc", bc], ["bober_bound", bound], ["bober_record", record], ["bober_obj", made]]) {
+function cached(x: Object, sink: Sink, bc: string, bound: string, record: string, ranges = defaultRangeLimit,
+	made = ""): Object {
+	for (const [n, bytes] of [
+		["bober_bc" + rangeSuffix(ranges), bc],
+		["bober_bound", bound],
+		["bober_record", record],
+		["bober_obj", made]
+	]) {
 		if (bytes != "") {
 			const s = new Section(n, Kept)
 			s.size = bytes.length as u64

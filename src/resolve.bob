@@ -9,6 +9,8 @@ import { parseFloat } from "../std/float"
 import { min } from "../std/math"
 import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
+import { intervalError } from "./rangeconfig"
+import * as interval from "./bc/interval"
 import * as kind from "./bc/kind"
 import * as number from "./bc/number"
 import * as op from "./bc/op"
@@ -393,6 +395,12 @@ export class Instances {
 			return
 		}
 		this.reached[t] = true
+		if (this.p.kind(t) == kind.Range) {
+			const count = this.p.bounds[this.p.b(t)].length / 2
+			if (count > this.p.intervalLimit) {
+				throw this.error(intervalError(count, this.p.intervalLimit))
+			}
+		}
 		if (this.abstract(t)) {
 			this.abstracts.push(t)
 		}
@@ -571,7 +579,7 @@ export class Instances {
 	flat(t: i32): i32[] {
 		const p = this.p
 		const k = p.kind(t)
-		if (k == kind.Literal) {
+		if (k == kind.Literal || k == kind.Range) {
 			return [p.a(t)]
 		}
 		if (k == kind.Union) {
@@ -651,7 +659,7 @@ export class Instances {
 				return typeValue(r)
 			case "members": return array(if (p.kind(t) == kind.Union) p.members(t).map(typeValue) else [])
 			case "bits":
-				const h = held(p, t)
+				const h = unrestricted(p, held(p, t))
 				return this.int(if (kind.isInt(h) || kind.isFloat(h)) kind.width(h) else 0)
 			case "length": return this.int(if (p.kind(t) == kind.FixedArray) p.b(t)
 				else if (p.kind(t) == kind.Func) p.items(t).length
@@ -935,9 +943,18 @@ function fresh(p: Program, t: i32): bool {
 		|| k == kind.Named && p.decls[p.a(h)].kind == decl.Class
 }
 
-/// Whether t is a literal type or a union without null, which have no zero value.
+/// Whether t has its values restricted within one base.
+export function restricted(p: Program, t: i32): bool { return p.kind(t) == kind.Literal || p.kind(t) == kind.Range }
+
+/// Arithmetic loses the proof of membership even for a distinct type based on a range.
+function unrestricted(p: Program, t: i32): i32 {
+	const h = held(p, t)
+	return if (p.kind(h) == kind.Range) p.a(h) else t
+}
+
+/// Whether t is a restricted type or a union without null, which have no zero value.
 function zeroless(p: Program, t: i32): bool {
-	return p.kind(t) == kind.Literal || p.kind(t) == kind.Union && !p.members(t).includes(kind.Null)
+	return restricted(p, t) || p.kind(t) == kind.Union && !p.members(t).includes(kind.Null)
 }
 
 /// The decl instance k is of.
@@ -963,7 +980,7 @@ export const asHeld = 0
 /// As a member, in a function's type, which is of no value, so that how one is held tells nothing: a read converts it.
 const asRead = 1
 /// As a function's param or result, which nothing converts of itself: a literal is of no distinct type.
-const asPart = 2
+export const asPart = 2
 
 /// Whether s fits t, as src/type.bob's fit does: a class, interface or object type fits an interface or object type by
 /// having each of its members, its bases' counted as its own, of a type that fits; a literal type, or one made of some,
@@ -974,7 +991,8 @@ const asPart = 2
 export function fits(p: Program, from: i32, to: i32, how = asHeld): bool {
 	const [s, t] = [func(p, from) ?? from, func(p, to) ?? to]
 	const [k, j] = [p.kind(s), p.kind(t)]
-	if (s == t || how == asHeld && !(k == kind.Literal && j == k) && p.own(s) == p.own(t)) {
+	if (s == t || how == asHeld && !(k == kind.Literal && j == k) && p.own(s) == p.own(t)
+		&& !ranged(p, s) && !ranged(p, t)) {
 		return true
 	} else if (k == kind.Throws || j == kind.Throws) {
 		return fits(p, if (k == kind.Throws) p.a(s) else s, if (j == kind.Throws) p.a(t) else t, how)
@@ -982,6 +1000,10 @@ export function fits(p: Program, from: i32, to: i32, how = asHeld): bool {
 		return fits(p, if (k == j) p.a(s) else s, p.a(t), how)
 	} else if (k == kind.Union) {
 		return p.items(s).every(m => fits(p, m, t, how))
+	} else if (k == kind.Range) {
+		return p.fitsRange(s, t)
+	} else if (j == kind.Range) {
+		return p.rangeMember(t, s) >= 0
 	} else if (j == kind.Union && p.items(t).some(m => (k != kind.Literal || p.kind(m) != kind.Alias) && fits(p, s, m, how))) {
 		return true
 	} else if (j == kind.Union && k == kind.Literal && how != asPart && lone(p, s, t)) {
@@ -1033,6 +1055,10 @@ export function fits(p: Program, from: i32, to: i32, how = asHeld): bool {
 	return r
 }
 
+export function ranged(p: Program, t: i32): bool {
+	return p.kind(t) == kind.Range || p.kind(t) == kind.Union && p.items(t).some(m => p.kind(m) == kind.Range)
+}
+
 /// Whether union t takes string or bool literal s as its one distinct type of the base, as src/type.bob's fitsMember has
 /// it: none where t lists literals of that.
 function lone(p: Program, s: i32, t: i32): bool {
@@ -1052,7 +1078,17 @@ function apart(p: Program, t: i32): i32 {
 /// says (fits).
 function providing(p: Program, s: i32, t: i32, how: i32): bool {
 	// None, a member s lacks, fits nothing, as a static member does, which its values lack
-	const has = (name: i32, x: i32) => !hidden(p, s, name) && fits(p, fieldOf(p, s, name), x, how)
+	const has = (name: i32, x: i32) => {
+		if (hidden(p, s, name)) { return false }
+		const f = fieldOf(p, s, name)
+		if (fits(p, f, x, how)) { return true }
+		if (how != asHeld || !p.hasIntegerRestriction(x)) { return false }
+		// Mono.tells checks the actual field. A standalone range can match
+		// by value. For unions any common tag is a candidate, including null.
+		if (p.fieldRange(f, x) >= 0) { return true }
+		const tags = p.members(p.own(f))
+		return p.members(p.own(x)).some(tag => tags.includes(tag))
+	}
 	if (p.kind(t) == kind.Object) {
 		const names = p.names[p.b(t)]
 		for (const i of 0 ... p.items(t).length - 1) {
@@ -1268,7 +1304,7 @@ export function calledAs(p: Program, f: i32, t: i32): i32 | null {
 /// each call then converting what it does, but as one of a union only if it fits, else its type tells that it is none.
 export function heldAs(p: Program, m: i32, t: i32, from = m): i32 {
 	const calls = p.kind(from) != kind.Union && func(p, m) != null && func(p, t) != null
-	return calledAs(p, m, t) ?? (if (calls) t else p.heldIn(t, m))
+	return calledAs(p, m, t) ?? (if (calls) t else p.heldIn(t, m, from))
 }
 
 /// Whether t holds each value of s as what it is, so that converting one says at most what it is one of.
@@ -1527,7 +1563,7 @@ function mixed(p: Program, x: Slot, y: Slot): bool {
 /// t, a number literal's type as its base, as every back end holds a value of it, in a union too.
 function counted(p: Program, t: i32): i32 {
 	return if (p.kind(t) == kind.Union) p.union(p.members(t).map(m => counted(p, m)))
-		else if (p.kind(t) == kind.Literal && isNumber(p, p.a(t))) p.a(t) else t
+		else if (restricted(p, t) && isNumber(p, p.a(t))) p.a(t) else t
 }
 
 /// Whether t is a number type, or a distinct type of one.
@@ -1561,7 +1597,7 @@ function numeral(x: Decl): bool {
 /// (Program.holding).
 export function telling(p: Program, t: i32, seen: i32[] = []): bool {
 	return switch (p.kind(t)) {
-		case kind.Literal: true
+		case kind.Literal, kind.Range: true
 		case kind.Union: p.items(t).some(m => telling(p, m, seen))
 		default: tellers(p, t, seen).length > 0
 	}
@@ -2160,10 +2196,30 @@ class Copy {
 			case op.Cast:
 				this.cast(this.type(a), this.narrowFrom < 0)
 				this.narrowFrom = -1
-			case op.Is: this.is(this.type(a))
-			case op.IsIn: this.isIn(this.type(a), this.types(b))
+			case op.Is:
+				const tests = this.labels(this.type(a), [this.top().t])
+				if (tests.length == 1) { this.is(tests[0]) } else { this.isAny(tests) }
+			case op.IsIn:
+				const pairs = this.types(b)
+				const labels: i32[] = []
+				if (p.kind(a) == kind.Sum) {
+					for (const x of this.types(p.a(a))) { labels.append(p.members(x)) }
+				} else {
+					// Split within each substituted argument before projecting onto
+					// the combined source. Combining arguments can itself split a tag.
+					const target = this.type(a)
+					if (p.kind(target) == kind.Range) {
+						const sources: i32[] = []
+						for (let j = 0; j < pairs.length; j += 2) { sources.push(pairs[j]) }
+						labels.append(this.labels(target, sources))
+					} else { labels.append(p.members(target)) }
+				}
+				this.isIn(labels, pairs)
 			case op.Coverage: this.coverage(this.type(a), this.type(b), this.type(s.c(i)))
-			case op.Check: this.check(this.type(a))
+			case op.Check:
+				const t = this.type(a)
+				// A generic loop's counter is stored as T even as it crosses holes in T.
+				this.check(t, p.kind(a) == kind.Param && this.top().t == t)
 			case op.Assert, op.Fail: this.plain(o, 1, kind.None, a)
 			case op.Not:
 				const x = this.bool(this.top())
@@ -2188,10 +2244,10 @@ class Copy {
 					this.take()
 					this.known(truth(if (o == op.And) x + y == 2 else x + y > 0))
 				} else {
-					this.plain(o, 2, this.stack[this.stack.length - 2].t)
+					this.plain(o, 2, unrestricted(p, this.stack[this.stack.length - 2].t))
 				}
 			case op.Pow:
-				const t = this.stack[this.stack.length - 2].t
+				const t = unrestricted(p, this.stack[this.stack.length - 2].t)
 				if (kind.isInt(held(p, t)) && t != kind.Int) {
 					this.call(p.lang("pow"), p.list([t]))
 				} else {
@@ -2202,14 +2258,14 @@ class Copy {
 				if (text(p, a.t)) {
 					this.concat(a)
 				} else {
-					this.plain(o, 2, a.t)
+					this.plain(o, 2, unrestricted(p, a.t))
 				}
 			case op.Sub, op.Mul, op.Div, op.Rem, op.Xor, op.Shl, op.Shr:
-				this.plain(o, 2, this.stack[this.stack.length - 2].t)
+				this.plain(o, 2, unrestricted(p, this.stack[this.stack.length - 2].t))
 			case op.Neg:
 				const x = this.top().v?.op
 				if (x == null || x.op != op.Int && x.op != op.Float || !kind.untyped(x.a)) {
-					this.plain(o, 1, this.top().t)
+					this.plain(o, 1, unrestricted(p, this.top().t))
 				} else {
 					this.take()
 					this.known(new Known(this.negated(x)))
@@ -2225,7 +2281,7 @@ class Copy {
 		this.ins.took(d)
 		const int = c.ops[0] == op.Int
 		// a typed one's, as an i64 holds it
-		const n = if (int && !kind.untyped(c.a(0)) && held(this.p, c.a(0)) != kind.U64) this.p.ints[c.b(0)] else 0
+		const n = if (int && !kind.untyped(c.a(0)) && this.p.norm(c.a(0)) != kind.U64) this.p.ints[c.b(0)] else 0
 		let v = if (c.ops[0] == op.Global) this.untyped(c.a(0))
 			else if (n < 0) new Op(op.Int, kind.Int, this.p.int(-n), 1)
 			else new Op(c.ops[0], if (int) kind.Int else kind.Float, c.b(0), c.c(0))
@@ -2514,6 +2570,11 @@ class Copy {
 			this.pop()
 			const t = this.ins.fieldType(r.t, name)
 			this.push(t, null, if (this.p.kind(t) == kind.Func) this.dst.ops.length - 1 else -1)
+			// A successful structural type test describes the fields at the time of the test.
+			// A wider alias may have written a new value since then.
+			if (this.p.hasIntegerRestriction(t) && this.p.members(r.t).some(m => this.ins.abstract(m))) {
+				this.checkRanges(t, true)
+			}
 			// A wider structural alias can write a new string even when the
 			// receiver here is the concrete class that owns the field.
 			if (this.hasWords(t)) { this.canonical(t, true) }
@@ -2758,15 +2819,25 @@ class Copy {
 			throw this.ins.error(`cannot assign to \`${this.p.strings[name]}\`, which is a method`)
 		}
 		const dst = embeddedType(this.p, owner, name)
+		const dispatch = this.ins.abstract(r) || this.p.kind(r) == kind.Union
+		let view = -1
 		if (dst >= 0) {
 			this.ins.memberOf(owner, name)
 			this.forStorage(dst)
 		} else {
-			this.cast(this.ins.fieldType(r, name))
+			view = this.ins.fieldType(r, name)
+			// Dispatch must see the actual signature. Only the concrete
+			// receiver determines which callback adapter is needed.
+			if (dispatch && functional(this.p, this.top().t)) {
+				this.ins.viewed(this.top().t, view)
+			} else {
+				this.cast(view)
+			}
 		}
 		const at = this.emit(op.SetField, name)
-		if (this.ins.abstract(r) || this.p.kind(r) == kind.Union) {
-			this.info[at] = this.p.list([r, this.top().t])
+		if (dispatch) {
+			const stored = this.top().t
+			this.info[at] = this.p.list(if (view < 0 || view == stored) [r, stored] else [r, stored, view])
 		}
 		this.drop(2)
 	}
@@ -2891,35 +2962,45 @@ class Copy {
 			return this.known(new Known(raw))
 		}
 		if (p.kind(t) != kind.Union) {
-			const b = held(p, counted(p, t))
+			const h = held(p, t)
+			const b = counted(p, h)
 			if (!int && kind.isFloat(b)) {
 				return this.known(new Known(float(p, t, c.b, c.c)))
 			}
 			if (!int || !kind.isInt(b)) {
 				return this.known(new Known(raw))
 			}
-			const n = p.int(wrap(b, v))
-			// not of literal type t where of another value, to compare with one
-			return this.known(new Known(new Op(op.Int, if (p.kind(t) == kind.Literal && p.b(t) != n) b else t, n)))
+			// A comparison can supply a constant outside the restriction. Keep only the base in that case.
+			const other = p.kind(t) == kind.Literal && p.ints[p.b(t)] != v
+				|| p.kind(h) == kind.Range && !number.inRange(p.bounds[p.b(h)],
+					if (c.a == kind.Int) integer(c.c == 1, p.ints[c.b] as u64) else typedInteger(v, b), b)
+			return this.known(new Known(new Op(op.Int, if (other) b else t, p.int(wrap(b, v)))))
 		}
 		const size: number.Integer | null = if (int) integer(c.c == 1, p.ints[c.b] as u64) else null
-		const ms = p.members(t)
-		const rs = ms.map(m => number.rank(this.numberOf(m), !int, size))
-		let at = 0
-		for (const i of 1 ... ms.length - 1) {
-			if (rs[i] < rs[at] || rs[i] == rs[at] && ms[i] < ms[at]) {
-				at = i
-			}
-		}
-		if (number.misses(rs[at])) {
+		const [member, rank] = this.ranked(p.members(t), !int, size)
+		if (number.misses(rank)) {
 			throw bug("an integer constant that does not fit")
 		}
-		if (rs[at] == number.None) {
+		if (rank == number.None) {
 			return this.known(new Known(raw))
 		}
-		const m = counted(p, ms[at])
+		const m = counted(p, member)
 		this.known(new Known(if (int) new Op(op.Int, m, p.int(v)) else float(p, m, c.b, c.c)))
 		this.cast(counted(p, t))
+	}
+
+	/// Select the same member when checking an untyped constant and converting it.
+	private ranked(ms: i32[], float: bool, v: number.Integer | null): [i32, i32] {
+		let best = ms[0]
+		let rank = number.None
+		for (const m of ms) {
+			const r = number.rank(this.numberOf(m), float, v)
+			if (r < rank || r == rank && m < best) {
+				best = m
+				rank = r
+			}
+		}
+		return [best, rank]
 	}
 
 	/// Type m as a member of a union that a constant may be of, null for no number.
@@ -2927,14 +3008,14 @@ class Copy {
 		const p = this.p
 		const l = p.kind(m) == kind.Literal
 		const t = if (l) p.a(m) else m
-		const b = held(p, t)
+		const base = held(p, t)
+		const b = unrestricted(p, base)
 		if (!isNumber(p, b)) {
 			return null
 		}
-		const v = if (l) p.ints[p.b(m)] else 0
-		const negative = l && v < 0 && b != kind.U64
 		return { float: kind.isFloat(b), bits: kind.width(b), signed: kind.isInt(b) && kind.isSigned(b),
-			distinct: b != t, value: if (l) integer(negative, (if (negative) -v else v) as u64) else null }
+			distinct: base != t, value: if (l) typedInteger(p.ints[p.b(m)], b) else null,
+			bounds: if (p.kind(base) == kind.Range) p.bounds[p.b(base)] else null }
 	}
 
 	/// Converts the value on top of the stack to t; to a Rest, spreads it.
@@ -2978,9 +3059,8 @@ class Copy {
 		// The union builtin/'s literal gives holds only t's and false; null is no string.
 		const p = this.p
 		const source = this.top().t
-		if (this.narrowFrom >= 0 && p.members(source).some(m => arrayElement(p, m) >= 0)
-			&& p.members(this.narrowFrom).some(m => setParameter(p, m))) {
-			this.arrayView(source, t)
+		if (this.narrowFrom >= 0 && p.members(this.narrowFrom).some(m => setParameter(p, m))) {
+			this.setView(source, t)
 		}
 		if (!sure && p.members(source).some(m => held(p, m) == kind.String)
 			&& !this.injects(this.top(), t) && this.canonical(t)) {
@@ -2999,16 +3079,18 @@ class Copy {
 		}
 	}
 
-	/// A type-set member can admit arrays of literals by their base. Select the actual
-	/// array tag before taking the shared view. An ordinary union cast still checks the
-	/// requested tag, even if a different member would share its representation.
-	private arrayView(from: i32, to: i32) throws CompileError {
+	/// Select the actual tag before reading an array of literals or a distinct
+	/// range through its type-set view. Use the same admission rule as IsIn.
+	private setView(from: i32, to: i32) throws CompileError {
 		const p = this.p
 		const ms = p.members(from)
-		const ts = p.members(to)
-		const view = (m: i32) => p.erased(held(p, m))
-		const views = ms.filter(m => arrayElement(p, m) >= 0 && !ts.includes(m) && !ts.includes(held(p, m))
-			&& ts.includes(view(m)))
+		const view = (m: i32) => this.setMember(m, to)
+		const views = ms.filter(m => {
+			const base = held(p, m)
+			if (arrayElement(p, m) < 0 && !(m != base && p.kind(base) == kind.Range)) { return false }
+			const v = view(m)
+			return v >= 0 && v != m && v != base
+		})
 		if (views.length == 0) { return }
 		if (ms.length == 1) { return this.casts(view(ms[0])) }
 		const l = this.dst.local(0, from)
@@ -3129,6 +3211,22 @@ class Copy {
 		}
 	}
 
+	/// A single range label can span several tags once the source is
+	/// specialized. Composite labels already have the checker's chosen tags.
+	private labels(target: i32, sources: i32[]): i32[] {
+		const p = this.p
+		if (p.kind(target) != kind.Range) { return [target] }
+		const labels: i32[] = []
+		let original = false
+		for (const source of sources) {
+			const parts = p.rangeParts(source, target)
+			if (parts.length == 0 || p.members(source).includes(p.a(target))) { original = true }
+			labels.append(parts)
+		}
+		if (original) { labels.push(target) }
+		return labels
+	}
+
 	/// Which listed tag holds m without conversion. Exact tags take precedence over
 	/// distinct bases and the shared representation of arrays of literals.
 	private setMember(m: i32, set: i32): i32 {
@@ -3137,8 +3235,11 @@ class Copy {
 		if (ms.includes(m)) { return m }
 		const base = held(p, m)
 		if (ms.includes(base)) { return base }
+		// Type sets admit a distinct range through its underlying primitive.
+		// Only the constraint grants this view. The nominal tag stays intact.
+		if (p.kind(base) == kind.Range && ms.includes(p.a(base))) { return p.a(base) }
 		if (p.kind(base) == kind.Array) {
-			const view = p.erased(base)
+			const view = p.erased(base, true)
 			if (ms.includes(view)) { return view }
 		}
 		return -1
@@ -3158,12 +3259,12 @@ class Copy {
 
 	/// Only the constraint admitting a tag can supply a base view of it. A sibling
 	/// alternative in the operand's union is not part of that constraint.
-	private isIn(t: i32, pairs: i32[]) throws CompileError {
+	private isIn(ts: i32[], pairs: i32[]) throws CompileError {
 		const p = this.p
-		const ts = p.members(t)
-		const extra: i32[] = []
+		const v = this.top().t
+		const tests = [...ts]
 		const strings: i32[] = []
-		for (const m of p.members(this.top().t)) {
+		for (const m of p.members(v)) {
 			if (ts.includes(m)) { continue }
 			let tag = -1
 			for (let i = 0; i < pairs.length; i += 2) {
@@ -3172,20 +3273,32 @@ class Copy {
 				if (member >= 0) { tag = member }
 				if (tag == m) { break }
 			}
-			if (ts.includes(tag)) { extra.push(m) }
+			if (ts.includes(tag)) { tests.push(m) }
 			else if (tag == kind.String && m != tag) { strings.push(m) }
 		}
-		const target = if (extra.length == 0) t else p.union([...ts, ...extra])
+		const match = () => {
+			if (!ranged(p, v) || !ts.some(t => kind.isInt(t) || restricted(p, t) && kind.isInt(p.a(t)))) {
+				if (tests.some(t => p.kind(t) == kind.Range)) { return this.isAny(tests) }
+				return this.is(p.union(tests), false)
+			}
+			const originals: i32[] = []
+			for (let i = 0; i < pairs.length; i += 2) { originals.append(p.members(pairs[i])) }
+			const projected = p.projectTests(v, originals, tests)
+			if (projected.length == 0) {
+				this.plain(op.Drop, 1, kind.None)
+				this.known(truth(false))
+			} else if (projected.length == 1) { this.is(projected[0], false) }
+			else { this.isAny(projected) }
+		}
 		const words = ts.filter(m => p.kind(m) == kind.Literal && p.a(m) == kind.String)
-		if (strings.length == 0 || words.length == 0) { return this.is(target, false) }
-		if (p.kind(this.top().t) == kind.Alias) {
+		if (strings.length == 0 || words.length == 0) { return match() }
+		if (p.kind(v) == kind.Alias) {
 			this.casts(kind.String)
 			return this.is(p.union(words))
 		}
 
 		// An alias admitted as string can also match a literal by spelling. Test
 		// its own tag first, so unrelated tags never enter the string comparison.
-		const v = this.top().t
 		const l = this.dst.local(0, v)
 		this.plain(op.SetLocal, 1, kind.None, l)
 		this.plain(op.Local, 0, v, l)
@@ -3198,7 +3311,7 @@ class Copy {
 		this.pop()
 		this.emit(op.Else)
 		this.plain(op.Local, 0, v, l)
-		this.is(target, false)
+		match()
 		this.pop()
 		this.emit(op.End)
 		this.push(kind.Bool)
@@ -3224,7 +3337,10 @@ class Copy {
 				return this.is(p.union(words))
 			}
 		}
-		if (p.kind(t) == kind.Literal && (literals(p, v) || p.members(v).includes(t) || p.a(t) == v)) {
+		if (p.kind(t) == kind.Range && p.a(t) == p.own(v) && this.top().v?.op?.op == op.Int) {
+			const n = p.ints[this.take().op!.b]
+			this.known(truth(interval.contains(p.bounds[p.b(t)], interval.key(n, p.a(t)))))
+		} else if (p.kind(t) == kind.Literal && (literals(p, v) || p.members(v).includes(t) || p.a(t) == p.own(v))) {
 			this.known(this.ins.valueOf(t))
 			this.eq(op.Eq, true)
 		} else if (this.sorted(t) != null) {
@@ -3233,11 +3349,11 @@ class Copy {
 			this.known(truth(is))
 		} else if (p.kind(t) == kind.Union && ms.some(m => telling(p, m))) {
 			this.isAny(ms)
-		} else if (p.kind(t) == kind.Literal && p.members(v).includes(p.a(t))) {
+		} else if (restricted(p, t) && p.kind(p.own(v)) == kind.Union && p.members(p.own(v)).includes(p.a(t))) {
 			const l = this.dst.local(0, v)
 			this.plain(op.SetLocal, 1, kind.None, l)
 			this.plain(op.Local, 0, v, l)
-			this.isHeld(t)
+			this.isHeld(p.a(t))
 			this.pop()
 			this.emit(op.If, kind.Bool)
 			this.plain(op.Local, 0, v, l)
@@ -3262,13 +3378,14 @@ class Copy {
 		const p = this.p
 		const ms = p.members(t)
 		const abstract = (x: i32) => this.ins.abstract(x)
-		const is = (x: i32) => ms.some(m => m == x || p.kind(m) != kind.Literal && p.own(m) == p.own(x)
+		const is = (x: i32) => ms.some(m => m == x || !restricted(p, m) && p.own(m) == p.own(x)
+			|| p.kind(m) == kind.Range && p.own(x) == p.a(m) && fits(p, x, m)
 			|| abstract(m) && !telling(p, m) && fits(p, x, m))
-		const can = (x: i32) => ms.some(m => p.kind(m) == kind.Literal && p.a(m) == x || abstract(m) && fits(p, x, m))
+		const can = (x: i32) => ms.some(m => restricted(p, m) && p.a(m) == p.own(x) || abstract(m) && fits(p, x, m))
 		const vs = p.members(this.top().t)
 		const first = is(vs[0])
 		// What no literal is held as: a value of an object type is none of them.
-		const open = (x: i32) => abstract(x) && ms.some(m => p.kind(m) != kind.Literal)
+		const open = (x: i32) => abstract(x) && ms.some(m => !restricted(p, m))
 		return if (vs.some(x => open(x) || is(x) != first || !first && can(x))) null else first
 	}
 
@@ -3277,21 +3394,96 @@ class Copy {
 
 	/// Checks that the value on top of the stack, which an `as t` casts, is one by its values; what of it no literal type
 	/// in t tells apart the Cast converts, or checks by its tag.
-	private check(t: i32) throws CompileError {
+	private check(t: i32, recheck: bool) throws CompileError {
 		const p = this.p
-		const ms = p.members(t)
-		if (this.top().v != null || !telling(p, t)) {
+		const target = held(p, t)
+		// Check integer points and intervals together on the original tags.
+		// Rebuilding a union with source members can change point ownership.
+		if (p.members(target).some(m => p.integerRestriction(held(p, m)))) {
+			this.checkRanges(target, recheck)
+		}
+		const ms = p.members(t).filter(m => !p.integerRestriction(m))
+		if (this.top().v != null || !ms.some(m => telling(p, m))) {
 			return
 		}
 		const v = this.top().t
 		const others = p.members(v).filter(m => !this.shaped(m)
-			&& !ms.some(x => p.kind(x) == kind.Literal && (p.a(x) == m || p.kind(m) == kind.Literal && p.a(x) == p.a(m))))
+			&& !ms.some(x => p.kind(x) == kind.Literal && p.a(x) == p.own(m)))
 		const l = this.dst.local(0, v)
 		this.plain(op.SetLocal, 1, kind.None, l)
 		this.plain(op.Local, 0, v, l)
 		this.is(p.union([...ms, ...others]))
 		this.plain(op.Assert, 1, kind.None, 1)
 		this.plain(op.Local, 0, v, l)
+	}
+
+	/// Check the number in its original width and signedness. The Cast following Check performs the conversion.
+	/// A mixed source must first select the tag, even when two numbers would give the same result after conversion.
+	private checkRanges(t: i32, recheck: bool) throws CompileError {
+		const p = this.p
+		const v = this.top().t
+		const ms = p.members(t)
+		// The checker allows ordinary numeric casts to an open parameter.
+		// Once it denotes a restriction, only an integer can prove membership.
+		const source = p.norm(v)
+		if (source == kind.Bool || kind.isFloat(source)) {
+			// A genuine alternative (for example f64 in R | f64) remains valid.
+			if (!fits(p, v, t)) { this.miscast() }
+			return
+		}
+		const tags = p.members(p.own(v))
+		const c = this.top().v?.op
+		if (c?.op == op.Int && v == kind.Int) {
+			// A generic cast may still have the untyped magnitude. Use the same selection as constant.
+			const n = integer(c!.c == 1, p.ints[c!.b] as u64)
+			const [member, rank] = this.ranked(ms, false, n)
+			if (!number.takes(rank)) {
+				this.take()
+				this.miscast()
+				// Supply a typed operand for the unreachable Cast even when no member holds the magnitude.
+				this.known(new Known(new Op(op.Int, counted(p, member), p.int(0))))
+			}
+			return
+		}
+		let l = -1
+		for (const tag of tags) {
+			const b = p.norm(tag)
+			if (!kind.isInt(b) || ms.includes(tag)) { continue }
+			// Follow the same conversion as Mono.given. In particular a nullable
+			// narrowing may unbox one range and repack it with a different tag.
+			const sources = p.members(v).filter(s => p.own(s) == tag)
+			if (!recheck && sources.every(s => fits(p, s, t, asPart))) { continue }
+			const r = p.rangeGuard(t, v, tag, sources, recheck)
+			if (r < 0) { continue }
+			if (c?.op == op.Int) {
+				const value = typedInteger(p.ints[c!.b], b)
+				if (!number.inRange(p.bounds[p.b(r)], value, p.a(r))) {
+					this.miscast()
+				}
+				return
+			}
+			if (l < 0) {
+				l = this.dst.local(0, v)
+				this.plain(op.SetLocal, 1, kind.None, l)
+			}
+			if (tags.length > 1) {
+				this.plain(op.Local, 0, v, l)
+				this.isHeld(tag)
+				this.pop()
+				this.emit(op.If, kind.None)
+			}
+			this.plain(op.Local, 0, v, l)
+			if (tags.length > 1) { this.casts(tag) }
+			this.isHeld(r)
+			this.plain(op.Assert, 1, kind.None, 1)
+			if (tags.length > 1) { this.emit(op.End) }
+		}
+		if (l >= 0) { this.plain(op.Local, 0, v, l) }
+	}
+
+	private miscast() throws CompileError {
+		this.known(truth(false))
+		this.plain(op.Assert, 1, kind.None, 1)
 	}
 
 	/// Whether the value on top of the stack is a t, as mono tells (Mono.told).
@@ -3522,11 +3714,15 @@ class Copy {
 			this.zero(p.baseOf(t))
 			this.cast(t)
 		} else if (zeroless(p, t)) {
-			if (p.kind(t) == kind.Literal) {
+			if (ranged(p, t)) {
+				// Generic substitution can reveal a range without a default initializer.
+				this.miscast()
+				return this.call(p.lang("zero"), p.list([t]))
+			} else if (p.kind(t) == kind.Literal) {
 				this.known(this.ins.valueOf(t))
 			} else {
 				const ms = p.members(t)
-				this.zero(ms.find(m => !fresh(p, m) || p.kind(m) == kind.Literal) ?? ms.find(m => p.kind(held(p, m)) != kind.Named)
+				this.zero(ms.find(m => !fresh(p, m) || restricted(p, m)) ?? ms.find(m => p.kind(held(p, m)) != kind.Named)
 					?? ms[0])
 			}
 			this.cast(t)
@@ -3696,6 +3892,12 @@ function float(p: Program, t: i32, b: i32, written: i32): Op {
 }
 
 function integer(negative: bool, size: u64): number.Integer { return { negative, size } }
+
+/// A typed integer's stored bits, interpreted in its original domain.
+function typedInteger(n: i64, base: i32): number.Integer {
+	const negative = n < 0 && base != kind.U64
+	return integer(negative, (if (negative) -n else n) as u64)
+}
 
 /// Float literal s, as written, negated.
 function negatedLiteral(s: string): string {

@@ -31,9 +31,11 @@ import { HashMap } from "../std/collections/hashmap"
 import { combine, hash } from "../std/hash"
 import { maxOf } from "../std/limits"
 import { max, min } from "../std/math"
+import * as interval from "./bc/interval"
+import * as kind from "./bc/kind"
 import * as number from "./bc/number"
 
-export type Kind = "null" | "bool" | "int" | "float" | "string" | "literal" | "array" | "fixed" | "tuple" | "object"
+export type Kind = "null" | "bool" | "int" | "float" | "string" | "literal" | "range" | "array" | "fixed" | "tuple" | "object"
 	| "class" | "interface" | "function" | "async" | "union" | "param" | "inferred"
 
 /// A type, a node of the type DAG, told apart by its kind; a field its kind does not use keeps its zero value. A class,
@@ -44,6 +46,10 @@ export class Type {
 	/// A literal's text, "" for one of a type, or the member of its param a derived param stands for, "" for the param
 	/// itself ([Reflection]).
 	text = ""
+	/// For a range, disjoint inclusive endpoint pairs in increasing order. Immutable once interned.
+	bounds: i64[] | null = null
+	/// Largest normalized range in the structural parts of this type, including type arguments.
+	maxIntervals = 0
 	/// The order made, which orders a union's members.
 	id: i32
 	/// The type this is built on: a literal's base, a string's or array's class in builtin/, a fixed array's or async's
@@ -108,10 +114,13 @@ export class Type {
 	}
 
 	isNumber(): bool {
-		return this.each(m => m.kind == "int" || m.kind == "float" || m.kind == "literal" && m.base!.kind == "int")
+		return this.each(m => m.kind == "int" || m.kind == "range" || m.kind == "float"
+			|| m.kind == "literal" && m.base!.kind == "int")
 	}
 
-	isInt(): bool { return this.each(m => m.kind == "int" || m.kind == "literal" && m.base!.kind == "int") }
+	isInt(): bool {
+		return this.each(m => m.kind == "int" || m.kind == "range" || m.kind == "literal" && m.base!.kind == "int")
+	}
 	isString(): bool { return this.each(m => m.kind == "string" || m.kind == "literal" && m.base!.kind == "string") }
 	isOrdered(): bool { return this.each(m => m.isNumber() || m.isString()) }
 	/// Whether it is an untyped constant's ([Numbers and constants]).
@@ -249,7 +258,7 @@ export class Type {
 	///
 	/// A value of type `S` fits a type `T` when one holds: they are identical; `S` is a union whose members all fit `T`;
 	/// `T` is a union one of whose members `S` fits; `S` is a literal type whose base fits `T`; `S` is an untyped constant
-	/// `T` can take, or a number type that widens to `T` ([Numbers and constants]); both are `async` of one type,
+	/// `T` can take, a restriction that fits under [Range types], or a number type that widens to `T` ([Numbers and constants]); both are `async` of one type,
 	/// `S` listing no error `T` does not ([Deferred computation]); `T` is an object type or interface and `S` has its
 	/// members ([Objects and interfaces]); or both are function types that fit ([Function types]). But a distinct type
 	/// ([Type aliases]) fits no other type but a union holding it, and no other fits it but a constant of its base: an
@@ -280,12 +289,14 @@ export class Type {
 	/// value holding one is never changed ([Reflection]): `[i32]` fits `Type[]`.
 	///
 	/// Of a part of a type, as a function's result, a literal type fits no distinct type.
-	fits(t: Type, part: bool = false): bool {
+	/// Through a writable field or array element, a replacement must preserve any range reached on either side,
+	/// even in a readonly member of the value being replaced or a parameter of a callback.
+	fits(t: Type, part: bool = false, writable = false): bool {
 		const s = this
 		if (s.infers || t.infers) {
 			const [a, b] = [s.known(), t.known()]
 			if (a != s || b != t) {
-				return a.fits(b, part)
+				return a.fits(b, part, writable)
 			} else if (s.kind == "inferred" || t.kind == "inferred") {
 				return t.alternatives().includes(s) || !counted()
 			}
@@ -293,13 +304,17 @@ export class Type {
 		if (s.same(t) || s.kind == "param" && origin(s) == origin(t) || memberOf(s, t)) {
 			return true
 		}
+		if (writable && (ranged(s) || ranged(t))) {
+			// Compare the entire union before distributing it. Several points can cover one range together.
+			return s.fits(t, part) && t.fits(s, true)
+		}
 		if (s.kind == "union") {
-			return (s.types ?? noTypes).every(m => m.fits(t, part))
+			return (s.types ?? noTypes).every(m => m.fits(t, part, writable))
 		}
 		const set = setOf(t)
 		if (set != null) {
 			if (s.kind != "param") {
-				return fitsRecursive(s, t)
+				return fitsRecursive(s, t, writable)
 			}
 			if (set.alternatives().some(shape => methodBound(shape) != null)) {
 				return s.each(shape => (shape.kind != "interface" && shape.kind != "object"
@@ -312,7 +327,17 @@ export class Type {
 			return !lowest(rs, r => !number.takes(r)) && !torn(rs)
 		}
 		if (t.kind == "union") {
-			return s.fitsMember(t.types ?? noTypes, part) || s.kind == "param" && s.each(m => m != s && m.fits(t, part))
+			if (s.kind == "range" && s.alias == null) {
+				const ms = t.alternatives()
+				const b = pointBase(ms) ?? s.base!
+				if (ms.some(m => m.kind == "literal" && m.base == b)
+					&& interval.subset(s.bounds!, integerBase(s), integerBounds(ms, b), integerBase(b))) {
+					return true
+				}
+			}
+			return s.fitsMember(t.types ?? noTypes, part, writable)
+				|| s.kind == "param" && s.each(m => m != s && m.fits(t, part, writable))
+				|| s.kind == "range" && rangeParts(t.alternatives(), s).length > 0
 		}
 		if (t.kind == "param" && s.kind != "param") {
 			return false
@@ -325,8 +350,17 @@ export class Type {
 			return t.alias != null && constant && s.fits(erased(t))
 		}
 		switch (s.kind) {
-			case "param": return if (s.base?.kind == "param") s.base!.fits(t, part) else s.each(m => m != s && m.fits(t, part))
-			case "literal": return s.base!.fits(t)
+			case "param": return if (s.base?.kind == "param") s.base!.fits(t, part, writable)
+				else s.each(m => m != s && m.fits(t, part, writable))
+			case "range":
+				return if (t.kind == "range") interval.subset(s.bounds!, integerBase(s), t.bounds!, integerBase(t))
+					else if (t.kind == "literal") t.base!.kind == "int" && t.base!.alias == null
+						&& s.bounds!.length == 2 && s.bounds![0] == s.bounds![1]
+						&& number.inRange(s.bounds!, integerOf(t.text), integerBase(s))
+					else s.base!.fits(t, part, writable)
+			case "literal":
+				return if (t.kind == "range") s.base!.kind == "int" && number.inRange(t.bounds!, integerOf(s.text), integerBase(t))
+					else s.base!.fits(t)
 			case "int": return t.kind == "int" && (s.n == 0 || t.n > s.n && (t.signed || !s.signed))
 			case "float": return t.kind == "float" && (s.n == 0 || t.n > s.n)
 			case "async": return t.kind == "async" && s.base!.same(t.base!) && s.errorsFit(t)
@@ -353,18 +387,18 @@ export class Type {
 					|| ss.length < ts.length
 					|| s.n > t.n
 					|| s.rest != t.rest
-					|| r != null && t.base != null && !r.fits(t.base, true)
+					|| r != null && t.base != null && !r.fits(t.base, true, writable)
 					|| !s.errorsFit(t)) {
 					return false
 				}
 				for (const i of 0 ... ts.length - 1) {
-					if (!ts[i].fits(ss[i], true)) {
+					if (!ts[i].fits(ss[i], true, writable)) {
 						return false
 					}
 				}
 				return true
 			case "object", "class", "interface": return (t.kind == "object" || t.kind == "interface")
-				&& fitsRecursive(s, t)
+				&& fitsRecursive(s, t, writable)
 			default: {}
 		}
 		return false
@@ -372,12 +406,12 @@ export class Type {
 
 	/// Whether a value of this fits one of ms, a union's members: a constant only one distinct type of its base, and
 	/// none where ms has literals of it, as a union tells the literals of one base apart by value only.
-	private fitsMember(ms: Type[], part: bool): bool {
-		if (ms.some(m => m.alias == null && this.fits(m, part))) {
+	private fitsMember(ms: Type[], part: bool, writable: bool): bool {
+		if (ms.some(m => m.alias == null && this.fits(m, part, writable))) {
 			return true
 		}
 		const listed = this.isConstant() && ms.some(m => m.base == this.base && m.isConstant())
-		return this.kind != "param" && !listed && ms.filter(m => m.alias != null && this.fits(m, part)).length == 1
+		return this.kind != "param" && !listed && ms.filter(m => m.alias != null && this.fits(m, part, writable)).length == 1
 	}
 
 	/// Whether it is the type of one string or bool.
@@ -514,7 +548,7 @@ export class Type {
 			return [...erased(this).parts(), this.alias!]
 		}
 		switch (this.kind) {
-			case "literal", "fixed": return [this.base!, ...this.params ?? noTypes]
+			case "literal", "range", "fixed": return [this.base!, ...this.params ?? noTypes]
 			case "async": return [this.base!, ...this.errors ?? noTypes]
 			case "tuple", "union": return this.types ?? noTypes
 			case "function":
@@ -575,9 +609,11 @@ export class Type {
 	/// the constraint is an integer or string type or such a union, an argument is a constant that type holds, an integer
 	/// one taken as its value in it, or a union of string ones, which has none to read, and the parameter as a value is
 	/// that value, static ([Reflection]) and of that type, not a `Type`; `T[N]`, N of unsigned integers, is a fixed
-	/// array of that many elements, below 2^31, N inferred from one. A type set ([Classes and interfaces]) holds its
+	/// array of that many elements, below 2^31, N inferred from one. A range constraint allows all its
+	/// integer values and can be used as a length if every value is a valid length.
+	/// A type set ([Classes and interfaces]) holds its
 	/// union's members, a type set among them standing for its own, and is only a constraint; it holds itself only in
-	/// an array, rest tuple or embed. A type argument fits it only by being in it, a literal by its base; a class or
+	/// an array, rest tuple or embed. A type argument fits it only by being in it, a literal or range by its base; a class or
 	/// interface by fitting an object type or interface in it; an array by elements that fit an array's in it,
 	/// a fixed array by elements that fit those of them with a zero value ([Variables]); a tuple by elements that fit a
 	/// rest tuple's; or by being a parameter constrained by a type set within it. On a value of such a parameter's
@@ -814,12 +850,13 @@ export class Type {
 			ts[ts.length - 1] = "..." + ts[ts.length - 1]
 		}
 		// An element's union or function in parens, as `[]` and `async` bind tighter.
-		const elem = (e: Type) => if (e.kind == "union" || e.kind == "function" || e.kind == "async") `(${show(e)})`
+		const elem = (e: Type) => if (e.kind == "union" || e.kind == "range" || e.kind == "function" || e.kind == "async") `(${show(e)})`
 			else show(e)
 		switch (this.kind) {
 			case "int": return if (this.n == 0) "untyped int" else `${if (this.signed) "i" else "u"}${this.n}`
 			case "float": return if (this.n == 0) "untyped float" else `f${this.n}`
 			case "string": return if (this.n == 8) "string" else `string${this.n}`
+			case "range": return interval.show(this.bounds!, integerBase(this))
 			case "literal": return if (this.params == null) this.text else show(this.base)
 			case "class", "interface", "param":
 				const g = this.generic
@@ -888,6 +925,42 @@ export class Type {
 		const t = on("literal", base)
 		t.text = text
 		t.params = nonEmpty(params)
+		return intern(t)
+	}
+
+	/// ## Range types
+	///
+	/// In a type, `lo ... hi` includes both endpoints. Use two integer literals, each optionally negated,
+	/// or two quoted single ASCII characters for their `u8` codes. The lower bound must come first.
+	/// An `as` annotation on either integer selects the primitive integer type of both. If both endpoints
+	/// are annotated, their bases must agree. Without an annotation, infer the smallest integer width
+	/// covering the numeric intervals and points together, unsigned unless a bound is negative.
+	/// A single specified base applies to the other arms if it can hold them. Across aliases and
+	/// generic arguments, ranges with minimal bases combine again if one integer can hold all of them.
+	/// A range binds more tightly than `|`. Parenthesize it in an array element type or the target of a cast.
+	///
+	/// In a union, ranges of the same base and integer literals of that base form one member. Overlapping
+	/// and adjacent intervals merge. The default limit per base is 32 disjoint intervals after merging,
+	/// configurable with `-tune ranges=64`. A quoted literal outside a range keeps its string type.
+	///
+	/// A range takes exactly the storage of its base. A constant fits when it belongs to the set. A range
+	/// fits another when every value belongs to the other, and fits a union of literals covering
+	/// it. It has no default value. Arithmetic gives the ordinary numeric result. A value assigned back to
+	/// the range must fit again. A checked cast tests membership before converting the integer.
+	///
+	/// ```
+	/// type Port = 1 ... 6500        // u16
+	/// type Wide = 1 ... 6500 as u32
+	/// type Offset = -365 ... -1 | 1 ... 365    // one i16
+	/// type Letter = "A" ... "Z" | "a" ... "z"
+	/// const code: Letter = "b"      // 98
+	/// const today: Offset = 0       // error
+	/// ```
+	static range(base: Type, bounds: i64[]): Type {
+		const t = on("range", base)
+		t.bounds = bounds
+		t.n = base.n
+		t.signed = base.signed
 		return intern(t)
 	}
 
@@ -1020,7 +1093,8 @@ export class Type {
 	/// `{ a: A, b: B }` is an object type. An `interface` is a named object type with methods. Both are structural: a value
 	/// fits if it has each field with a fitting type, and each method with a fitting function type. A class fits an
 	/// interface or object type under the same rule; nothing fits a class but the class itself. A `readonly` field is
-	/// not assignable through the type; fitting ignores it, and a spread's copy holds the field assignable.
+	/// not assignable through the type. A writable view of a range field must also fit in the opposite
+	/// direction so every write preserves the restriction. A spread's copy holds the field assignable.
 	/// A class method can supply a function field. Reading that field binds the method to its receiver. Writing it
 	/// traps if the receiver supplies a method. Spreading the structural value stores the bound function in a new
 	/// field, which can be reassigned independently.
@@ -1118,6 +1192,7 @@ export class Type {
 	///
 	/// ## Unions
 	///
+	/// Same-base ranges combine first ([Range types]). If more than one alternative remains,
 	/// `A | B` holds a value of one member type together with a *tag* naming that type. Nested unions flatten, duplicates
 	/// collapse, and the member order is canonical, `null` first, so unions of the same members are the same type. A value
 	/// is placed in a union with the tag of the type it was converted from, and keeps it; `instanceof` ([Binary
@@ -1149,6 +1224,19 @@ export class Type {
 		if (ts.length < 2) {
 			return ts.at(0) ?? Empty
 		}
+		// Flatten once before grouping by primitive base. Single ranges already have canonical bounds.
+		if (ts.some(t => t.maxIntervals > 0 && (t.kind == "range" || t.kind == "union"))) {
+			const flat: Type[] = []
+			for (const t of ts) {
+				if (t.kind == "union") { flat.append(t.types ?? noTypes) } else { flat.push(t) }
+			}
+			ts = number.mergeRanges(flat,
+				m => if ((m.kind == "range" || m.kind == "literal") && m.alias == null && m.base!.kind == "int"
+					&& m.base!.alias == null && !m.base!.isUntyped()) integerBase(m.base!) else kind.None,
+				m => m.bounds, m => number.endpoint(integerOf(m.text), integerBase(m.base!))!,
+				(b, bounds) => Type.range(basics[b - kind.Bool], bounds))
+			if (ts.length == 1) { return ts[0] }
+		}
 		let ms: Type[] = []
 		if (ts.length == 2 && ts[0].kind != "union" && ts[1].kind != "union") {
 			const a = ts[0]
@@ -1176,6 +1264,42 @@ export class Type {
 		u.types = ms
 		return intern(u)
 	}
+}
+
+function restricted(t: Type, base: Type): bool {
+	return t.alias == null && t.base == base && (t.kind == "range" || t.kind == "literal")
+}
+
+/// Bytecode kind shared by a range and its primitive storage.
+export function integerBase(t: Type): i32 { return number.integerKind(t.n, t.signed) }
+
+/// A source range may span multiple tags when no common integer type exists.
+export function rangeParts(ms: Type[], m: Type): [i32, i64[]][] {
+	if (m.kind != "range" || m.alias != null) { return [] }
+	return number.pieces(ms, integerBase(m), m.bounds!,
+		x => if (x.kind == "range" && x.alias == null) integerBase(x) else kind.None, x => x.bounds!)
+}
+
+/// A union of integer points with one storage type has no tag to preserve across widths.
+export function pointBase(ms: Type[]): Type | null {
+	const b = ms.at(0)?.base
+	return if (b != null && b.kind == "int" && b.alias == null
+		&& ms.every(m => m.kind == "literal" && m.base == b && m.alias == null)) b else null
+}
+
+/// All the restricted values of one primitive base, including ordinary singleton types.
+export function integerBounds(ms: Type[], base: Type): i64[] {
+	const out: i64[] = []
+	for (const m of ms) {
+		if (!restricted(m, base)) { continue }
+		if (m.bounds != null) {
+			out.append(m.bounds)
+		} else {
+			const v = number.endpoint(integerOf(m.text), integerBase(base))
+			if (v != null) { out.push(v); out.push(v) }
+		}
+	}
+	return interval.normalize(out)
 }
 
 /// A structural type of kind on base, before its other parts are set and it is interned.
@@ -1206,7 +1330,7 @@ export class Field {
 	static: bool
 	/// Whether it is a `...T`, whose members are also reachable on the type holding it ([Classes and interfaces]).
 	mixin: bool
-	/// Whether it is an object type's `readonly` field, not assignable. Fitting ignores it.
+	/// Whether it is a `readonly` field, not assignable through this type.
 	readonly = false
 	/// Whether `new` sets it to its zero value, as a class's field without an initializer that a statement of the
 	/// constructor's own does not set.
@@ -1555,10 +1679,16 @@ function behind(fs: Field[], gs: Field[]): bool {
 	return false
 }
 
+/// Whether t is a range or lists one directly. The ordinary fits recursion checks nested types.
+function ranged(t: Type): bool {
+	return t.kind == "range" || t.kind == "union" && t.alternatives().some(m => m.kind == "range")
+}
+
 /// Whether s fits t, an object type, interface or type set, which may refer to itself: s is assumed to fit while it is
 /// worked out, and if it does not, what was found since may rest on that, so it is dropped. Each is worked out once.
-function fitsRecursive(s: Type, t: Type): bool {
-	const k = pair(s, t)
+function fitsRecursive(s: Type, t: Type, writable: bool): bool {
+	// The target's id is positive. Its sign bit distinguishes a replacement from an ordinary read.
+	const k = pair(s, t) | (if (writable) 0x80000000 else 0)
 	const memo = if (strict) strictly else fitted
 	const r = memo.get(k)
 	if (r != null) {
@@ -1567,7 +1697,7 @@ function fitsRecursive(s: Type, t: Type): bool {
 	const n = tried.length
 	memo.set(k, true)
 	tried.push(k)
-	const f = if (t.base != null) inInterface(s, t) else hasMembers(s, t)
+	const f = if (t.base != null) inInterface(s, t, writable) else hasMembers(s, t, writable)
 	if (!f) {
 		forget(n)
 		memo.set(k, false)
@@ -1590,11 +1720,11 @@ function forget(n: i32) {
 
 /// Whether s fits what t embeds, has each field but its methods in a type set t embeds, and has each other member of
 /// t, static or not, with a fitting type.
-function hasMembers(s: Type, t: Type): bool {
+function hasMembers(s: Type, t: Type, writable: bool): bool {
 	for (const f of members(t)) {
 		if (f.constrains(t)) {
 			const fits = if (t.kind == "object" && f.type.kind == "function") methodsFit(s, f.type)
-				else if (setOf(f.type) == null) s.fits(f.type)
+				else if (setOf(f.type) == null) s.fits(f.type, false, writable)
 				else members(s).every(g => g.static || g.method || g.type.fits(f.type))
 			if (!fits) {
 				return false
@@ -1612,7 +1742,7 @@ function hasMembers(s: Type, t: Type): bool {
 			return false
 		}
 		const m = s.member(f.name, f.static)
-		if (m == null || !m.fits(f.type)) {
+		if (m == null || !m.fits(f.type, false, writable || !f.readonly && !f.method)) {
 			return false
 		}
 	}
@@ -1647,9 +1777,9 @@ function methodsFit(owner: Type, bound: Type): bool {
 /// Whether s is in type set t ([Generics]): one of its types, or a literal of one; a type fitting one of its object
 /// types or interfaces; an array of a type fitting the elem of an array in t, or a fixed array of one
 /// fitting its zeros; or a tuple of types fitting the rest of a tuple in t.
-function inInterface(s: Type, t: Type): bool {
+function inInterface(s: Type, t: Type, writable: bool): bool {
 	const ts = t.base!.alternatives()
-	if (ts.includes(s) || ts.includes(erased(s)) || s.kind == "literal" && s.base!.fits(t)) {
+	if (ts.includes(s) || ts.includes(erased(s)) || (s.kind == "literal" || s.kind == "range") && s.base!.fits(t)) {
 		return true
 	}
 	for (const m of ts) {
@@ -1657,11 +1787,13 @@ function inInterface(s: Type, t: Type): bool {
 			else if (m.rest && m.types?.length == 1 && m.types![0].kind == "array") m.types![0].params![0]
 			else null
 		switch (m.kind) {
-			case "object", "interface": if (s.fits(m)) {
+			case "object", "interface": if (s.fits(m, false, writable)) {
 				return true
 			}
-			case "array": if (s.kind == "array" && s.params![0].fits(e!)
-				|| s.kind == "fixed" && s.base!.fits(zeros(e!))) {
+			// A guard can expose a writable array. For range elements the storage width must agree too.
+			case "array": if (s.kind == "array" && (if (ranged(s.params![0])) s.params![0].same(e!)
+					else s.params![0].fits(e!, false, true))
+				|| s.kind == "fixed" && s.base!.fits(zeros(e!), false, true)) {
 				return true
 			}
 			case "tuple": if (e != null && s.kind == "tuple" && (s.types ?? noTypes).every(x => x.fits(e))) {
@@ -1703,7 +1835,7 @@ export function ranks(u: Type, t: Type, v: string | null, roughly = false): i32[
 			// an arg of any type may be a distinct type of x too
 			for (const n of if (a == null && r != number.None) [r, r + number.Distinct] else [r]) {
 				rs.push(n)
-				if (number.takes(n) && x.kind != "literal") {
+				if (number.takes(n) && x.kind != "literal" && x.kind != "range") {
 					rs.push(n - number.Plain) // or a literal type of x
 					if (!roughly) {
 						rs.push(n - number.Plain + number.Other)
@@ -1732,10 +1864,10 @@ export function torn(rs: i32[][]): bool {
 /// Type m as a member of a union that a constant may be of, null for no number.
 function numberOf(m: Type): number.Number | null {
 	const b = bases(m)
-	if (b.kind != "int" && b.kind != "float") {
+	if (b.kind != "int" && b.kind != "float" && b.kind != "range") {
 		return null
 	}
-	return { float: b.kind == "float", bits: b.n, signed: b.signed, distinct: b.alias != null,
+	return { float: b.kind == "float", bits: b.n, signed: b.signed, distinct: b.alias != null, bounds: m.bounds,
 		value: if (m.kind == "literal") integerOf(m.text) else null }
 }
 
@@ -1833,6 +1965,7 @@ function alike(a: Type, b: Type): bool {
 export function erased(t: Type): Type {
 	return if (t.alias == null) t
 		else if (t.kind == "array") Type.array(t.params![0])
+		else if (t.kind == "range") Type.range(t.base!, t.bounds!)
 		else basics.find(b => b.kind == t.kind && b.n == t.n && b.signed == t.signed)!
 }
 
@@ -1853,9 +1986,9 @@ function bare(t: Type): Type {
 /// t with each type's literal type in it, as a static Type has ([Reflection]), as its base.
 function plain(t: Type): Type { return if (t.kind == "literal" && t.params != null) t.base! else t.map(plain) }
 
-/// t with literals as their base types, and if results, functions' results so.
+/// t with literals and ordinary ranges as their base types, and if results, functions' results so.
 export function bases(t: Type, results = false): Type {
-	return Type.union(t.alternatives().map(m => if (m.kind == "literal") m.base!
+	return Type.union(t.alternatives().map(m => if (m.kind == "literal" || m.kind == "range" && m.alias == null) m.base!
 		else if (results && m.kind == "function") m.widen(true)
 		else m))
 }
@@ -1916,7 +2049,12 @@ function intern(t: Type): Type {
 	}
 	t.id = fresh()
 	t.text = t.text.copy() // as it outlives the source
-	t.infers = t.kind == "inferred" || t.parts().some(p => p.infers)
+	const parts = t.parts()
+	t.infers = t.kind == "inferred" || parts.some(p => p.infers)
+	t.maxIntervals = (t.bounds?.length ?? 0) / 2
+	for (const part of parts) {
+		t.maxIntervals = max(t.maxIntervals, part.maxIntervals)
+	}
 	made.set(t, t)
 	return t
 }
@@ -1941,6 +2079,11 @@ class Structure {
 			h = combine(h, p.id)
 		}
 		if (t.generic == null) {
+			if (t.bounds != null) {
+				for (const n of t.bounds) {
+					h = combine(h, n)
+				}
+			}
 			h = combine(h, t.base?.id ?? -1)
 			for (const p of t.types ?? noTypes) {
 				h = combine(h, p.id)
@@ -1961,6 +2104,7 @@ class Structure {
 		}
 		return a.kind == b.kind
 			&& a.text == b.text
+			&& equal(a.bounds, b.bounds)
 			&& a.base == b.base
 			&& a.fallback == b.fallback
 			&& a.n == b.n

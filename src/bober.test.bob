@@ -10,7 +10,7 @@ import { os } from "../std/os"
 import * as process from "../std/process"
 import { parseInt, replace, split } from "../std/string"
 import { Build, Compile, Run, build, compileUnit, format, ignored, machine, monoKept, monoRead, onUnit, programs,
-	reconcile, reconciling, toolchain, toTarget, yamlOf } from "./bober"
+	reconcile, reconciling, runTests, toolchain, toTarget, yamlOf } from "./bober"
 import { LLVM } from "./backend/llvm"
 import { decoding, writeUnit } from "./bc/file"
 import { checking } from "./check"
@@ -26,6 +26,7 @@ import { Object, Sink } from "./link/object"
 import { lower } from "./lower"
 import { mono } from "./mono"
 import { CLib, dir } from "./pkg"
+import { defaultRangeLimit, rangeLimit } from "./rangeconfig"
 import { builtinPath, root } from "./root"
 import { host, sdk } from "./target"
 // expect-lint: nondeterministic
@@ -45,12 +46,13 @@ let lastShape = new HashMap[string, string]()
 
 /// The command that runs main, built in home at level, with none given if "", with the files written first; of each unit
 /// of home it makes, its shape kept in lastShape.
-function built(files: [string, string][], level = "-O1", main = "main.bob"): string[] {
+function built(files: [string, string][], level = "-O1", main = "main.bob", ranges = defaultRangeLimit): string[] {
 	mkdirAll(home())
 	for (const [name, src] of files) {
 		writeFile(`${home()}/${name}`, src)
 	}
 	const f = new Compile()
+	f.tuned.ranges = ranges
 	f.O1 = level == "-O1"
 	f.O2 = level == "-O2"
 	f.Og = level == "-Og"
@@ -1561,19 +1563,53 @@ test "with no level given, LLVM's unit of a copy is unlinked as a mark it names 
 }
 
 /// The files of home a build at -O1, as built does, checked, by name.
-function rechecked(files: [string, string][]): string {
+function rechecked(files: [string, string][], ranges = defaultRangeLimit): string {
 	const names: string[] = []
 	checking = path => {
 		if (startsWith(path, home())) {
+			assert rangeLimit == ranges
 			names.push(base(path))
 		}
 	}
 	try {
-		built(files, "-O1")
+		built(files, "-O1", "main.bob", ranges)
+		assert rangeLimit == defaultRangeLimit
 		sort(names)
 		return names.join(" ")
 	} finally {
 		checking = path => {}
+	}
+}
+
+test "range types: checked modules are reused only at the same interval limit" {
+	anew()
+	const main = "import { n } from \"./lib\"\nfunction main() { print(n) }\n"
+	assert new Tune().ranges == 32
+	assert rechecked([["lib.bob", "export const n = \"hi\"\n"], ["main.bob", main]], 64) == "lib.bob main.bob"
+	assert rechecked([], 64) == ""
+	assert rechecked([]) == "lib.bob main.bob"
+	assert rechecked([]) == ""
+	assert rechecked([], 33) == "lib.bob main.bob"
+}
+
+test "range types: a cached passing test still checks imported intervals at a lower limit" {
+	const d = home()
+	const main = `${d}/main.test.bob`
+	mkdirAll(d)
+	writeFile(`${d}/lib.bob`, "export type T = 1 ... 2 | 4 ... 5\n")
+	writeFile(main, "import { T } from \"./lib\"\ntest \"member\" { const n: T = 1; assert n == 1 }\n")
+	const was = dir
+	dir = `${d}/build`
+	try {
+		const f = new Compile()
+		f.O1 = true
+		assert runTests([main], [], f)[0]()[0] == 0
+		f.tuned.ranges = 1
+		const [status, report] = runTests([main], [], f)[0]()
+		assert status == 1 && indexOf(report, "interval") >= 0
+		assert rangeLimit == defaultRangeLimit
+	} finally {
+		dir = was
 	}
 }
 

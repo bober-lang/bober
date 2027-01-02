@@ -16,6 +16,8 @@ import { ParseError } from "../std/types"
 import * as decl from "./bc/decl"
 import * as kind from "./bc/kind"
 import * as op from "./bc/op"
+import * as interval from "./bc/interval"
+import { intervalError, rangeLimit } from "./rangeconfig"
 import * as number from "./bc/number"
 import { Program } from "./bc/program"
 import { bind, located } from "./c/bind"
@@ -33,8 +35,8 @@ import { graph } from "./graph"
 import { Dir, Identity, Package, here, isName, load, nearest } from "./pkg"
 import { Array as Arrays, Bool, Empty, Field, FixedArray, I32, Kind as TypeKind, Null, String, String16, String32, Type,
 	U8, UntypedFloat, UntypedInt, argOf, bases, basics, calledOf, defaults, elementOf, erased, errorsKnown, fields, fillWith,
-	itemOf, iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
-	promoter, ranks, readonlyOf, setOf, small, sources, spells, torn } from "./type"
+	integerBase, integerBounds, integerOf, itemOf, iterOf, lowest, magnitude, memberOf, members, membersOf, methodBound, noFields, noTypes, nonEmpty, numbers,
+	pointBase, promoter, rangeParts, ranks, readonlyOf, setOf, small, sources, spells, torn } from "./type"
 import { idOf } from "../std/hash"
 
 /// The exports of preludeModules that every module sees without importing them.
@@ -1155,7 +1157,8 @@ class Linked {
 		let v: string | null = null
 		for (const i of 0 ... (c?.ops.length ?? 0) - 1) {
 			switch (c!.ops[i]) {
-				case op.Int: v = `${this.p.ints[c!.b(i)]}`
+				// An untyped Int holds the magnitude. A following Neg supplies its sign.
+				case op.Int: v = `${this.p.ints[c!.b(i)] as u64}`
 				case op.Neg: v = if (v == null) null else negated(v)
 				case op.End: return v
 				default: return null
@@ -1231,6 +1234,7 @@ class Linked {
 			a.hidden = (y.mods & decl.Private) != 0
 			f.hidden = a.hidden
 			a.readonly = (y.mods & decl.Readonly) != 0
+			f.readonly = a.readonly
 			a.method = y.kind == decl.Function
 			f.method = a.method
 			a.writes = (y.mods & decl.Writes) != 0
@@ -1338,6 +1342,7 @@ class Linked {
 				return if (a == this.lift.entries.get(`${builtinPath("fiber")}:Future`)) Type.async(args[0])
 					else this.declared(a).instantiate(args)
 			case kind.Alias: return substitute(this.declared(a), this.params(a), p.lists[b].map(u => this.type(u)))
+			case kind.Range: return Type.range(this.type(a), p.bounds[b])
 			case kind.Literal:
 				const text = switch (a) {
 					case kind.String: quoted(p.strings[b])
@@ -1513,7 +1518,18 @@ class Narrowing {
 
 /// A positive test proves membership in a parameter's listed tags. Negative
 /// tests exclude particular tags even when the remaining type has no name.
-type TagFacts = { listed: Type | null, excluded: Type }
+/// For a range narrowed to literal points, retain the original integer base.
+/// Further guards can remove points without invalidating the value proof.
+type TagFacts = { listed: Type | null, excluded: Type, points: Type | null }
+
+function positiveTags(b: Binding, source: Type, yes: Type, listed: bool): TagFacts | null {
+	const excluded = b.tagFacts?.excluded ?? Empty
+	if (listed) { return { listed: yes, excluded, points: null } }
+	if (source.kind == "range" && source.alias == null && pointBase(yes.alternatives()) == source.base) {
+		return { listed: null, excluded, points: source.base }
+	}
+	return b.tagFacts
+}
 
 /// A join keeps only facts known on every path reaching it.
 function commonTags(a: TagFacts | null, b: TagFacts | null): TagFacts | null {
@@ -1522,7 +1538,8 @@ function commonTags(a: TagFacts | null, b: TagFacts | null): TagFacts | null {
 	const listed = if (a.listed == b.listed) a.listed else null
 	const xs = b.excluded.alternatives()
 	const excluded = Type.union(a.excluded.alternatives().filter(x => xs.includes(x)))
-	return if (listed == null && excluded == Empty) null else ({ listed, excluded })
+	const points = if (a.points == b.points) a.points else null
+	return if (listed == null && excluded == Empty && points == null) null else ({ listed, excluded, points })
 }
 
 /// Both paths of a join must justify the resulting narrowing. Keep the tests
@@ -1612,8 +1629,9 @@ class Fn {
 	constructor(result: Type | null) { this.result = result }
 }
 
-/// An element of an array literal that a pattern stores in an embedded field of type, or in turn takes apart if null.
-interface Slot { value: Node; type: Type | null }
+/// An element whose type the assignment must preserve until the actual store.
+/// A nested pattern checks each of its own slots.
+interface Slot { value: Node; embedded: Type | null; nested: bool }
 
 const noSlots: Slot[] = []
 
@@ -2065,7 +2083,7 @@ class Checker {
 	/// operand left of **, and comparison chains other than of == only, < <= only or > >= only.
 	private parens(n: Node) {
 		const op = n.t.kind
-		if (op == "as") {
+		if (op == "as" || op == "...") {
 			return
 		}
 		const l = outer(n.parts![0])
@@ -2486,6 +2504,7 @@ class Checker {
 	/// converts between types of one base and into the type its base is stored as. A type set holds it if it holds it or
 	/// its base, and a condition, as of `if` or `&&`, takes one of `bool` as it takes a `bool`. A value of it is its own
 	/// type at run time too, which a union tells apart from its base's and from those of other types of one base.
+	/// For a distinct range, arithmetic gives the underlying integer because the result may leave the range.
 	///
 	/// ```
 	/// type UserId @Distinct = i64
@@ -2556,7 +2575,7 @@ class Checker {
 		if (!isDistinct(n)) {
 			return a
 		}
-		if (!["bool", "int", "float", "string", "array"].includes(a.kind)) {
+		if (!["bool", "int", "range", "float", "string", "array"].includes(a.kind)) {
 			throw this.error(start(n.parts![n.parts!.length - 1]),
 				`a \`@Distinct\` type must be based on a bool, number, string or array, not \`${show(a)}\``)
 		}
@@ -3011,7 +3030,7 @@ class Checker {
 	/// The types T of the params of function n typed `...T`, each with its param.
 	private structs(n: Node): [Node, Node][] {
 		const ps = child(n, "params")!.parts!.map(p => [p, after(p, ":")] as [Node, Node | null])
-		return ps.filter(p => p[1]?.t.kind == "...").map(p => [p[0], p[1]!])
+		return ps.filter(p => isSpread(p[1])).map(p => [p[0], p[1]!])
 	}
 
 	/// Reports the params of function n, which C does not call, that are typed `...T` ([C headers]).
@@ -3338,6 +3357,7 @@ class Checker {
 			a.c = if (own != "") own else c
 			a.hidden = f.hidden
 			a.readonly = has(m, "readonly")
+			f.readonly = a.readonly
 			a.method = m.kind == "method"
 			f.method = a.method
 			a.errors.listed = isTok(n.parts![0], "export") && !a.hidden
@@ -3504,7 +3524,7 @@ class Checker {
 			const places = [place(null, "")]
 			for (const k of 0 ... ps.length - 1) {
 				const o = after(child(n, "params")!.parts![k], ":")
-				f.params.push([cType(ps[k], o?.t.kind == "..."), ""])
+				f.params.push([cType(ps[k], isSpread(o)), ""])
 				places.push(place(o, show(ps[k])))
 			}
 			places.push(place(after(n, ":"), show(t.base!)))
@@ -3583,7 +3603,7 @@ class Checker {
 						else "a `T[readonly]` parameter introduces a type parameter, which a constructor cannot have")
 			}
 		} else if (ann != null) {
-			f.embedded = ann.t.kind == "..."
+			f.embedded = isSpread(ann)
 			f.type = if (f.embedded) this.typeExpr(ann) else this.annotation(ann, after(m, "="))
 			f.made = (!f.embedded || f.type.kind == "fixed")
 				&& !f.static
@@ -4148,8 +4168,10 @@ class Checker {
 			}
 			this.convert(p.parts![0], t)
 			this.convert(p.parts![1], t)
-			p.type = t
-			return t
+			// A counter can pass through gaps, even between endpoints of a distinct range.
+			const counter = if (t.kind == "range") t.base! else t
+			p.type = counter
+			return counter
 		}
 		const t = this.value(p)
 		const e = readonlyOf(t)
@@ -4209,6 +4231,7 @@ class Checker {
 	/// member of a union, or for `true` or `false`, gets a warning; `default: {}` says that the rest need nothing.
 	/// Cases do not fall through, each has at least one statement, and `break` is not allowed inside a case, even
 	/// within a loop; `continue` is.
+	/// For a range subject the labels together must cover all its intervals. Gaps need no case.
 	///
 	/// ```
 	/// switch (c) {
@@ -4236,6 +4259,8 @@ class Checker {
 		const k = this.kindOf(s)
 		let all = false
 		const named: Type[] = []
+		const ranges = (subject?.alternatives() ?? noTypes).filter(m => m.kind == "range")
+			.map(m => new RangeCases(m))
 		const waiting: [Node, Narrowing[]][] = []
 		for (const c of n.parts!.slice(1, n.parts!.length)) {
 			all = all || c.t.kind == "default"
@@ -4246,7 +4271,13 @@ class Checker {
 				if (isTruth(l)) {
 					named.push(Type.literal(this.text(l.t), Bool))
 				} else if (l.kind == "binary" && l.t.kind == "...") {
-					named.push(...this.between(l, subject!))
+					this.between(l, subject!, ranges, named)
+				} else if (ranges.length > 0) {
+					const point = this.constant(l)
+					if (point != null && l.type != null) {
+						const alias = bases(l.type).alias
+						for (const r of ranges) { r.add(alias, point, point) }
+					}
 				}
 			}
 			const mark = this.undo.length
@@ -4259,7 +4290,7 @@ class Checker {
 				const yes = Type.union(types)
 				const listed = needsCoverage(yes) && labels.every(l => l.type != null
 					&& listsTag(yes, standsFor(l.type) ?? l.type!))
-				const tags = if (listed) ({ listed: yes, excluded: b.tagFacts?.excluded ?? Empty }) else b.tagFacts
+				const tags = positiveTags(b, subject!, yes, listed)
 				narrow([new Narrowing(b, yes, null, tags)])
 			}
 			const kt = if (k == null || labels.length == 0) null else this.byKind(k.type!, labels)
@@ -4285,6 +4316,9 @@ class Checker {
 			this.narrow(ns)
 			body(c.parts![c.parts!.length - 1], c.t)
 			this.restore(mark)
+		}
+		for (const r of ranges) {
+			if (r.coveredBy(named)) { named.push(r.member) }
 		}
 		const whole = if (all || subject == null) null else opened(subject!)
 		if (whole != null && whole.alternatives().every(m => covered(m, named))) {
@@ -4376,7 +4410,7 @@ class Checker {
 			return
 		}
 		// A repeated spread could double the work at each binding even if only length is read.
-		if ((p.kind == "array" || p.kind == "object") && p.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
+		if ((p.kind == "array" || p.kind == "object") && p.parts!.some(q => isSpread(q))) {
 			this.report(start(p), "cannot spread into compile-time data; iterate over the inputs directly")
 		} else if (!this.isStatic(p)) {
 			this.report(start(p),
@@ -4464,15 +4498,21 @@ class Checker {
 		}
 	}
 
-	/// The integer literal types of t that range p of constants holds, which are of its bounds' distinct type, if any.
-	private between(p: Node, t: Type): Type[] {
-		const lo = this.constant(p.parts![0])
-		const hi = this.constant(p.parts![1])
-		return if (lo == null || hi == null) noTypes
-			else t.alternatives().filter(m => m.kind == "literal" && m.base!.isInt()
-				&& p.parts!.every(q => q.type != null && bases(q.type).alias == m.base!.alias)
-				&& !less(m.text, lo)
-				&& !less(hi, m.text))
+	/// Collect a constant case interval once. Only labels of the same distinct type can cover a member.
+	private between(p: Node, t: Type, ranges: RangeCases[], named: Type[]) {
+		const [a, b] = p.parts!
+		const lo = this.constant(a)
+		const hi = this.constant(b)
+		if (lo == null || hi == null || a.type == null || b.type == null) { return }
+		const alias = bases(a.type).alias
+		if (alias != bases(b.type!).alias) { return }
+		for (const r of ranges) { r.add(alias, lo, hi) }
+		for (const m of t.alternatives()) {
+			if (m.kind == "literal" && m.base!.isInt() && m.base!.alias == alias
+				&& !less(m.text, lo) && !less(hi, m.text)) {
+				named.push(m)
+			}
+		}
 	}
 
 	/// Checks a case label against the subject's type, adding to types what the subject is where it matches, if that is
@@ -4496,8 +4536,15 @@ class Checker {
 		}
 		const other = !isTypeValue(subject)
 		if ((other || ["array", "object", "unary"].includes(leftmost(p).kind)) && this.reads(p) == "type") {
-			const t = this.typeExpr(p)
-			p.type = meta(t)
+			const label = this.typeExpr(p)
+			p.type = meta(label)
+			const parts = splitTests(subject, label)
+			if (other && parts.length > 0) {
+				types.push(label)
+				named.append(parts)
+				return
+			}
+			const t = rangeTest(subject, label)
 			if (other && !this.narrows(subject, t)) {
 				throw this.error(start(p), `\`${show(subject)}\` is never \`${show(t)}\``)
 			} else if (other) {
@@ -4765,6 +4812,7 @@ class Checker {
 			this.fit(r, t, value ?? target)
 		}
 		if (value != null) {
+			if (op == "??=") { this.fit(v, r, value) }
 			this.convert(value, r)
 		}
 		this.clobber(target)
@@ -4797,23 +4845,23 @@ class Checker {
 		return if (t.kind != "union" || fs.length == 0) heldAs(v, t) else Type.union(fs)
 	}
 
-	/// The elements of array literal value that pattern p stores in embedded fields, each with its field's type, and the
-	/// literals in it with such elements, for array to check each as if assigned alone; none if value is not a literal
-	/// with an element for each of p's. Fails where p then stores in a field whose own fields code here cannot set.
+	/// Keep embedded values and callback signatures until assignment to each field,
+	/// including in nested patterns. Check each element as if assigned alone.
 	private slotsOf(p: Node, value: Node | null): Slot[] {
 		const out: Slot[] = []
 		if (p.kind != "array") {
 			return out
 		}
 		const vs = if (value?.kind == "array" && value!.parts!.length == p.parts!.length
-			&& !value!.parts!.some(e => e.kind == "unary" && e.t.kind == "...")) value!.parts! else null
+			&& !value!.parts!.some(e => isSpread(e))) value!.parts! else null
 		for (const i of 0 ... p.parts!.length - 1) {
 			const q = p.parts![i]
 			const v = vs?.at(i)
 			const inner = this.slotsOf(q, v)
 			const t = this.inlineType(q)
-			if (v != null && (t != null || inner.length > 0)) {
-				out.push({ value: v, type: t })
+			const callback = this.selected(q) != null && (functional(q.type!) || q.type!.kind == "param")
+			if (v != null && (t != null || inner.length > 0 || callback)) {
+				out.push({ value: v, embedded: t, nested: inner.length > 0 })
 			} else if (t != null) {
 				this.settable(t, start(q))
 			}
@@ -5293,11 +5341,13 @@ class Checker {
 	/// is the code of ([Numbers and constants]): that `u8`, or of literals, the code's; else null.
 	private character(t: Tok, want: Type | null): Type | null {
 		const ms = want?.nonNull().alternatives() ?? noTypes
-		const b = Type.union(ms.map(based))
+		const b = Type.union(ms.map(m => if (m.kind == "range") m.base! else based(m)))
 		const s = unquoted(this.text(t))
-		return if (erased(b) != U8 || !isChar(s, U8)) null
+		if (erased(b) != U8 || !isChar(s, U8)) { return null }
+		const v = `${codePoint(s, 0)[0]}`
+		return if (ms.length == 1 && ms[0].kind == "range" && ms[0].alias != null && holds(ms[0], v)) ms[0]
 			else if (ms.includes(b)) b
-			else Type.literal(`${codePoint(s, 0)[0]}`, b)
+			else Type.literal(v, b)
 	}
 
 	/// The type of token p where want is wanted, if a type is.
@@ -5476,11 +5526,11 @@ class Checker {
 			case "await":
 				this.suspend(true)
 				this.calls() // as other fibers run, which may assign them
-				if (x.kind == "unary" && x.t.kind == "...") {
+				if (isSpread(x)) {
 					const fs = x.parts![0]
 					const ts: Type[] = []
 					// Of an array literal of no spread, each future; else x, the array spread.
-					const each = fs.kind == "array" && !fs.parts!.some(f => f.kind == "unary" && f.t.kind == "...")
+					const each = fs.kind == "array" && !fs.parts!.some(f => isSpread(f))
 					for (const f of if (each) fs.parts! else [x]) {
 						const t = this.expr(f, null)
 						ts.push(this.awaited(if (f == x) elementOf(t)! else t, f, n.t.loc, true))
@@ -5631,7 +5681,8 @@ class Checker {
 	/// ([Narrowing]). A type that is no union is its only member, a type set's parameter has the members of its set, and
 	/// where it is not a `T` narrows to the one member left, if one is, and another parameter is tested as the object
 	/// type or interface it extends. Where `x` is a `string` or a union containing `string`, a string it holds also
-	/// matches any string literal type in `T` that it spells. Other members of `T` match by the usual rules.
+	/// matches any string literal type in `T` that it spells. A range tests membership on its integer base.
+	/// A successful test intersects the known range with the target. A failed test can exclude the tested values.
 	///
 	/// ```
 	/// let x: i32 = 1 + 2 * 3           // 7
@@ -5671,7 +5722,7 @@ class Checker {
 			case "|": if (this.isType(a)) {
 				return meta(this.typeExpr(n))
 			}
-			case "...": throw this.error(n.t.loc, "a range (`a ... b`) can only be used in a `for` or `case`")
+			case "...": throw this.error(n.t.loc, "a range (`a ... b`) can only be used in a type, `for` or `case`")
 			case "=": throw this.error(n.t.loc, "a default value (`=`) can only be used when destructuring")
 			default: {}
 		}
@@ -5705,13 +5756,16 @@ class Checker {
 			throw this.error(at.loc, `\`${op}\` needs ${needs}, got ${phrase(l)} and ${phrase(r)}${
 				if (text) "; use a template string to join them" else ""}`)
 		}
-		this.single(l, at)
-		this.single(r, at)
+		const left = this.single(l, at)
+		const right = this.single(r, at)
 		if (op == "<<" || op == ">>") {
 			// The count does not type the shifted value; an untyped one stays untyped ([Numbers and constants]).
-			return if (l.isUntyped()) this.common(l, l, want, at) else bases(l)
+			return if (l.isUntyped()) this.common(l, l, want, at) else left
 		}
-		return this.common(bases(l), bases(r), want, at)
+		if (l.alias != r.alias && !l.isUntyped() && !r.isUntyped() && (l.kind == "range" || r.kind == "range")) {
+			throw this.error(at.loc, `cannot mix ${phrase(l)} and ${phrase(r)}; cast one of them with \`as\``)
+		}
+		return this.common(left, right, want, at)
 	}
 
 	/// The number type of operand t of operator at, a literal's being its base's; a union of number types is none.
@@ -5720,7 +5774,8 @@ class Checker {
 		if (b.kind == "union") {
 			throw this.error(at.loc, `\`${at.kind}\` needs numbers of one type, got \`${show(b)}\``)
 		}
-		return b
+		// Even a distinct restriction cannot promise that an arithmetic result stays in the set.
+		return if (b.kind == "range") b.base! else b
 	}
 
 	/// The number type l and r widen to: an untyped one takes the other's type, and two untyped ones stay untyped,
@@ -5876,8 +5931,10 @@ class Checker {
 				if (v == null) {
 					return null
 				}
-				const no = Type.union(t!.alternatives().filter(m => !decided(v).includes(m)))
-				return new Facts([new Narrowing(b!, v)], [new Narrowing(b!, no)])
+				const known = decided(v)
+				const no = Type.union(t!.alternatives().filter(m => !known.includes(m)).map(m => excluding(m, known)))
+				const tags = positiveTags(b!, t!, v, false)
+				return new Facts([new Narrowing(b!, v, null, tags)], [new Narrowing(b!, no)])
 			}
 			const e = at(p.parts![0], p.parts![1]) ?? at(p.parts![1], p.parts![0]) ?? new Facts([], [])
 			// A field's value may tell its object's type too.
@@ -5888,8 +5945,15 @@ class Checker {
 		if (p.kind == "binary" && op == "instanceof") {
 			const x = p.parts![0]
 			const l = this.expr(x, null)
-			const t = this.typeExpr(p.parts![1])
+			const target = this.typeExpr(p.parts![1])
 			const b = this.place(x)
+			const parts = splitTests(l, target)
+			if (parts.length > 0) {
+				if (b == null) { return new Facts([], []) }
+				const no = Type.union(l.alternatives().map(m => excluding(m, parts)))
+				return new Facts([new Narrowing(b, target)], [new Narrowing(b, no)])
+			}
+			const t = rangeTest(l, target)
 			if (!this.narrows(l, t)) {
 				throw this.error(p.t.loc, `\`${show(l)}\` is never \`${show(t)}\``)
 			}
@@ -5897,15 +5961,16 @@ class Checker {
 				return new Facts([], [])
 			}
 			// A type set's param that is not a t is the one member left, where one is and is no type set.
-			const rest = opened(l).alternatives().filter(m => !isA(m, t))
+			const rest = opened(l).alternatives().filter(m => !isA(m, t)).map(m => excluding(m, t.alternatives()))
 			const no = if (rest.length == 1 && !isSet(rest[0])) rest[0]
-				else Type.union(l.alternatives().filter(m => !isA(m, t)))
+				else Type.union(l.alternatives().filter(m => !isA(m, t)).map(m => excluding(m, t.alternatives())))
 			// A failed tag test proves the complement only when all tags of the
 			// eliminated parameters are represented by their declared alternatives.
 			const params = l.alternatives().filter(needsCoverage)
 			const yes = tested(l, t)
+			const positive = positiveTags(b, l, yes, params.length > 0 && listsTag(yes, t))
 			if (params.length == 0) {
-				return new Facts([new Narrowing(b, yes)], [new Narrowing(b, no)])
+				return new Facts([new Narrowing(b, yes, null, positive)], [new Narrowing(b, no)])
 			}
 			const listed = b.tagFacts?.listed
 			const excluded = b.tagFacts?.excluded ?? Empty
@@ -5913,8 +5978,8 @@ class Checker {
 			const required = params.filter(m => !no.alternatives().includes(m)
 				&& !tests.alternatives().includes(m) && listed != m)
 			const proof = if (required.length == 0) null else required.map(m => ({ parameter: m, tested: tests }))
-			const positive = if (listsTag(yes, t)) ({ listed: yes, excluded }) else b.tagFacts
-			return new Facts([new Narrowing(b, yes, null, positive)], [new Narrowing(b, no, proof, { listed, excluded: tests })])
+			return new Facts([new Narrowing(b, yes, null, positive)],
+				[new Narrowing(b, no, proof, { listed, excluded: tests, points: null })])
 		}
 		const t = this.expr(p, Bool)
 		if (t.kind != "bool") {
@@ -5985,7 +6050,7 @@ class Checker {
 			return true
 		}
 		for (const m of testMembers(l).alternatives()) {
-			if (isA(m, t) || mayHold(m, t)) {
+			if (isA(m, t) || mayHold(m, t) || t.alternatives().some(x => rangeOverlap(m, x) != null)) {
 				return true
 			}
 		}
@@ -6071,7 +6136,12 @@ class Checker {
 
 	private readType(p: Node, b: Binding | null, declared: Type): Type {
 		p.coverage = b?.coverage
-		return b?.narrowed ?? declared
+		const read = b?.narrowed ?? declared
+		// A later guard may remove points from the proven set. Snapshot only
+		// the surviving values, including on a read used after a branch rejoins.
+		const points = b?.tagFacts?.points
+		p.rangePoints = if (points != null && pointBase(read.alternatives()) == points) read else null
+		return read
 	}
 
 	private narrow(ns: Narrowing[]) {
@@ -6095,6 +6165,8 @@ class Checker {
 	}
 
 	/// ## Casts
+	///
+	/// Casting an integer to a range tests membership before any width or sign conversion. A value outside the set traps ([Range types]).
 	///
 	/// `x as T` converts. Between number types and `bool`: integers truncate or extend to the width and reinterpret
 	/// signedness; a float to an integer rounds toward zero and saturates, NaN giving 0; an integer to a float rounds
@@ -6124,7 +6196,15 @@ class Checker {
 		const t = this.typeExpr(n.parts![1])
 		// a call's type args are its own, not the target's; of C or not, its type is t
 		const [v] = this.naming(() => this.expr(x, if (x.kind == "call" && t.isNumber()) null else t), true)
+		// Select the member for an untyped constant just as an assignment does.
+		// Defaulting to i32 first would lose valid wider endpoints. A value
+		// without an assignment proof still needs the ordinary checked cast.
+		if (v == UntypedInt && t.alternatives().some(m => m.kind == "range") && this.valueIn(x, v, t) == t) {
+			this.convert(x, t)
+			return t
+		}
 		const scalars = (v.isNumber() || v.kind == "bool") && (t.isNumber() || t.kind == "bool")
+			&& (v.isInt() || !t.alternatives().some(m => m.kind == "range"))
 		if (isTok(x, "string") && t.kind == "int") {
 			if (!isChar(unquoted(this.text(x.t)), t)) {
 				throw this.error(start(x), `\`${this.text(x.t)}\` is not a single ${
@@ -6364,6 +6444,7 @@ class Checker {
 				else if (s == null && name.kind == "string") accessor(o, assigned) else ""
 			throw this.error(name.loc, `\`${show(s ?? o)}\` has no member \`${k}\`${hint}`)
 		}
+		this.checkIntervals(t, name.loc)
 		if (s != null && s.generic == null && s.params != null && (describe || s != this.host)) {
 			throw this.error(name.loc, `\`${show(s)}\` needs type arguments here, as in \`${show(s)}[...].${k}\``)
 		}
@@ -6599,6 +6680,7 @@ class Checker {
 		const known: (Type | null)[] = []
 		callee.targs = if (f.params != null) this.infer(f, args, call, known, want) else null
 		const g = if (callee.targs == null) f else f.instantiate(callee.targs)
+		this.checkIntervals(g, at.loc)
 		this.naming(() => this.args(g, args, at, known), true) // which type the result only through inference
 		callee.type = g
 		return g.base!
@@ -6628,8 +6710,7 @@ class Checker {
 			&& callee.parts![0].type!.kind == "array"
 			&& this.text(callee.parts![1].t) == "push"
 			&& args.length == 1
-			&& args[0].kind == "unary"
-			&& args[0].t.kind == "..."
+			&& isSpread(args[0])
 	}
 
 	/// Checks that spawn call x is of a top-level function whose args and result r cross isolates
@@ -6687,7 +6768,7 @@ class Checker {
 			const a = args[i]
 			const p = element(f, i)
 			const k = if (i < known.length) known[i] else null
-			const spreads = a.kind == "unary" && a.t.kind == "..."
+			const spreads = isSpread(a)
 			if (r?.kind == "param" && i == f.types!.length - 1) {
 				if (!spreads || args.length > i + 1) {
 					throw this.error(start(a),
@@ -6853,7 +6934,7 @@ class Checker {
 	private array(n: Node, want: Type | null): Type {
 		const w = aim(want, ["array", "fixed", "tuple"])
 		const len = if (w?.kind == "fixed") w!.params?.at(0) else null // T[N]'s N
-		const spreads = n.parts!.some(e => e.kind == "unary" && e.t.kind == "...")
+		const spreads = n.parts!.some(e => isSpread(e))
 		const inferred = len != null && len.mentions(this.inferring) && !spreads // of the literal's length
 		const sized = w?.kind == "fixed" && spreads // whose length the spreads' tell, checked after
 		const n0 = if (sized) -1
@@ -6891,11 +6972,11 @@ class Checker {
 		for (const i of order) {
 			const e = n.parts![i]
 			const ew = if (w == null) null else element(w, i)
-			const spread = e.kind == "unary" && e.t.kind == "..."
+			const spread = isSpread(e)
 			const slot = this.slots.find(x => x.value == e)
 			// a string literal element of no wanted type is a string, as its literal type is not kept (based)
 			const ls = if (several) literalsAt(ms, i) else null
-			const ewant = if (slot?.type != null) embedding(slot!.type!, true)
+			const ewant = if (slot?.embedded != null) embedding(slot!.embedded!, true)
 				else if (several && isTruth(e)) Type.literal(this.text(e.t), Bool)
 				else if (ls != null && isTok(e, "string")) ls
 				else if (ew == null && !several && isTok(e, "string")) String
@@ -6913,8 +6994,8 @@ class Checker {
 				own.push(l ?? t)
 			}
 			if (ew != null && shaped) {
-				const own = if (slot?.type == null) t else this.copied(e, t, slot!.type!)
-				if (slot == null) {
+				const own = if (slot?.embedded == null) t else this.copied(e, t, slot!.embedded!)
+				if (slot?.embedded == null && slot?.nested != true) {
 					this.fit(t, ew, e)
 				}
 				stored = stored || slot != null
@@ -7310,7 +7391,7 @@ class Checker {
 			return t
 		}
 		const elems = init.parts ?? []
-		if (init.kind != "array" || elems.some(e => e.kind == "unary" && e.t.kind == "...")) {
+		if (init.kind != "array" || elems.some(e => isSpread(e))) {
 			throw this.error(at, "`T[_]` needs an array literal without spreads as its initial value")
 		}
 		const node = unparen(p)
@@ -7341,15 +7422,163 @@ class Checker {
 		return t
 	}
 
+	/// Resolve the written numeric arms as a group. A concrete alias, a quoted interval and an explicit
+	/// annotation already have a storage type. A group can adopt that type if there is just one and it fits.
+	private rangeUnion(arms: Node[]): Type {
+		const domain = new number.Domain()
+		let anchor: i32 = kind.None
+		const use = (k: i32) => {
+			if (anchor != k) { anchor = if (anchor == kind.None) k else -1 }
+		}
+		const pending: [Node, number.Integer, number.Integer][] = []
+		const points: [Node, string][] = []
+		const types: Type[] = []
+		for (const arm of arms) {
+			if (arm.kind == "binary" && arm.t.kind == "..." && !isTok(arm.parts![0], "string")) {
+				const [lo, hi, base] = this.numericBounds(arm)
+				if (base == kind.None) {
+					domain.add(lo)
+					domain.add(hi)
+					pending.push([arm, lo, hi])
+				} else {
+					use(base)
+					types.push(this.numericRange(arm, lo, hi, base))
+				}
+				continue
+			}
+			const v = if (isTok(arm, "int") || arm.kind == "unary" && arm.t.kind == "-") this.integer(arm) else null
+			if (v != null) {
+				points.push([arm, v])
+				continue
+			}
+			const t = this.typeExpr(arm)
+			if (t.maxIntervals > 0) {
+				for (const m of t.alternatives()) {
+					if (m.kind == "range" && m.alias == null) { use(integerBase(m)) }
+				}
+			}
+			types.push(t)
+		}
+		// Treat ordinary points exactly like their aliases. Choose storage for
+		// the intervals first, then let mergeRanges place all points together.
+		// Only magnitudes without an i32 literal type need a range here.
+		for (const [q, v] of points) {
+			if (holds(I32, v) || pending.length == 0 && anchor == kind.None) {
+				q.type = this.integerLiteral(q, v)
+				types.push(q.type)
+			} else {
+				const n = integerOf(v)
+				if (n.size == null) { throw this.error(start(q), "integer literal is too large") }
+				const single = new number.Domain()
+				single.add(n)
+				const b = if (anchor > 0 && single.accepts(anchor)) anchor else single.smallest()
+				if (b == kind.None) { throw this.error(start(q), "integer literal is too large") }
+				const key = number.endpoint(n, b)!
+				q.type = Type.literal(v, basics[b - kind.Bool])
+				types.push(Type.range(q.type.base!, [key, key]))
+			}
+		}
+		if (pending.length > 0) {
+			const base = if (anchor > 0 && domain.accepts(anchor)) anchor else domain.smallest()
+			if (base == kind.None) {
+				throw this.error(start(arms[0]), "no integer type holds all the range bounds")
+			}
+			for (const [q, lo, hi] of pending) {
+				types.push(this.numericRange(q, lo, hi, base))
+			}
+		}
+		return Type.union(types)
+	}
+
+	/// Endpoints are syntax, including the optional integer base. Never resolve a name here.
+	private numericBounds(p: Node): [number.Integer, number.Integer, i32] {
+		const [a, b] = p.parts!
+		let base: i32 = kind.None
+		const bound = (node: Node) => {
+			let q = unparen(node)
+			if (q.kind == "binary" && q.t.kind == "as") {
+				const name = q.parts![1]
+				const k = switch (this.text(name.t)) {
+					case "i8": kind.I8
+					case "i16": kind.I16
+					case "i32": kind.I32
+					case "i64": kind.I64
+					case "u8": kind.U8
+					case "u16": kind.U16
+					case "u32": kind.U32
+					case "u64": kind.U64
+					default: kind.None
+				}
+				if (!isTok(name, "ident") || k == kind.None || base != kind.None && k != base) {
+					throw this.error(start(name), "range endpoints must use one primitive integer type")
+				}
+				base = k
+				q = unparen(q.parts![0])
+			}
+			const neg = q.kind == "unary" && q.t.kind == "-"
+			const n = if (neg) q.parts![0] else q
+			if (!isTok(n, "int")) {
+				throw this.error(start(q), "range bounds must be two integer literals or two single ASCII characters")
+			}
+			const text = this.text(n.t)
+			return integerOf(if (neg) `-${text}` else text)
+		}
+		const l = bound(a)
+		const h = bound(b)
+		if (l.size == null || h.size == null) {
+			throw this.error(start(if (l.size == null) a else b), "range bound is too large")
+		}
+		return [l, h, base]
+	}
+
+	private numericRange(p: Node, l: number.Integer, h: number.Integer, base: i32): Type {
+		const [a, b] = p.parts!
+		const t = basics[base - kind.Bool]
+		const lo = number.endpoint(l, base)
+		const hi = number.endpoint(h, base)
+		if (lo == null || hi == null) {
+			throw this.error(start(if (lo == null) a else b), `range bound does not fit in \`${show(t)}\``)
+		}
+		p.type = this.rangeOf(t, lo, hi, b)
+		return p.type
+	}
+
+	private byteRange(p: Node): Type {
+		const [a, b] = p.parts!
+		const byte = (q: Node) => {
+			if (isTok(q, "string")) {
+				const s = unquoted(this.text(q.t))
+				if (isChar(s, U8)) { return codePoint(s, 0)[0] as i64 }
+			}
+			throw this.error(start(q), "expected a single ASCII character")
+		}
+		return this.rangeOf(U8, byte(a), byte(b), b)
+	}
+
+	private rangeOf(t: Type, lo: i64, hi: i64, b: Node): Type {
+		if (lo > hi) {
+			throw this.error(b.t.loc, "the upper bound of a range type must be at least its lower bound")
+		}
+		return Type.range(t, [lo, hi])
+	}
+
+	private checkIntervals(t: Type, at: Loc) {
+		if (t.maxIntervals > rangeLimit) {
+			throw this.error(at, intervalError(t.maxIntervals, rangeLimit))
+		}
+	}
+
+	private integerLiteral(p: Node, v: string): Type {
+		if (!holds(I32, v)) {
+			throw this.error(start(p), `\`${v}\` does not fit in \`i32\``)
+		}
+		return Type.literal(v, I32)
+	}
+
 	private typeOfExpr(p: Node, inferFixed = false): Type {
 		const a = p.parts?.at(0) ?? p
 		const v = this.integer(p)
-		if (v != null) {
-			if (!holds(I32, v)) {
-				throw this.error(start(p), `\`${v}\` does not fit in \`i32\``)
-			}
-			return Type.literal(v, I32)
-		}
+		if (v != null) { return this.integerLiteral(p, v) }
 		switch (p.kind) {
 			case "token":
 				switch (p.t.kind) {
@@ -7367,7 +7596,12 @@ class Checker {
 				throw this.error(p.t.loc, `expected a type, got \`${this.text(p.t)}\``)
 			case "paren": return this.typeExpr(a, inferFixed)
 			case "binary": if (p.t.kind == "|") {
-				return Type.union([this.typeExpr(a), this.typeExpr(p.parts![1])])
+				const arms = unionArms(p)
+				const t = this.rangeUnion(arms)
+				this.checkIntervals(t, p.t.loc)
+				return t
+			} else if (p.t.kind == "...") {
+				return if (isTok(a, "string")) this.byteRange(p) else this.rangeUnion([p])
 			}
 			case "index":
 				if (this.isReadonly(p)) {
@@ -7425,7 +7659,7 @@ class Checker {
 				const ts: Type[] = []
 				let rest = false
 				for (const q of p.parts!) {
-					rest = q.t.kind == "..."
+					rest = isSpread(q)
 					ts.push(this.typeExpr(q))
 				}
 				return Type.tuple(ts, rest)
@@ -7583,6 +7817,7 @@ class Checker {
 			return result
 		}
 		const result = g.instantiate(targs)
+		this.checkIntervals(result, at.t.loc)
 		this.checkEmbeddedArgs(result, start(at))
 		return result
 	}
@@ -7593,6 +7828,7 @@ class Checker {
 			return
 		}
 		this.checkedAliases.add(t.id)
+		this.checkIntervals(t, at)
 		this.checkEmbeddedArgs(t, at)
 		for (const p of t.parts()) {
 			this.checkAliasEmbeds(p, at)
@@ -7732,7 +7968,7 @@ class Checker {
 			for (const i of 0 ... args.length - 1) {
 				const a = args[i]
 				const p = element(f, i)
-				if (p == null || a.t.kind == "...") {
+				if (p == null || isSpread(a)) {
 					continue
 				}
 				// A generic function, found as a plain arg, waits to be instantiated.
@@ -7927,12 +8163,20 @@ class Checker {
 	/// The type p, of type v, has where a value of want is taken: want itself for an untyped integer constant that one of
 	/// its types takes by its value, whatever the args of type params are, null for one that none does, else v.
 	private valueIn(p: Node, v: Type, want: Type): Type | null {
-		const c = if (v == UntypedInt && ["union", "param", "literal"].includes(want.kind)) this.constant(p) else null
+		// Case results are joined after leaving the branch. Use the proof at the
+		// read without reifying its literal label as a range subject to the limit.
+		if ((want.kind == "literal" || want.kind == "union") && unparen(p).rangePoints == v) {
+			const source = pointBase(v.alternatives())!
+			const target = pointBase(want.alternatives())
+			if (target != null && target != source && interval.subset(integerBounds(v.alternatives(), source),
+				integerBase(source), integerBounds(want.alternatives(), target), integerBase(target))) { return want }
+		}
+		const c = if (v == UntypedInt && ["union", "param", "literal", "range"].includes(want.kind)) this.constant(p) else null
 		if (c == null) {
 			return v
 		}
 		const rs = ranks(v, want, c, true)
-		const none = (r: i32) => !number.takes(r) && (want.kind == "literal" || !number.misses(r))
+		const none = (r: i32) => !number.takes(r) && (want.kind == "literal" || want.kind == "range" || !number.misses(r))
 		return if (lowest(rs, none) || torn(rs)) null else want // which holds tells of one too great
 	}
 
@@ -7951,7 +8195,7 @@ class Checker {
 		const held = this.valueIn(at, v, want)
 		if (reheld(v, want) && isDeferral(at)) {
 			return this.defer(at, want.nonNull())
-		} else if (held == null || !this.fits(held, want, start(at), null, at.kind == "unary" && at.t.kind == "...")) {
+		} else if (held == null || !this.fits(held, want, start(at), null, isSpread(at))) {
 			if (failed(want)) {
 				return
 			}
@@ -8027,7 +8271,7 @@ class Checker {
 		if (u == null || !u.isLoose() || t.isLoose()) {
 			return
 		}
-		if (p.kind == "unary" && p.t.kind == "...") {
+		if (isSpread(p)) {
 			return this.convert(p.parts![0], Type.array(t)) // an array spread's elements convert to t
 		}
 		const m = this.takenBy(p, u, t)
@@ -8092,7 +8336,7 @@ class Checker {
 			return decimal(this.text(p.t))
 		}
 		if (isTok(p, "string")) {
-			const isInt = p.type != null && based(p.type).kind == "int"
+			const isInt = p.type != null && p.type.isInt()
 			return if (isInt) `${codePoint(unquoted(this.text(p.t)), 0)[0]}` else null
 		}
 		const b = this.bound(p)
@@ -8404,7 +8648,7 @@ function whole(t: Type): bool {
 /// Whether a value of t is held in place and holds no ref but a string's.
 function held(t: Type): bool {
 	return switch (t.kind) {
-		case "null", "bool", "int", "float", "string", "literal": true
+		case "null", "bool", "int", "float", "string", "literal", "range": true
 		case "union": (t.types ?? noTypes).every(held)
 		default: false
 	}
@@ -8774,8 +9018,11 @@ function unnarrowed(t: Type | null): Type | null {
 /// The integer or string type of type param t's value where it is constrained by one, or by a union of literals of one
 /// ([Generics]).
 function valueType(t: Type): Type | null {
-	const b = if (t.kind == "param" && t.base != null) bases(t.base) else null
-	return if (b != null && isValue(b)) b else null
+	if (t.kind != "param" || t.base == null) { return null }
+	const c = t.base
+	if (c.kind == "range" && c.alias == null) { return c }
+	const b = bases(c)
+	return if (isValue(b)) b else null
 }
 
 /// Whether t is an integer or string type, a type param constrained by which takes a constant of it as its value.
@@ -8784,8 +9031,8 @@ function isValue(t: Type): bool { return t.kind == "int" || t.kind == "string" }
 /// Integer literal type a as its value's in the type of type param p's value, where that holds it.
 function valuedIn(a: Type, p: Type | null): Type {
 	const b = if (p == null) null else valueType(p)
-	return if (b != null && b.kind == "int" && a.kind == "literal" && a.base!.kind == "int" && holds(b, a.text)) Type.literal(a.text, b)
-		else a
+	return if (b != null && b.isInt() && a.kind == "literal" && a.base!.kind == "int" && holds(b, a.text))
+		Type.literal(a.text, bases(b)) else a
 }
 
 /// The type arg for generic function type f's i-th type param that one of its args, of the types known, gives by itself
@@ -8817,10 +9064,16 @@ function widened(a: Type, p: Type): Type {
 	return if (a.kind == "literal" && valueType(p) != null || a.kind == "function" && p.base != null) a else a.widen(true)
 }
 
-/// Whether type param t's value is a length: of integers, none negative ([Generics]).
+/// Unsigned parameters traditionally take lengths only. An explicit range can instead require full-width
+/// constants, so allow it as a length constraint only if its entire domain is a valid length.
 function isLength(t: Type): bool {
-	return valueType(t)?.kind == "int"
-		&& !t.base!.alternatives().some(m => if (m.kind == "literal") m.text[0] == minus else m.signed)
+	return valueType(t)?.isInt() == true && t.base!.alternatives().every(m => {
+		if (m.kind == "literal") { return m.text[0] != minus }
+		if (m.kind != "range") { return !m.signed }
+		const bounds = m.bounds!
+		const base = integerBase(m)
+		return bounds[0] >= interval.key(0, base) && bounds[bounds.length - 1] <= interval.key(2147483647, base)
+	})
 }
 
 /// A locally reflected type, including a selection such as a loop variable's element type.
@@ -8907,7 +9160,36 @@ function isA(m: Type, t: Type): bool {
 	}
 	const b = bases(m)
 	return !b.isNumber() && b.kind != "function" && b.kind != "async"
-		|| t.alternatives().some(x => x.same(m) || x.same(b))
+		|| t.alternatives().some(x => x.same(m) || x.same(b) || x.kind == "range" && b == x.base && m.fits(x, true))
+}
+
+/// Value labels for one range member. Accumulate endpoints, then normalize once with the type labels.
+/// A case list has no interval limit and its order of execution stays unchanged.
+class RangeCases {
+	member: Type
+	private bounds: i64[] = []
+
+	constructor(member: Type) { this.member = member }
+
+	add(alias: Type | null, low: string, high: string) {
+		if (alias != this.member.alias || less(high, low)) { return }
+		const base = integerBase(this.member)
+		const a = number.endpoint(integerOf(low), base)
+		const b = number.endpoint(integerOf(high), base)
+		if (a == null && low[0] != minus || b == null && high[0] == minus) { return }
+		this.bounds.push(a ?? interval.low(base))
+		this.bounds.push(b ?? interval.high(base))
+	}
+
+	coveredBy(named: Type[]): bool {
+		const m = this.member
+		if (m.alias == null) {
+			for (const label of named) {
+				this.bounds.append(integerBounds(label.alternatives(), m.base!))
+			}
+		}
+		return interval.covers(interval.normalize(this.bounds), m.bounds!)
+	}
 }
 
 /// Whether each value of type m is one of types ts: an instance of one, or a bool where both true and false are.
@@ -8940,20 +9222,98 @@ function less(a: string, b: string): bool {
 	return if (neg != (b[0] == minus && y > 0)) neg else if (neg) x > y else x < y
 }
 
+/// The same member selection as Program.rangeMember, before type parameters are closed.
+function containingRange(ms: Type[], m: Type): Type | null {
+	if (m.alias != null || m.kind != "range" && m.kind != "literal" || m.base!.kind != "int"
+		|| m.base!.alias != null || m.base!.isUntyped()) { return null }
+	const b = integerBase(m.base!)
+	const n = if (m.kind == "literal") number.endpoint(integerOf(m.text), b)! else 0
+	return number.containing(ms, b, m.bounds ?? [n, n],
+		x => if (x.kind == "range" && x.alias == null) integerBase(x) else kind.None, x => x.bounds!)
+}
+
+/// A single range label can occupy several tags of the subject. Keep those
+/// tests separate for exclusion and coverage. Reuniting them would lose the tags.
+export function splitTests(source: Type, target: Type): Type[] {
+	if (source.kind != "union" || target.kind != "range") { return noTypes }
+	const ms = source.alternatives()
+	const parts = rangeParts(ms, target).map(part => Type.range(basics[part[0] - kind.Bool], part[1]))
+	// Splitting an alias adds tests on other tags. An unrestricted original
+	// base still admits values of the alias by their ordinary value test.
+	if (parts.length > 0 && ms.includes(target.base!)) { parts.push(target) }
+	return parts
+}
+
+/// A standalone integer has no tag. Compare against the mathematical interval in the source
+/// width, even if an alias supplied a narrower or differently signed half of a merged set.
+/// A mixed union still has to select the matching tag first.
+export function rangeTest(source: Type, target: Type): Type {
+	if (source.kind == "union" && target.kind == "range" && target.alias == null) {
+		const ms = source.alternatives()
+		if (ms.some(m => bases(m) == target.base)) { return target }
+		const owner = containingRange(ms, target)
+		if (owner != null) { return rangeTest(owner, target) }
+	}
+	if (target.alias != null || source.alias != null || source.kind != "int" && source.kind != "range"
+		|| source.isUntyped()) { return target }
+	const base = if (source.kind == "range") source.base! else source
+	if (target.kind != "range") {
+		if (source.kind != "range") { return target }
+		const ms = target.alternatives()
+		const b = pointBase(ms)
+		if (b == null || b == base) { return target }
+		// A literal label is a point set regardless of the interval budget. Project
+		// only representable points, keeping their literal identity for both branches.
+		const points = ms.filter(m => number.endpoint(integerOf(m.text), integerBase(base)) != null)
+		return if (points.length == 0) target else Type.union(points.map(m => Type.literal(m.text, base)))
+	}
+	if (base == target.base) { return target }
+	const bounds = interval.convert(target.bounds!, integerBase(target), integerBase(base))
+	return if (bounds.length == 0) target else Type.range(base, bounds)
+}
+
+/// A value test on an integer tag can prove part of a range, without changing its base.
+function rangeOverlap(m: Type, x: Type): Type | null {
+	if (m.alias != null || x.alias != null || m.kind != "range" && x.kind != "range") { return null }
+	if (m == x.base) { return x }
+	if (m.base != x.base) { return null }
+	if (x.kind == "literal") { return if (x.fits(m)) x else null }
+	if (m.kind != "range" || x.kind != "range") { return null }
+	const bs = interval.intersect(m.bounds!, x.bounds!)
+	return if (bs.length == 0) null else Type.range(m.base!, bs)
+}
+
+/// A failed membership or equality test only excludes the values it decided.
+function excluding(m: Type, ts: Type[]): Type {
+	if (m.kind != "range" || m.alias != null) { return m }
+	const bs = interval.subtract(m.bounds!, integerBounds(ts, m.base!))
+	return if (bs.length == 0) Empty else if (bs.length / 2 > rangeLimit) m else Type.range(m.base!, bs)
+}
+
 /// What a value of type l tested as type t narrows to: the members of l that are instances of t, and those of t that
 /// another of l may hold one of; t if none of l is.
 function tested(l: Type, t: Type): Type {
 	const ms = l.alternatives()
 	const yes = ms.filter(m => isA(m, t))
+	// Retain the whole target for an indirect match such as a string spelling one of its literals.
+	if (yes.length == 0 && !ms.some(m => m.kind == "range") && !t.alternatives().some(x => x.kind == "range")) {
+		return t
+	}
 	const others = ms.filter(m => !yes.includes(m))
-	return if (yes.length == 0) t
-		else Type.union([...yes, ...t.alternatives().filter(x => others.some(m => possibleMatch(m, x)))])
+	for (const x of t.alternatives()) {
+		for (const m of others) {
+			const part = rangeOverlap(m, x)
+			if (part != null) { yes.push(part) }
+			else if (possibleMatch(m, x)) { yes.push(x); break }
+		}
+	}
+	return if (yes.length == 0) t else Type.union(yes)
 }
 
 /// Whether source member m can contribute target member x after specialization. Check membership
 /// in a type set before expanding it, since it can admit distinct types of its members too.
 function possibleMatch(m: Type, x: Type): bool {
-	if (mayHold(m, x) || x.kind == "literal" && x.fits(m)) { return true }
+	if (mayHold(m, x) || x.kind == "literal" && (m.kind != "range" || x.base == m.base) && x.fits(m)) { return true }
 	if (m.kind == "param" || x.kind == "param") {
 		const a = m.underlying()
 		const b = x.underlying()
@@ -9097,6 +9457,8 @@ function share(a: Type, b: Type, found: HashMap[string, bool]): bool {
 		|| x.kind == "function" && y.kind == "function"
 		|| x.fits(y)
 		|| y.fits(x)
+		// Two intervals can share values without either containing the other.
+		|| x.kind == "range" && y.kind == "range" && rangeOverlap(x, rangeTest(x, y)) != null
 		|| erased(x) == erased(y) && (erased(x).kind == "string" || erased(x) == Bool)
 		|| structural(x) && structural(y) && overlap(x, y, found)))
 }
@@ -9120,6 +9482,8 @@ export function functional(t: Type): bool {
 /// param; null if they do not compare. Of two that each fit the other, the one of fewer number types, as numbers are
 /// equal by value: an `i32` and an `i32 | u8` compare as `i32`.
 export function compared(a: Type, b: Type): Type | null {
+	if (a == UntypedInt && b.kind == "range" && b.alias != null) { return b }
+	if (b == UntypedInt && a.kind == "range" && a.alias != null) { return a }
 	const both = a.either(b)
 	const j = if (both != null) both[0] else a.join(b)
 	const set = (t: Type) => Type.union(t.alternatives().map(opened))
@@ -9159,6 +9523,7 @@ function floatsIn(t: Type): Type[] {
 /// (src/bc/number.bob); where u is a distinct type, its literal of v alone; null if t has none.
 function valued(v: string, u: Type, t: Type): Type | null {
 	if (u.alias != null) {
+		if (u.kind == "range") { return if (holds(u, v) && t.alternatives().includes(u)) u else null }
 		const l = Type.literal(v, u)
 		return if (t.alternatives().some(m => m == l || m == u)) l else null
 	}
@@ -9168,7 +9533,8 @@ function valued(v: string, u: Type, t: Type): Type | null {
 	const ls: Type[] = []
 	for (const i of 0 ... ms.length - 1) {
 		if (rs[i].some(equal)) {
-			ls.push(if (ms[i].kind == "int" && ms[i].alias == null) Type.literal(v, ms[i]) else ms[i])
+			ls.push(if (ms[i].kind == "range" && ms[i].alias == null) Type.literal(v, ms[i].base!)
+				else if (ms[i].kind == "int" && ms[i].alias == null) Type.literal(v, ms[i]) else ms[i])
 		}
 	}
 	return if (ls.length == 0) null else Type.union(ls)
@@ -9182,7 +9548,8 @@ function substitute(t: Type, params: Type[], args: Type[]): Type {
 /// Whether t holds integer constant v, a union in the member a constant is of, whatever the args of type params are;
 /// true of a type of no integers.
 export function holds(t: Type, v: string): bool {
-	return if (t.kind == "union" || t.kind == "param") !lowest(ranks(UntypedInt, t, v), number.misses)
+	return if (t.kind == "range") number.inRange(t.bounds!, integerOf(v), integerBase(t))
+		else if (t.kind == "union" || t.kind == "param") !lowest(ranks(UntypedInt, t, v), number.misses)
 		else t.kind != "int" || t.n == 0
 			|| !number.misses(ranks(UntypedInt, t, v)[0][0])
 }
@@ -9429,6 +9796,25 @@ export function start(p: Node): Loc {
 	return if (first.pos < p.t.loc.pos) first else p.t.loc
 }
 
+/// Prefix spread, rest or embedding, as opposed to a binary range.
+export function isSpread(n: Node | null): bool { return n != null && n.kind == "unary" && n.t.kind == "..." }
+
+/// Leaves of a maximal union in source order. Never build or type growing prefixes.
+export function unionArms(p: Node): Node[] {
+	const stack = [p]
+	const arms: Node[] = []
+	while (stack.length > 0) {
+		const q = unparen(stack.pop())
+		if (q.kind == "binary" && q.t.kind == "|") {
+			stack.push(q.parts![1])
+			stack.push(q.parts![0])
+		} else {
+			arms.push(q)
+		}
+	}
+	return arms
+}
+
 /// The part of p it starts with that no `|`, brackets after it or parentheses are around.
 function leftmost(p: Node): Node {
 	return if (p.kind == "binary" || p.kind == "index" || p.kind == "paren") leftmost(p.parts![0]) else p
@@ -9469,7 +9855,8 @@ function taken(u: Type, t: Type, v: string | null = null): Type {
 			first = m
 		}
 	}
-	return if (first == null) t else if (first.kind == "literal" && first.text != v) bases(first) else first
+	return if (first == null) t else if (first.kind == "literal" && first.text != v
+			|| first.kind == "range" && (v == null || !holds(first, v))) bases(first) else first
 }
 
 /// The type a value of v is held as in t, which it fits ([Assignability]): v, or in a union, each type v may be of that
@@ -9482,8 +9869,12 @@ export function heldAs(v: Type, t: Type): Type {
 	}
 	const ms = t.alternatives()
 	return Type.union(v.alternatives().map(m => {
-		if (ms.includes(m) || m.kind == "literal" && ms.includes(m.base!)) {
+		if (ms.includes(m) || (m.kind == "literal" || m.kind == "range" && m.alias == null) && ms.includes(m.base!)) {
 			return m
+		}
+		if (t.maxIntervals > 0) {
+			const r = containingRange(ms, m)
+			if (r != null) { return r }
 		}
 		const ps = ms.filter(x => x.kind == "param")
 		if (m.kind == "param" && ps.some(x => m.fits(x))) {
@@ -9495,6 +9886,7 @@ export function heldAs(v: Type, t: Type): Type {
 			return if (h == c) m else h
 		}
 		const x = ms.find(x => m.fits(x))
+		if (x == null && m.kind == "range" && rangeParts(ms, m).length > 0) { return t }
 		return if (x == null) (if (ps.length == 1) ps[0] else m) else if (m.isNumber() || m.isConstant()) x else m
 	}))
 }
@@ -9577,7 +9969,7 @@ function negated(v: string): string { return if (v[0] == minus) v.slice(1, v.len
 function atLeast(t: Type): u64 {
 	switch (t.kind) {
 		case "null", "bool": return 1
-		case "int", "float": return (t.n / 8) as u64
+		case "int", "range", "float": return (t.n / 8) as u64
 		case "literal": return atLeast(t.base!)
 		case "string": return 24
 		case "union":

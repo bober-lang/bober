@@ -1,4 +1,5 @@
 import * as decl from "./decl"
+import * as interval from "./interval"
 import * as kind from "./kind"
 import * as op from "./op"
 import { Code, Program } from "./program"
@@ -128,6 +129,7 @@ test "parts iterates child types for every kind" {
 		[p.type(kind.Embed, boxI32), [boxI32]],
 		[p.type(kind.FixedArray, kind.F64, 4), [kind.F64]],
 		[p.type(kind.Literal, kind.I32, p.int(7)), [kind.I32]],
+		[p.range(kind.I32, [-7, -1, 1, 7]), [kind.I32]],
 		[p.type(kind.Member, paramT, p.intern("elem")), [paramT]],
 		[p.type(kind.TypeOf, kind.String), [kind.String]],
 		[p.type(kind.Tuple, p.list([kind.I32, kind.Bool])), [kind.I32, kind.Bool]],
@@ -148,4 +150,275 @@ test "parts iterates child types for every kind" {
 		}
 		assert got == want
 	}
+}
+
+test "range types merge by base through nested unions and substitution" {
+	const p = new Program()
+	const range = (lo: i64, hi: i64) => p.range(kind.I32, [lo, hi])
+	const a = range(-365, -1)
+	const b = range(1, 365)
+	const both = p.range(kind.I32, [-365, -1, 1, 365])
+	const zero = p.type(kind.Literal, kind.I32, p.int(0))
+	const one = p.type(kind.Literal, kind.I32, p.int(1))
+	assert p.union([b, a, one, b]) == both
+	assert showType(p, both) == "-365 ... -1 as i32 | 1 ... 365 as i32"
+	assert p.union([p.union([one, zero]), both]) == range(-365, 365)
+	assert p.members(p.union([one, zero])).length == 2 && p.union([one, zero]) != range(0, 1)
+	assert range(1, 1) != one && p.union([range(1, 1), one]) == range(1, 1)
+	const m = p.addModule("a.bob")
+	const d = p.decl(m, -1, "Maybe", decl.Alias)
+	p.decls[d].params = [{ name: p.intern("T"), constraint: 0, fallback: 0, exactConstraint: 0, exactFallback: 0 }]
+	const maybe = p.union([a, p.type(kind.Param, d, 0), kind.Null])
+	assert p.subst(maybe, p.list([b])) == p.union([kind.Null, both])
+	assert p.subst(maybe, p.list([p.union([b, zero])])) == p.union([kind.Null, range(-365, 365)])
+	const days = p.decl(m, -1, "Days", decl.Alias)
+	p.decls[days].exact = both
+	const alias = p.type(kind.Alias, days)
+	const bytes = p.range(kind.U8, [97, 121])
+	const z = p.type(kind.Literal, kind.U8, p.int(122))
+	const str = p.type(kind.Literal, kind.String, p.intern("a"))
+	const mixed = p.union([a, b, kind.I32, bytes, z, alias, str])
+	const letters = p.range(kind.U8, [97, 122])
+	assert showType(p, letters) == '"a" ... "z"'
+	assert p.members(mixed).length == 5 && mixed == p.union([both, kind.I32, letters, alias, str])
+	assert p.norm(alias) == kind.I32 && p.own(alias) == alias && p.norm(letters) == kind.U8
+}
+
+test "range types absorb literal points of a newly inferred common base in one pass" {
+	const p = new Program()
+	const a = p.range(kind.I8, [-1, -1])
+	const b = p.range(kind.U16, [65535, 65535])
+	const zero = p.type(kind.Literal, kind.I32, p.int(0))
+	const t = p.union([a, b, zero])
+	assert t == p.range(kind.I32, [-1, 0, 65535, 65535])
+	assert t == p.union([p.union([a, b]), zero])
+}
+
+test "range types hash signed bounds by value and stay exact inside containers" {
+	const p = new Program()
+	const bounds: i64[] = [-2147483648, -1, 1, 2147483647]
+	const t = p.range(kind.I32, bounds)
+	const q = new Program()
+	q.range(kind.I64, [0, 1])
+	assert p.hash(t) == q.hash(q.range(kind.I32, bounds))
+	bounds[1] = 0
+	assert p.hash(t) != p.hash(p.range(kind.I32, bounds))
+	assert p.closed(t) && !p.reflected(t) && !p.composed(t) && p.size(t) == 2
+	assert p.norm(t) == kind.I32 && p.norm(p.union([kind.I32, t])) == kind.I32
+	const a = p.type(kind.Array, t)
+	assert p.norm(a) == a && p.erased(a) == p.type(kind.Array, kind.I32)
+	assert showType(p, a) == "(-2147483648 ... -1 as i32 | 1 ... 2147483647 as i32)[]"
+	const f = p.type(kind.Func, p.list([t]), p.union([t, kind.Null]))
+	assert p.norm(f) == f
+	// Endpoints that happen to name open types do not affect range flags.
+	const param = p.type(kind.Param, p.decl(p.addModule("a.bob"), -1, "Box", decl.Class))
+	const l = p.list([kind.I32, param])
+	const r = p.range(kind.I32, [kind.I32, param])
+	assert p.closed(r) && !p.closed(p.type(kind.Tuple, l))
+	const byte = p.range(kind.U8, [kind.I32, param])
+	assert p.b(r) == p.b(byte) && p.hash(r) != p.hash(byte)
+}
+
+test "range types keep a matching base ahead of a widening member" {
+	const p = new Program()
+	const range = (lo: i64, hi: i64) => p.range(kind.I32, [lo, hi])
+	const a = range(-5, -1)
+	const t = p.union([range(-8, -1), kind.I64])
+	const n = p.type(kind.Literal, kind.I32, p.int(-2))
+	assert p.heldIn(t, a) == a && p.heldIn(t, n) == n
+	assert p.heldIn(t, range(-5, 0)) == kind.I64
+	assert p.heldIn(t, p.type(kind.Literal, kind.I32, p.int(0))) == kind.I64
+}
+
+test "range types preserve all disjoint intervals above the default checker limit" {
+	const p = new Program()
+	const arms: i32[] = []
+	for (const i of 0 ... 63) {
+		const n = ((63 - i) * 2) as i64
+		arms.push(p.range(kind.I32, [n, n]))
+	}
+	const t = p.union(arms)
+	assert p.kind(t) == kind.Range && p.bounds[p.b(t)].length == 128
+	for (const i of 0 ... 63) {
+		assert p.bounds[p.b(t)][2 * i] == 2 * i && p.bounds[p.b(t)][2 * i + 1] == 2 * i
+	}
+}
+
+test "range types absorb only points of the same base at both limits" {
+	const p = new Program()
+	const parts: i32[] = []
+	const expected: i32[] = []
+	for (const base of (kind.I8 as i32) ... (kind.U64 as i32)) {
+		const lo = interval.low(base)
+		const hi = interval.high(base)
+		const r = p.range(base, [hi - 1, hi - 1, lo + 1, lo + 1])
+		const first = p.type(kind.Literal, base, p.int(interval.raw(lo, base)))
+		const last = p.type(kind.Literal, base, p.int(interval.raw(hi, base)))
+		const merged = p.range(base, [lo, lo + 1, hi - 1, hi])
+		assert p.union([first, last, r]) == merged && p.norm(merged) == base
+		parts.append([r, first, last])
+		expected.push(merged)
+	}
+	assert p.union(parts) == p.union(expected) && p.members(p.union(parts)).length == 8
+}
+
+test "range types retain all 64 bits and share normalized keys across bases" {
+	const p = new Program()
+	const min: i64 = -9223372036854775808
+	const max: i64 = 9223372036854775807
+	const keys = [max, max, min, min, 1, 2, -2, 0]
+	const t = p.range(kind.I64, keys)
+	keys[0] = 0
+	const u = p.range(kind.U64, [min, min, -2, 2, max, max])
+	assert t != u && p.hash(t) != p.hash(u) && p.b(t) == p.b(u) && p.bounds.length == 1
+	assert t == p.range(kind.I64, [min, min, -2, 2, max, max])
+	assert p.hash(t) != p.hash(p.range(kind.I64, [min, min, -2, 4294967298, max, max]))
+	assert p.hash(p.range(kind.U64, [min, min + 1])) != p.hash(p.range(kind.U64, [0, 1]))
+	const mid = p.type(kind.Literal, kind.U64, p.int(min))
+	const sides = p.range(kind.U64, [-1, -1, 1, 1])
+	assert p.union([mid, sides]) == p.range(kind.U64, [-1, 1])
+}
+
+test "range types recompute common minimal storage after substitution" {
+	const p = new Program()
+	const first = p.range(kind.I16, [-365, -1])
+	const last = p.range(kind.U16, [1, 365])
+	const all = p.range(kind.I16, [-365, -1, 1, 365])
+	const m = p.addModule("a.bob")
+	const d = p.decl(m, -1, "Maybe", decl.Alias)
+	p.decls[d].params = [{ name: p.intern("T"), constraint: 0, fallback: 0, exactConstraint: 0, exactFallback: 0 }]
+	const maybe = p.union([first, p.type(kind.Param, d, 0), kind.Null])
+	assert p.union([last, first]) == all
+	assert p.subst(maybe, p.list([last])) == p.union([all, kind.Null])
+	assert p.union([p.range(kind.I8, [-1, -1]), p.range(kind.U8, [255, 255])]) == p.range(kind.I16, [-1, -1, 255, 255])
+	assert p.members(p.union([last, p.range(kind.I32, [-365, -1])])).length == 2
+}
+
+test "range types partition an overlapping destination by original tag before primitive order" {
+	const p = new Program()
+	const high = p.range(kind.U64, [0, 9223372036854775807])
+	const low = p.range(kind.I8, [-1, -1])
+	const same = p.range(kind.I16, [128, 255])
+	const source = p.range(kind.I16, [-1, -1, 221, 255])
+	for (const first of 200 ... 221) {
+		const other = p.range(kind.U8, [first, 255])
+		const dest = p.union([same, high, other, low])
+		assert p.rangeParts(dest, source) == [p.range(kind.I16, [221, 255]), low]
+	}
+}
+
+test "range types keep a projected guard on its matching source member" {
+	const p = new Program()
+	const a = p.range(kind.I8, [-10, -1])
+	const b = p.range(kind.U8, [1, 200])
+	const merged = p.union([a, b, kind.I8])
+	assert p.projectTests(merged, [a, b], [kind.I8]) == [p.range(kind.I16, [-10, -1])]
+	assert p.projectTests(merged, [a, b], [p.range(kind.I8, [-5, 0])]) == [p.range(kind.I16, [-5, -1])]
+	assert p.projectTests(merged, [a, b], [kind.I16]).length == 0
+	const marker = p.range(kind.I16, [-3, -3])
+	assert p.projectTests(merged, [a, b, marker], [kind.I16]) == [marker]
+	assert p.projectTests(merged, [a, b, kind.I8], [kind.I8]) == [kind.I8, p.range(kind.I16, [-10, -1])]
+}
+
+test "range types partition reverse conversions and keep range constraints on array views" {
+	const p = new Program()
+	const first = p.range(kind.I8, [-10, -1])
+	const last = p.range(kind.U8, [1, 200])
+	const marker = p.range(kind.I16, [-30, -30])
+	const merged = p.union([first, last, marker])
+	const target = p.union([marker, last])
+	assert p.rangeRoutes(target, merged, merged) == [marker, last]
+	assert p.heldIn(target, merged) == target
+	assert p.heldIn(p.union([last, kind.I64]), merged) == kind.I64
+	const array = p.type(kind.Array, last)
+	assert p.erased(array, true) == array && p.erased(array) == p.type(kind.Array, kind.U8)
+}
+
+test "range types distinguish the accepted source tag from each destination's slice" {
+	const p = new Program()
+	const a = p.range(kind.U8, [1, 6])
+	const source = p.union([a, kind.U8])
+	const wide = p.range(kind.I32, [1, 3])
+	const target = p.union([wide, p.range(kind.U8, [4, 8])])
+	assert p.heldIn(target, a, source) == wide
+	assert p.rangeSlice(target, source, a, wide) == p.range(kind.U8, [1, 3])
+	assert p.rangeGuard(target, source, kind.U8, p.members(source), false) == p.range(kind.U8, [1, 8])
+}
+
+test "range types check points on the selected numeric tag without changing the target" {
+	const p = new Program()
+	const point = (n: i64) => p.type(kind.Literal, kind.I32, p.int(n))
+	const a = p.range(kind.U8, [1, 3])
+	const t = p.union([point(4), point(257), kind.String, kind.Null])
+	const from = p.union([a, kind.I32, kind.Null])
+	const points = p.range(kind.I32, [4, 4, 257, 257])
+	assert p.rangeGuard(t, from, kind.U8, [a], false) == points
+	assert p.rangeGuard(t, from, kind.I32, [kind.I32], false) == points
+	const merged = p.union([a, point(4)])
+	const nullable = p.union([merged, kind.Null])
+	assert p.rangeGuard(t, nullable, kind.U8, [merged], false) == p.range(kind.U8, [4, 4])
+	assert p.members(t).length == 4
+}
+
+test "range types route every source contained in a destination point" {
+	const p = new Program()
+	const four = p.type(kind.Literal, kind.I32, p.int(4))
+	const route = p.range(kind.I32, [4, 4])
+	const narrow = p.range(kind.U8, [4, 4])
+	const key = interval.key(4, kind.U64)
+	const wide = p.range(kind.U64, [key, key])
+	const from = p.union([narrow, wide, kind.Null])
+	for (const t of [p.union([four, kind.Null]), p.union([four, kind.String, kind.Null])]) {
+		for (const s of [wide, narrow]) {
+			assert p.heldIn(t, s, from) == route
+			assert p.rangeRoutes(t, s, from) == [route]
+			assert p.rangeGuard(t, from, p.a(s), [s], false) == s
+		}
+		assert p.heldIn(t, kind.Null, from) == kind.Null
+	}
+}
+
+test "range types keep a complete literal set ahead of inverse ownership" {
+	const p = new Program()
+	const point = (n: i64) => p.type(kind.Literal, kind.I32, p.int(n))
+	const t = p.union([point(-1), point(0), point(4)])
+	const bounds: i64[] = [-1, 0, 4, 4]
+	const a = p.range(kind.I8, bounds)
+	const b = p.range(kind.I64, bounds)
+	const from = p.union([a, b])
+	const route = p.range(kind.I32, bounds)
+	assert p.heldIn(t, b, from) == route
+	assert p.rangeRoutes(t, b, from) == [route]
+	assert p.rangeGuard(t, from, kind.I64, [b], false) == b
+	assert p.members(t).length == 3
+}
+
+test "range types keep existing numeric destinations and check points before converting" {
+	const p = new Program()
+	const four = p.type(kind.Literal, kind.I32, p.int(4))
+	const byte = p.range(kind.U8, [4, 4])
+	assert p.heldIn(p.union([four, kind.I64]), byte) == kind.I64
+	assert p.heldIn(p.union([four, kind.U8]), byte) == byte
+	const signed = p.type(kind.Literal, kind.I32, p.int(-1))
+	const t = p.union([signed, kind.Null])
+	const hi = interval.high(kind.U64)
+	const max = p.range(kind.U64, [hi, hi])
+	const from = p.union([max, kind.Null])
+	assert p.rangeRoutes(t, max, from).length == 0
+	const values = p.range(kind.I64, [-2, 0])
+	assert p.rangeGuard(t, values, kind.I64, [values], false) == p.range(kind.I64, [-1, -1])
+}
+
+test "range types include unrestricted alternatives when partitioning structural writes" {
+	const p = new Program()
+	const byte = p.range(kind.U8, [1, 3])
+	const t = p.union([byte, kind.I32, kind.Null])
+	const full = p.range(kind.I32, [-2147483648, 2147483647])
+	assert p.storeRanges(t, kind.I64) == [full]
+	assert p.storeRanges(t, kind.U64) == [p.range(kind.I32, [0, 2147483647])]
+	assert p.storeRanges(t, kind.U8) == [byte, p.range(kind.I32, [0, 0, 4, 255])]
+	assert p.storeRanges(p.union([byte, kind.U64]), kind.I64) == [
+		byte,
+		p.range(kind.U64, [interval.low(kind.U64), interval.low(kind.U64), interval.low(kind.U64) + 4, -1]),
+	]
 }

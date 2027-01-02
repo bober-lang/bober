@@ -210,6 +210,338 @@ test "a type that takes 2 GiB or more is an error where it is written" {
 	assert errors("type T = i64[268435455]\ntype U = u8[2147483647]\ntype V = string[89478485]\ntype W = u8[65536][32768]") == ""
 }
 
+test "range types include both endpoints and preserve a gap through aliases" {
+	const src = "type Before = -365 ... -1\ntype After = 1 ... 365\ntype Offset = After | Before\n"
+	assert errors(src
+		+ "const xs: Offset[] = [-365, -42, -1, 1, 42, 365]\nfunction port(n: 1 ... 6500): i32 { return n }") == ""
+	const head = src + "const x: Offset = "
+	for (const value of ["-366", "0", "366"]) {
+		assert startsWith(errors(head + value), `${head.length}: expected `)
+	}
+}
+
+test "range types with quoted bounds hold ASCII bytes" {
+	const src = `type Letter = "A" ... "Z" | 'a' ... '\\x7a'
+function byte(c: Letter): u8 { return c }
+const letters: Letter[] = ["A", 77, 90, 97, "m", "z"]
+`
+	assert errors(src) == ""
+	const head = src + "const x: Letter = "
+	for (const value of ["64", "91", "96", "123", "'_'"]) {
+		assert startsWith(errors(head + value), `${head.length}: expected `)
+	}
+}
+
+test "range types require ordered integer bounds or two single ASCII characters" {
+	const head = "type T = "
+	assert errors(head + "-2147483648 ... 2147483647") == ""
+	assert errors(head + "'\\0' ... '\\x7f'") == ""
+	for (const bounds of ["2 ... 1", "1.5 ... 2", "-2147483649 ... 0 as i32", "0 ... 2147483648 as i32", "1 ... 2 ... 3",
+		"'z' ... 'a'", "'' ... 'z'", "'a' ... 'zz'", "'a' ... 'é'", "97 ... 'z'", "'a' ... 122"]) {
+		assert errors(head + bounds) != ""
+	}
+}
+
+test "range types check both endpoints against one integer domain before conversion" {
+	for (const [base, lo, hi] of [["i8", "-128", "127"], ["u8", "0", "255"], ["i16", "-32768", "32767"],
+		["u16", "0", "65535"], ["i32", "-2147483648", "2147483647"], ["u32", "0", "4294967295"],
+		["i64", "-9223372036854775808", "9223372036854775807"], ["u64", "0", "18446744073709551615"]]) {
+		const src = `type R = ${lo} ... ${hi} as ${base}
+function take(x: R): ${base} { return x }
+const values: R[] = [${lo}, ${hi}]`
+		assert errors(src) == ""
+	}
+	assert errors("type A = -9223372036854775808 ... 0\ntype B = 0 ... 18446744073709551615") == ""
+	assert errors("type A = -5 as i8 ... -1 as i8") == ""
+	for (const bad of ["-129 ... 0 as i8", "0 ... 128 as i8", "-1 ... 255 as u8", "1 ... 256 as u8",
+		"0 ... 65536 as u16", "0 ... 4294967296 as u32", "0 ... 9223372036854775808 as i64",
+		"-9223372036854775809 ... 0", "0 ... 18446744073709551616", "-1 ... 9223372036854775808",
+		"1 as i8 ... 2 as u8", "0 ... 1 as f32"]) {
+		assert errors("type R = " + bad) != ""
+	}
+}
+
+test "range types allow full width generic constants and only length-safe bounds on fixed arrays" {
+	const src = `type High = 9223372036854775808 ... 18446744073709551615
+function constant[N extends High](): High { return N }
+const n: High = constant[18446744073709551615]()
+function first[N extends 1 ... 100 as u64](v: u8[N]): u8 { return v[0] }
+`
+	assert errors(src) == ""
+	assert errors(src + "const bad = constant[0]()") != ""
+	assert errors(src + "function bad[N extends High](x: i32[N]) {}") != ""
+}
+
+test "range types keep writable field restrictions and discard gaps on loop counters" {
+	const src = `type R = 1 ... 3 as i32
+interface A { x: R }
+interface B { x: i32 }
+type D @Distinct = 1 ... 1 | 3 ... 3
+`
+	for (const bad of ["function widen(a: A): B { return a }", "function narrow(b: B): A { return b as A }",
+		"function widen(a: A): B { return a as B }",
+		"function gap(a: D, b: D): D { for (const i of a ... b) { return i }; return a }"]) {
+		assert errors(src + bad) != ""
+	}
+	assert errors(src + "function read(a: A): { readonly x: i32 } { return a }") == ""
+	assert errors(src + "interface View { readonly x: i32 }\nfunction view(a: A): View { return a }") == ""
+	assert errors(src + "type Pair = 1 | 2\nfunction f(x: R): i32 { return switch (x) { case Pair: 0; case 3: 1 } }") == ""
+}
+
+test "range types require inclusion for assignment and allow a checked cast" {
+	const src = "type Offset = -365 ... -1 | 1 ... 365\n"
+	assert errors(src
+		+ "function f(n: 1 ... 7): Offset { return n }\nfunction g(n: i32): Offset { return n as Offset }") == ""
+	for (const t of ["i32", "-1 ... 1", "365 ... 366"]) {
+		const head = src + `function f(n: ${t}): Offset { return `
+		assert startsWith(errors(head + "n }"), `${head.length}: expected `)
+	}
+}
+
+test "range types are covered by switch labels even when a gap is never matched" {
+	const head = "function sign(n: -365 ... -1 | 1 ... 365): i32 { return switch (n) { "
+	const tail = "case 1 ... 365: 1 } }"
+	assert errors(head + "case -365 ... -2, -1: -1; " + tail) == ""
+	assert indexOf(errors(head + "case -365 ... -2: -1; " + tail), "a case for every value") >= 0
+}
+
+test "range types in generic interfaces check fields, method arguments and results" {
+	const src = `type Offset = -7 ... -1 | 1 ... 7
+interface Slot[T] { readonly current: T; move(n: T): T }
+interface Schedule { ...Slot[Offset]; code: "A" ... "Z" }
+class Week implements Schedule {
+	current: Offset = -1
+	code: "A" ... "Z" = "M"
+	move(n: Offset): Offset { return n }
+}
+function next(s: Schedule): Offset { return s.move(s.current) }
+function update(w: Schedule) { w.code = "X" }
+const a = next(new Week())
+`
+	assert errors(src) == ""
+	for (const bad of ["w.move(0)", "w.code = 'a'", "w.move(8)"]) {
+		assert indexOf(errors(src + `function f(w: Schedule) { ${bad} }`), "expected ") >= 0
+	}
+	for (const bad of ["current: i32 = -1", "move(n: 1 ... 7): Offset { return n }",
+		"move(n: Offset): i32 { return 0 }"]) {
+		const old = if (startsWith(bad, "current")) "current: Offset = -1" else "move(n: Offset): Offset { return n }"
+		assert errors(replace(src, old, bad)) != ""
+	}
+}
+
+test "range types keep distinct aliases and their type arguments separate" {
+	const src = `type Offset = -7 ... -1 | 1 ... 7
+type Delta[Unit] @Distinct = Offset
+type Days = Delta[i32]
+type Hours = Delta[string]
+type Code @Distinct = "A" ... "Z"
+function days(n: Days): Days { return n }
+function raw(n: Days): Offset { return n as Offset }
+function choose(n: Days | Hours): bool { return n instanceof Days }
+const d: Days = -7
+const h: Hours = 7
+const c: Code = "A"
+const ok = days(d)
+`
+	assert errors(src) == ""
+	for (const bad of ["const zero: Days = 0", "const bad: Code = 'a'", "const both: Days | Hours = 1",
+		"function f(n: Hours): Days { return days(n) }", "function f(n: Offset): Days { return n }",
+		"function f(n: Days): Offset { return n }"]) {
+		assert indexOf(errors(src + bad), "expected ") >= 0
+	}
+}
+
+test "range types constrain integer arguments and survive generic substitution" {
+	const src = `type Offset = -7 ... -1 | 1 ... 7
+class Shift[N extends Offset] { get(): Offset { return N } }
+function pick[N extends "A" ... "Z"](): "A" ... "Z" { return N }
+const letter = pick[65]()
+type Maybe[T] = T | null
+function id[T](x: T): T { return x }
+function keep(n: Offset): Maybe[Offset] { return id(n) }
+const a = new Shift[-7]()
+const b = new Shift[7]()
+const xs: Maybe[Offset][] = [id[Offset](-2), null, 2]
+`
+	assert errors(src) == ""
+	for (const n of ["-8", "0", "8"]) {
+		assert indexOf(errors(src + `const bad = new Shift[${n}]()`), "does not satisfy") >= 0
+		assert indexOf(errors(src + `const bad = id[Offset](${n})`), "expected ") >= 0
+	}
+	assert indexOf(errors(src + "function f(xs: Offset[]): i32[] { return xs }"), "expected ") >= 0
+}
+
+test "range types narrow an interface field before a generic call" {
+	const src = `type Offset = -7 ... -1 | 1 ... 7 as i32
+interface Input { readonly n: i32 | string }
+function id[T](x: T): T { return x }
+function read(x: Input): Offset | null {
+	if (x.n instanceof Offset) { return id[Offset](x.n) }
+	return null
+}`
+	assert errors(src) == ""
+	assert indexOf(errors(replace(src, "x.n instanceof Offset", "x.n instanceof i32")), "expected ") >= 0
+}
+
+test "range types on reflected fields retain the bound and have no single value" {
+	const src = `type Offset = -7 ... -1 | 1 ... 7
+interface Slot[T] { n: T }
+type Field = Slot[Offset].n.type
+const good: Field = 4
+`
+	assert errors(src) == ""
+	assert indexOf(errors(src + "const bad: Field = 0"), "expected ") >= 0
+	assert indexOf(errors(src + "const bad = typeInfo[Field].value"), "has no `value`") >= 0
+}
+
+test "range types in an imported generic interface survive a bytecode round trip" {
+	const files = ["lib.bob",
+		`export type Before = -7 ... -1
+export type After = 1 ... 7
+export type Offset = Before | After
+export type Days @Distinct = Offset
+export type Large = 9223372036854775808 ... 18446744073709551615
+export const largest = 18446744073709551615
+export const smallest = -9223372036854775808
+export interface View { readonly n: i32 }
+export interface Slot[T] { n: T }
+export function get[T](s: Slot[T]): T { return s.n }`]
+	const src = `import { Before, After, Offset, Days, Large, largest, smallest, Slot, View, get } from "./lib"
+type Local = After | Before | 8 ... 9
+function read(s: Slot[Offset]): Local { return get[Offset](s) }
+const a: Slot[Local] = { n: 9 }
+const b: Slot[Days] = { n: -1 }
+const wide: Slot[Large] = { n: largest }
+const small: -9223372036854775808 ... 0 = smallest
+function view(x: Slot[Local]): View { return x }
+`
+	assert errors(src, files) == ""
+	const bundle = bundled(["lib.bob"], files)
+	for (const use of ["", "const bad: Local = 0", "function bad(s: Slot[Days]): Offset { return get[Days](s) }"]) {
+		const checked = lowered(src + use, files, new HashMap[string, string]())
+		if (use != "") {
+			assert indexOf(checked, "expected ") >= 0
+		}
+		assert lowered(src + use, [], bundle) == checked
+	}
+}
+
+test "range types count disjoint intervals only after all arms and aliases have merged" {
+	const arms: string[] = []
+	for (const i of 0 ... 32) {
+		arms.push(`${3 * i} ... ${3 * i + 1}`)
+	}
+	const all = arms.join(" | ")
+	const aliases = `type A = ${arms.slice(0, 16).join(" | ")}\ntype B = ${arms.slice(16, 33).join(" | ")}\n`
+	const generic = aliases + "type With[T] = A | T\n"
+	const method = aliases + "function withA[T](x: T): A | T { return x }\nconst b: B = 48\n"
+	const field = aliases + "interface With[T] { n: A | T }\n"
+	assert errors(`type T = (${all}) | 2`) == ""
+	assert errors(aliases + "type T = A | B | A | 2 ... 3") == ""
+	assert errors(aliases + "type T = A | B | 2 ... 96") == ""
+	assert errors(generic + "type T = With[B | 2]") == ""
+	for (const src of [`type T = ${all}`, aliases + "type T = A | B", generic + "type T = With[B]",
+		method + "const x = withA[B](b)", method + "const x = withA(b)", field + "type T = With[B].n.type"]) {
+		const msg = errors(src)
+		assert indexOf(msg, "32") >= 0 && indexOf(msg, "interval") >= 0
+	}
+}
+
+test "range types intersect and subtract membership and equality proofs" {
+	const src = `type Small = -2 ... 2 as i32
+type Right = 1 ... 5 as i32
+type Left = -2 ... 0 as i32
+function mixed(n: i32): Small | null {
+	if (n instanceof (Small | string)) { return n }
+	return null
+}
+function split(n: Small): i32 {
+	if (n instanceof Right) { const a: 1 ... 2 = n; return a }
+	const b: Left = n
+	return b
+}
+function nonzero(n: Small): -2 ... -1 | 1 ... 2 {
+	if (n == 0) { return 1 }
+	return n
+}
+function point(n: Small): 2 {
+	if (n == 2) { return n }
+	return 2
+}`
+	assert errors(src) == ""
+	assert indexOf(errors(replace(src, "a: 1 ... 2", "a: 2 ... 2")), "expected ") >= 0
+	assert indexOf(errors(replace(src, "b: Left", "b: -2 ... -1")), "expected ") >= 0
+	assert indexOf(errors(replace(src, "n == 0", "n == 1")), "expected ") >= 0
+}
+
+test "range types never infer membership from arithmetic or the storage width" {
+	const src = `type R = 1 ... 3 as i32
+type D @Distinct = R
+function sum(n: R): i32 { return n + 1 }
+function points(n: R): 1 | 2 | 3 { return n }
+function restricted(n: 1 | 2 | 3): R { return n }
+let optional: R | null
+`
+	assert errors(src) == ""
+	for (const bad of ["let n: R", "let n: 0 ... 1", "function f(n: R): R { return -n }",
+		"function f(n: R): R { return n + 1 }", "function f(n: D): D { return -n }",
+		"function f(n: D): D { return n + n }", "function f(n: R): 1 | 3 { return n }",
+		"function f(n: i32): R { return n }", "function f(n: f64): R { return n as R }",
+		"function f(n: bool): R { return n as R }", "function f() { let n: R = 1; n++ }",
+		"function f() { let n: D = 1; n++ }", "function f() { let n: R = 1; n += 1 }",
+		"function f() { let n: R | null; n ??= 4 }", "function f(x: i32) { let n: R | null; n ??= x }"]) {
+		assert errors(src + bad) != ""
+	}
+}
+
+test "range types compare inferred widths with ordinary integer literal types by value" {
+	const src = `type R = 1 ... 3
+type Pair = 1 | 2
+function f(x: R): i32 { return switch (x) { case Pair: 1; case 3: 3 } }
+function g(x: Pair | 3): R { return x }
+function h(x: R): Pair | 3 { return x }
+function narrow(x: R): Pair | 3 { if (x instanceof Pair) { return x }; return x }
+function narrowCase(x: R): Pair { return switch (x) { case Pair: x; case 3: 1 } }
+`
+	assert errors(src) == ""
+	for (const bad of ["function miss(x: R): 1 | 3 { return x }", "function wrap(x: Pair | 257): R { return x }",
+		"function text(x: '1'): R { return x }", "function text(x: 1 ... 1): '1' { return x }"]) {
+		assert errors(src + bad) != ""
+	}
+}
+
+test "range types preserve literal proofs above the interval limit" {
+	const points: string[] = []
+	for (const i of 0 ... 32) { points.push(`${2 * i + 1}`) }
+	const src = `type Small = 1 ... 100
+type Odds = ${points.join(" | ")}
+function keep(x: Small): Odds { if (x instanceof Odds) { return x }; return 1 }
+function original(x: Small): u8 { if (x instanceof Odds) { return x }; return 1 }
+function copy(x: Small): Odds { if (x instanceof Odds) { const y = x; return y }; return 1 }
+function choose(x: Small): Odds { return switch (x) { case Odds: x; default: 1 } }`
+	assert errors(src) == ""
+	assert errors(src + "\nfunction bad(x: Small): Odds { return x }") != ""
+}
+
+test "range types combine type, byte, point and range labels for exhaustiveness" {
+	const src = `type First = "a" ... "b"
+type Last = "x" ... "z"
+function testByte(c: First | Last): i32 {
+	return switch (c) { case First: 1; case "x" ... "y": 2; case "z": 3 }
+}`
+	assert errors(src) == ""
+	assert indexOf(errors(replace(src, 'case "z": 3', "")), "a case for every value") >= 0
+}
+
+test "range types normalize thousands of unordered arms before applying a limit" {
+	const arms: string[] = []
+	for (const i of 0 ... 4095) {
+		const n = (i * 13) % 512
+		arms.push(`${n}...${n}`)
+	}
+	assert errors(`type R = ${arms.join(" | ")}\nfunction f(n: 0 ... 511): R { return n }`) == ""
+}
+
 test "a const of an integer or string constant names its literal type, a union of them stored as their base" {
 	const ops = "const End: u8 = 0\nconst Block: u8 = 2\ntype Op = End | Block\n"
 	assert errors(ops
@@ -4037,5 +4369,101 @@ test "parameter tags respect the C export restriction" {
 		"function run(x: i32 @C[\"fn\"]) {}"
 	]) {
 		assert indexOf(errors(src), "only a top-level function can be tagged `@C`") >= 0
+	}
+}
+
+test "range types refine literal proofs without weakening integer equality" {
+	const src = `type R = 1 ... 5
+type Odd = 1 | 3 | 5
+function further(x: R): 1 | 3 { if (x instanceof Odd && x != 5) { return x }; return 1 }
+function singleton(x: R): Odd { if (x == 3) { return x }; return 1 }
+function local(x: R): 1 | 3 {
+	if (x instanceof Odd) { const y = x; if (y != 5) { return y } }
+	return 1
+}
+`
+	assert errors(src) == ""
+	assert errors(src + "function bad(x: R): 1 | 3 { if (x instanceof Odd) { return x }; return 1 }") != ""
+	assert errors(src + "function normal(x: i64): Odd { if (x == 3) { return x }; return 1 }") != ""
+}
+
+test "range types keep mutable array elements invariant through type set guards" {
+	const src = `type R = 1 ... 3
+interface Lists extends u8[] | string {}
+function clear[T extends Lists](xs: T) { if (xs instanceof u8[]) { xs[0] = 0 } }
+function escape[T extends Lists](xs: T): u8[] { if (xs instanceof u8[]) { return xs }; return [] }
+function other[T extends Lists](xs: T) { if (!(xs instanceof string)) { xs.push(0) } }
+`
+	for (const use of ["clear[R[]](xs)", "escape[R[]](xs).push(0)", "other[R[]](xs)", "clear(xs)"]) {
+		assert errors(src + `function f(xs: R[]) { ${use} }`) != ""
+	}
+	assert errors(src + "function f(xs: u8[]) { clear(xs); escape(xs).push(0) }") == ""
+	assert errors(src + "interface Exact extends R[] | string {}\nfunction same[T extends Exact](xs: T) { if (xs instanceof R[]) { xs[0] = 2 } }\nfunction f(xs: R[]) { same(xs) }") == ""
+}
+
+test "range types check both directions for writable callback fields" {
+	const src = `type R = 1 ... 3
+interface Sink[T] { f: (x: T) => void }
+interface View[T] { readonly f: (x: T) => void }
+function good(a: Sink[u8]): View[R] { return a }
+function exact(a: Sink[R]): Sink[R] { return a }
+`
+	assert errors(src) == ""
+	for (const bad of [
+		"function bad(a: Sink[u8]): Sink[R] { return a }",
+		"function bad(a: { f: (x: u8) => void }): Sink[R] { return a }",
+		"function bad(a: { f: ((x: u8) => void) | null }): { f: ((x: R) => void) | null } { return a }",
+		"function bad(a: { f: () => R }): { f: () => u8 } { return a }",
+		"function bad(a: { f: () => (x: u8) => void }): { f: () => (x: R) => void } { return a }"]) {
+		assert indexOf(errors(src + bad), "expected ") >= 0
+	}
+}
+
+test "range types protect replacements through nested named and anonymous fields" {
+	const src = `type R = 1 ... 3
+interface S { n: R }
+interface V { readonly n: u8 }
+interface Box[T] { readonly item: T }
+interface Link { readonly next: Link | null; n: R }
+interface Chain { readonly next: Chain | null; readonly n: u8 }
+class Cell { n: R = 1 }
+`
+	for (const [from, to] of [
+		["() => S", "() => V"],
+		["() => ({ n: R })", "() => ({ readonly n: u8 })"],
+		["(x: V) => void", "(x: S) => void"],
+		["S | null", "V | null"],
+		["Box[S]", "Box[V]"],
+		["R | null", "u8 | null"],
+		["Box[R]", "Box[u8]"],
+		["Link", "Chain"],
+		["Cell", "V"],
+		["((x: Chain) => S | null) | null", "((x: Link) => V | null) | null"]
+	]) {
+		const head = src + `function f(x: { slot: ${from} }): { slot: ${to} } { return `
+		assert startsWith(errors(head + "x }"), `${head.length}: expected `)
+		assert errors(replace(head, "): { slot:", "): { readonly slot:") + "x }") == ""
+	}
+	assert errors(src + `interface Other { readonly next: Other | null; n: R }
+function same(x: { slot: Link }): { slot: Other } { return x }
+function read(x: S): V { return x }
+function unrelated(x: { slot: { n: R, s: string } }): { slot: { n: R, s: string | null } } { return x }
+interface Getter { get(): V }
+function method(x: { get(): S }): Getter { return x }
+function adapt(x: { run: ((n: i32 = 3) => i32) | null }): { run: ((n: i32) => i32) | null } { return x }`) == ""
+}
+
+test "range types protect named array elements through type set guards" {
+	const src = `type R = 1 ... 3
+interface S { n: R }
+interface V { readonly n: u8 }
+interface Lists extends V[] | string {}
+function accept[T extends Lists](xs: T) {}
+`
+	for (const [from, to] of [["S[]", "V[]"], ["R[]", "(1 ... 3 as i32)[]"], ["R[2]", "u8[]"],
+		["(S | null)[]", "(V | null)[]"], ["(() => S)[]", "(() => V)[]"]]) {
+		const head = replace(src, "V[]", to)
+		assert errors(head + `function good(xs: ${to}) { accept(xs) }`) == ""
+		assert errors(head + `function bad(xs: ${from}) { accept(xs) }`) != ""
 	}
 }

@@ -23,15 +23,15 @@ import { Code, Program, TypeParam, sourceHash } from "./bc/program"
 import { Access, Binding, Checked, Initialization, Iteration, Selection, after, alone, arrowBody, bodyOf, check, child,
 	choices, compared, copiedFields, deflation, element, fieldParameter, functional, has, heldAs, holds, holdsFields,
 	inlineType, isDistinct, isLink, isTok, isTypeValue, mayEmbed, methodsOf, numeral, open, operandType, operands,
-	optional, promotion, segment, selfOf, shadowable, sharing, show as showType, sourceOf, standsFor, supers, symbolOf,
-	tags, testMembers, thisBinding, typeInfoBinding, typeName, unparen, writes } from "./check"
+	optional, promotion, rangeTest, segment, splitTests, selfOf, shadowable, sharing, show as showType, sourceOf, standsFor, supers, symbolOf,
+	tags, testMembers, thisBinding, typeInfoBinding, isSpread, typeName, unionArms, unparen, writes } from "./check"
 import { CompileError, bug } from "./error"
 import { Tok } from "./lex"
 import { Lift, bundleName, hashed } from "./lift"
 import { Node, Parser, leads } from "./parse"
 import { boundSuffix, holdsType } from "./resolve"
 import { builtinPath, runtime } from "./root"
-import { Bool, Empty, I32, Null, String, Type, UntypedFloat, UntypedInt, bases, elementOf, erased, fields, members,
+import { Bool, Empty, I32, Null, String, Type, UntypedFloat, UntypedInt, bases, elementOf, erased, fields, integerBase, members,
 	noFields, noTypes, spells } from "./type"
 
 /// The bytes of the file at path, or null if it cannot be read: lower's reading, unless given another.
@@ -405,7 +405,7 @@ class Unit {
 	/// Declares member p of class or interface t, of decl d.
 	private member(p: Node, t: Type, d: i32, mods: i32) {
 		const key = if (p.kind == "unary") showType(p.type!.generic ?? p.type!) else this.key(p.t)
-		const embedded = p.kind == "unary" || after(p, ":")?.t.kind == "..."
+		const embedded = p.kind == "unary" || isSpread(after(p, ":"))
 		const pm = (mods & decl.Export) | (if (has(p, "static")) decl.Static else 0)
 			| (if (has(p, "private")) decl.Private else 0) | (if (has(p, "readonly")) decl.Readonly else 0)
 			| (if (embedded) decl.Embed else 0) | (if (p.kind == "unary") decl.Mixin else 0)
@@ -527,10 +527,10 @@ class Unit {
 		switch (n.kind) {
 			case "paren": return this.spell(a!)
 			case "binary": if (n.t.kind == "|") {
-				return p.type(kind.Sum, p.list([...this.members(a!), ...this.members(n.parts![1])]))
+				return p.type(kind.Sum, p.list(unionArms(n).map(q => this.spell(q))))
 			}
 			case "array": return p.type(kind.Tuple,
-				p.list(n.parts!.map(q => if (q.kind == "unary" && q.t.kind == "...") p.type(kind.Rest,
+				p.list(n.parts!.map(q => if (isSpread(q)) p.type(kind.Rest,
 					this.spell(q.parts![0]))
 					else this.spell(q))))
 			case "arrow": return this.sig(a!, n.parts![1], after(n, "throws"))
@@ -558,12 +558,6 @@ class Unit {
 			default: {}
 		}
 		return r
-	}
-
-	/// The members of union n as written, in order.
-	private members(n: Node): i32[] {
-		return if (n.kind == "binary" && n.t.kind == "|") [...this.members(n.parts![0]), ...this.members(n.parts![1])]
-			else [this.spell(n)]
 	}
 
 	/// The type of name n with args as written, which stands for r: an Alias of an alias, of a const (its literal type's
@@ -669,6 +663,9 @@ class Unit {
 		}
 		switch (t.kind) {
 			case "null", "bool", "int", "float", "string": return primitive(t)
+			case "range":
+				const base = this.ty(t.base!)
+				return if (exact) p.range(base, t.bounds!) else base
 			case "literal":
 				const base = this.ty(t.base!)
 				if (!exact) {
@@ -745,7 +742,7 @@ class Unit {
 		const ps: i32[] = []
 		for (const i of 0 ... (t.types?.length ?? 0) - 1) {
 			const p = this.ty(t.types![i], exact, g, all)
-			const embed = params != null && after(params.parts![i], ":")?.t.kind == "..."
+			const embed = params != null && isSpread(after(params.parts![i], ":"))
 			ps.push(if (t.rest && i == t.types!.length - 1) this.prog.type(kind.Rest, p)
 				else if (i >= t.n) this.prog.type(kind.Optional, p)
 				else if (embed) this.prog.type(kind.Embed, p)
@@ -942,13 +939,7 @@ function primitive(t: Type): i32 {
 		case "bool": kind.Bool
 		case "float": if (t.n == 0) kind.Float else if (t.n == 32) kind.F32 else kind.F64
 		case "string": if (t.n == 8) kind.String else if (t.n == 16) kind.String16 else kind.String32
-		default: switch (t.n) {
-			case 0: kind.Int
-			case 8: if (t.signed) kind.I8 else kind.U8
-			case 16: if (t.signed) kind.I16 else kind.U16
-			case 32: if (t.signed) kind.I32 else kind.U32
-			default: if (t.signed) kind.I64 else kind.U64
-		}
+		default: integerBase(t)
 	}
 }
 
@@ -1258,7 +1249,7 @@ class Gen {
 		}
 		// What is given for a ...T is copied, as C copies a struct by value: what the function writes to it is its own.
 		for (const i of 0 ... patterns.length - 1) {
-			if (after(n.parts![i], ":")?.t.kind == "...") {
+			if (isSpread(after(n.parts![i], ":"))) {
 				const l = this.paramLocals[i]
 				this.op(op.Local, l)
 				this.op(op.Object, this.code.locals[l].type, 1, this.code.list([0]))
@@ -1361,7 +1352,14 @@ class Gen {
 		const exact = t.kind == "literal" && t.base == String
 			&& (p.t.kind == "ident" && declared(p) != t || p.kind == "member")
 			&& (!this.prog.closed(from) || this.prog.members(from).includes(kind.String) || this.prog.kind(from) == kind.Alias)
-		this.narrow(from, this.u.ty(t, exact, this))
+		if (t.kind == "range" && t.alias == null && this.prog.kind(from) == kind.Union) {
+			// Keep the tested set until specialization has selected the union member to unbox.
+			const range = this.u.ty(t, true, this)
+			this.known(from, range)
+			this.cast(range, this.ty(t))
+		} else {
+			this.narrow(from, this.u.ty(t, exact, this))
+		}
 		if (p.kind == "binary" && p.t.kind == "as") {
 			this.mark(op.As, this.written(p.parts![1]))
 		}
@@ -1379,7 +1377,13 @@ class Gen {
 	}
 
 	/// Pushes the value of p as one of t, held as id, a number literal as a number of t if it is a number type.
-	value(p: Node, t: Type, id: i32 = this.ty(t)) {
+	value(p: Node, t: Type, id: i32 = this.ty(t), operand = false) {
+		// Substitution can restrict a numeric parameter. Test the original constant before conversion.
+		if (!operand && open(t) && numeral(p) == UntypedInt) {
+			const from = this.untyped(p)
+			this.op(op.Check, this.u.ty(t, true, this))
+			return this.cast(from, id)
+		}
 		if ((isTok(p, "int") || isTok(p, "float")) && (t.kind == "int" || t.kind == "float")) {
 			const pos = this.at(p)
 			this.number(p, t)
@@ -1401,27 +1405,35 @@ class Gen {
 	/// arg's (Program.heldIn), but where t has a type param, whose arg mono would take one for, each is converted here.
 	private convert(s: Type, t: Type, id: i32 = this.ty(t)) {
 		const parts = if (s.kind != "union" || !t.alternatives().some(m => m.kind == "param")) noTypes
-			else s.alternatives().filter(m => m.kind != "param" && heldAs(m, t) != m)
+			else s.alternatives().filter(m => {
+				if (m.kind == "param") { return false }
+				const h = heldAs(m, t)
+				// A set spanning several tags has no single intermediate type.
+				// Leave its exact bounds on the source until the destination closes.
+				return h != m && h != t
+			})
 		if (parts.length == 0) {
 			const h = heldAs(s, t)
 			if (s.kind == "union" || h.kind == "union") {
-				return this.cast(this.ty(s), id)
+				const exact = this.spellOut(s)
+				this.cast(this.ty(s), exact)
+				return this.cast(exact, id)
 			}
 			const [from, by] = [this.ty(s), if (t.kind == "union") this.spellOut(h) else id]
 			this.cast(from, by)
 			return this.cast(by, id)
 		}
 		const rest = s.alternatives().filter(m => !parts.includes(m))
-		this.apart(this.ty(s), parts.map(m => this.ty(m)), id, k => {
-			const h = this.ty(heldAs(parts[k], t))
-			this.cast(this.ty(parts[k]), h)
+		this.apart(this.ty(s), parts.map(m => this.spellOut(m)), id, k => {
+			const h = this.spellOut(heldAs(parts[k], t))
+			this.cast(this.spellOut(parts[k]), h)
 			this.cast(h, id)
 		}, if (rest.length == 0) 0 else this.ty(Type.union(rest)), () => this.convert(Type.union(rest), t, id))
 	}
 
 	/// The type a value of type t alone is held as, but an integer literal's as itself: into a union, its base would widen.
 	private spellOut(t: Type): i32 {
-		return this.u.ty(t, t.kind == "literal" && t.base!.kind == "int", this)
+		return this.u.ty(t, t.kind == "range" || t.kind == "literal" && t.base!.kind == "int", this)
 	}
 
 	/// Converts the value of type from on the stack to to, which it is known to be of there. Of a union, a type param's
@@ -1430,7 +1442,12 @@ class Gen {
 		const p = this.prog
 		const [fs, ts] = [p.members(from), p.members(to)]
 		const ps = fs.filter(m => p.kind(m) == kind.Param && !ts.includes(m))
-		if (p.kind(from) != kind.Union || ps.length == 0 || ts.every(m => fs.includes(m))) {
+		// A parameter may share a tag with an interval. Testing the parameter
+		// first would detach that tag from the source set needed to invert a
+		// split. Keep the whole conversion until specialization knows its routes.
+		const ranged = ts.some(m => p.kind(m) == kind.Range)
+			|| fs.some(m => p.kind(m) == kind.Range) && ts.some(m => p.kind(m) == kind.Param)
+		if (p.kind(from) != kind.Union || ps.length == 0 || ts.every(m => fs.includes(m)) || ranged) {
 			return this.known(from, to)
 		}
 		const rest = fs.filter(m => !ps.includes(m))
@@ -1473,7 +1490,14 @@ class Gen {
 
 	/// Pushes the value of p as one of what at holds.
 	private to(p: Node, at: Place) {
+		// A callback converted to a structural view's signature would lose
+		// the argument and result types needed to validate a replacement.
+		if (this.deferStore(at, p.type!)) { return this.expr(p) }
 		this.value(p, at.of, at.type)
+	}
+
+	private deferStore(at: Place, t: Type): bool {
+		return at.store == op.SetField && (functional(t) || t.kind == "param")
 	}
 
 	private cast(a: i32, to: i32) {
@@ -1653,6 +1677,8 @@ class Gen {
 			const loop = this.open(op.Loop)
 			const next = this.open(op.Block, kind.None)
 			this.op(op.Local, i)
+			// A generic integer may specialize to a range with holes between the endpoints.
+			if (over.type!.kind == "param") { this.op(op.Check, t) }
 			this.bind(pattern, ro)
 			this.loop(p.parts![3], exit, next)
 			this.op(op.End)
@@ -1791,14 +1817,29 @@ class Gen {
 	/// Tests the value on top as the checker saw it, before specialization may hide its constraint.
 	private testType(source: Type, target: Type) {
 		const set = testMembers(source)
-		const t = this.u.ty(target, true, this)
-		if (set == source) {
+		const test = rangeTest(source, target)
+		// Substitution can merge alternatives on either side. A Sum retains
+		// each test's tag, while IsIn keeps the original source members.
+		const changes = source.kind == "union" && open(source)
+			&& (open(test) || test.alternatives().some(m => bases(m).kind == "int"))
+		// IsIn projects matching values from their original tags. Supply
+		// the same split labels that established the checker's complement.
+		const parts = if (changes) splitTests(source, target) else noTypes
+		// A parameter may also supply the label's own primitive tag.
+		// Projection intersects this predicate only with original alternatives.
+		if (parts.length > 0 && !parts.includes(target)) { parts.push(target) }
+		const separate = parts.length > 0 || test.kind == "union" && open(test)
+			&& test.alternatives().filter(m => m.kind == "param" || bases(m).kind == "int").length > 1
+		const exact = (m: Type) => this.u.ty(m, true, this)
+		const labels = if (parts.length > 0) parts else test.alternatives()
+		const t = if (separate) this.prog.type(kind.Sum, this.prog.list(labels.map(exact))) else exact(test)
+		if (set == source && !changes && !separate) {
 			this.op(op.Is, t)
 		} else {
 			const pairs: i32[] = []
 			for (const m of source.alternatives()) {
-				pairs.push(this.ty(m))
-				pairs.push(this.ty(testMembers(m)))
+				pairs.push(this.u.ty(m, changes, this))
+				pairs.push(this.u.ty(testMembers(m), changes, this))
 			}
 			this.op(op.IsIn, t, this.prog.list(pairs))
 		}
@@ -1823,12 +1864,12 @@ class Gen {
 				const t = one ?? (if (open(b)) j else null) ?? b
 				const low = i == 0 && one == null // atMost takes it first
 				if (low) {
-					this.value(q, t)
+					this.value(q, t, this.ty(t), true)
 				}
 				this.op(op.Local, s)
 				this.convert(st, one ?? held)
 				if (!low) {
-					this.value(q, t)
+					this.value(q, t, this.ty(t), true)
 				}
 				if (one != null) {
 					this.op(if (i == 0) op.Ge else op.Le)
@@ -1848,22 +1889,13 @@ class Gen {
 			const both = this.joined(t, st, l.type!)
 			this.convert(st, t, both)
 			if (named == null || l.kind == "token" || l.kind == "member") {
-				this.value(l, t, both)
+				this.value(l, t, both, true)
 			} else {
 				this.typeOf(l, this.ty(named))
 			}
 			this.op(op.Eq)
 		}
 		this.mark(op.Case)
-	}
-
-	/// The literals of union t in the order of the lowered union, by hash: the checker's, as it made them, is not the
-	/// same in every program.
-	private literals(t: Type): Type[] {
-		const ls: [u64, Type][] = t.alternatives().filter(m => m.kind == "literal")
-			.map(m => [this.prog.hash(this.u.ty(m, true, this)), m])
-		sortBy(ls, (a, b) => a[0] < b[0])
-		return ls.map(l => l[1])
 	}
 
 	/// Pushes whether string p spells one of string literal types t: its words compared with those of each literal of
@@ -2354,7 +2386,7 @@ class Gen {
 				this.unpack(q, places.slice(k, k + n))
 				k += n
 			} else {
-				if (at.embedded == null) {
+				if (at.embedded == null && !this.deferStore(at, element(t, i)!)) {
 					this.convert(element(t, i)!, at.of, at.type)
 				}
 				this.op(at.store, at.a, at.b)
@@ -2402,7 +2434,7 @@ class Gen {
 			if (!taken) {
 				out.push(() => {
 					part(late)
-					if (at.embedded == null) {
+					if (at.embedded == null && !this.deferStore(at, element(t, i)!)) {
 						this.convert(element(t, i)!, at.of, at.type)
 					}
 				})
@@ -2429,7 +2461,7 @@ class Gen {
 			|| v.kind != "array"
 			|| v.parts!.length != p.parts!.length
 			|| p.parts!.some(q => q.kind == "unary")
-			|| v.parts!.some(e => e.kind == "unary" && e.t.kind == "...")) {
+			|| v.parts!.some(e => isSpread(e))) {
 			return temps
 		}
 		for (const i of 0 ... v.parts!.length - 1) {
@@ -2737,7 +2769,7 @@ class Gen {
 			const ps = p.parts ?? []
 			if ((want.kind != "array" && want.kind != "fixed" && want.kind != "tuple")
 				|| want.kind == "tuple" && want.rest
-				|| ps.some(q => q.kind == "unary" && q.t.kind == "...")) {
+				|| ps.some(q => isSpread(q))) {
 				return -1
 			}
 			if (wk == kind.Array || wk == kind.FixedArray) {
@@ -2940,7 +2972,7 @@ class Gen {
 			// Its Type's ([Generics]).
 			this.op(op.Type, this.ty((p.ref as Binding).type!))
 			this.op(op.Field, this.prog.intern("value"))
-			const v = if (t.kind == "int") kind.I64 else kind.String // an integer's an i64, as builtin/type.bob's
+			const v = if (t.isInt()) kind.I64 else kind.String // an integer's an i64, as builtin/type.bob's
 			this.op(op.Cast, v)
 			this.cast(v, this.ty(t))
 			return this.ty(t)
@@ -2984,7 +3016,7 @@ class Gen {
 					return this.bound(o, m, p)
 				}
 				// The member's declared type, which expr casts to p's narrowed one ([Narrowing]).
-				return this.read(o, name, o.member(name) ?? p.type!)
+				return this.readField(o, name, p.type!)
 			case "index":
 				const known = standsFor(p.type!)
 				if (known != null) {
@@ -3015,7 +3047,7 @@ class Gen {
 				const o = this.promote(c, i, this.fieldKey(i, c))
 				const key = this.fieldKey(i, o)
 				if (key != null) {
-					return this.read(o, key, o.member(key) ?? p.type!)
+					return this.readField(o, key, p.type!)
 				}
 				this.subscript(p)
 				this.op(op.Subscript)
@@ -3035,6 +3067,17 @@ class Gen {
 				return r
 		}
 		return this.ty(p.type!)
+	}
+
+	/// A second reference can write a wider field after a guard narrowed this path.
+	private readField(o: Type, name: string, narrowed: Type): i32 {
+		const declared = o.member(name) ?? narrowed
+		const from = this.read(o, name, declared)
+		if (declared != narrowed) {
+			const exact = this.u.ty(narrowed, true, this)
+			if (this.prog.hasIntegerRestriction(exact)) { this.op(op.Check, exact) }
+		}
+		return from
 	}
 
 	/// The decl of the method k names, if a class, string or array has it.
@@ -3187,7 +3230,7 @@ class Gen {
 			const name = this.text(named.parts![1])
 			const o = caller.promote(caller.receiver(named, chain), named.parts![1], name)
 			// xs.push(...ys) appends ys whole, or a string's bytes, else [...ys] of xs's element type.
-			if (o.kind == "array" && name == "push" && args[0].kind == "unary" && args[0].t.kind == "...") {
+			if (o.kind == "array" && name == "push" && isSpread(args[0])) {
 				const ys = args[0].parts![0]
 				this.operand(caller, o)
 				caller.expr(ys)
@@ -3417,7 +3460,7 @@ class Gen {
 	/// more than a chunk, none spread, is outlined, but one holding Types, which is known when compiling.
 	private spread[E](o: Opcode, t: Type, ps: Node[],
 		item: (q: Node, i: i32) => void throws E) throws E | CompileError {
-		const init = !ps.some(q => q.kind == "unary" && q.t.kind == "...")
+		const init = !ps.some(q => isSpread(q))
 		if (init
 			&& ps.length > chunk
 			&& (t.kind == "array" || t.kind == "object")
@@ -3428,7 +3471,7 @@ class Gen {
 		const spreads: i32[] = []
 		for (const i of 0 ... ps.length - 1) {
 			const q = ps[i]
-			if (q.kind == "unary" && q.t.kind == "...") {
+			if (isSpread(q)) {
 				const x = q.parts![0]
 				this.expr(x)
 				if (o == op.Array
@@ -3680,11 +3723,11 @@ class Gen {
 					return id
 				}
 				this.value(x, t)
-				this.op(op.Neg)
+				this.arith(op.Neg, t)
 			case "~":
 				this.value(x, t)
 				this.negative(id, 1)
-				this.op(op.Xor)
+				this.arith(op.Xor, t)
 			case "typeof":
 				// A scalar constant has its value type. Literals within a signature are part of it.
 				this.op(op.Type, this.u.ty(x.type!, x.type!.kind != "literal", this))
@@ -3704,10 +3747,10 @@ class Gen {
 				this.converted(x.type!, t.base!, p.t.loc.pos)
 				this.callBuiltin("start", this.exact([t.base!]))
 			case "await":
-				if (x.t.kind == "...") {
+				if (isSpread(x)) {
 					const fs = x.parts![0]
 					const f = Type.async(t.types![1])
-					if (fs.kind != "array" || fs.parts!.some(q => q.kind == "unary" && q.t.kind == "...")) {
+					if (fs.kind != "array" || fs.parts!.some(q => isSpread(q))) {
 						this.expr(fs)
 						if (fs.type!.kind == "fixed") {
 							this.op(op.Array, this.ty(Type.array(fs.type!.base!)), 1, this.code.list([0]))
@@ -3775,6 +3818,10 @@ class Gen {
 		const t = p.type!
 		switch (p.t.kind) {
 			case "as":
+				if (open(t) && numeral(a) == UntypedInt) {
+					this.value(a, t)
+					return this.ty(t)
+				}
 				this.expr(a)
 				// A string, or a value of a wider literal type, becomes the one literal it spells ([Literal types]); to a type
 				// param, if it turns out a string literal type (mono).
@@ -3785,36 +3832,11 @@ class Gen {
 					// or false if it spells none, on which expr's Cast traps
 					return this.ty(Type.union([t, Type.literal("false", Bool)]))
 				}
-				// An integer becomes a value of an integer literal type only where it is one of its literals ([Literal types]),
-				// which expr's Cast then makes it.
-				if (a.type!.isInt()
-					&& !a.type!.fits(t)
-					&& t.alternatives().every(m => m.kind == "literal" && m.base!.kind == "int")) {
-					const ls = this.literals(t)
-					const from = this.ty(a.type!)
-					const v = this.temp(from)
-					this.op(op.SetLocal, v)
-					for (const i of 0 ... ls.length - 1) {
-						this.op(op.Local, v)
-						const n = integer(ls[i].text)
-						if (n < 0 && ls[i].text[0] == minus) {
-							this.negative(from, -n)
-						} else {
-							this.int(from, n)
-						}
-						this.op(op.Eq)
-						if (i > 0) {
-							this.op(op.Or)
-						}
-					}
-					this.op(op.Assert, 1)
-					this.op(op.Local, v)
-				}
 				if (a.type!.fits(t)) {
 					this.convert(a.type!, t)
 					return this.ty(t)
 				}
-				if (t.alternatives().some(m => ["object", "interface", "param", "literal"].includes(m.kind))) {
+				if (t.alternatives().some(m => ["object", "interface", "param", "literal", "range"].includes(m.kind))) {
 					this.op(op.Check, this.u.ty(t, true, this)) // by its values; expr's Cast converts it, or checks its tag
 				}
 				return this.ty(a.type!)
@@ -3863,8 +3885,10 @@ class Gen {
 			}
 			default: {}
 		}
-		this.value(a, t)
-		this.value(b, t)
+		// A generic arithmetic operand needs only the storage width. Check the result as T.
+		const id = this.ty(t)
+		this.value(a, t, id, true)
+		this.value(b, t, id, true)
 		this.arith(opcode(p.t.kind), t)
 		return this.ty(t)
 	}
@@ -3875,6 +3899,8 @@ class Gen {
 			this.callBuiltin("pow", this.u.list([t], false, this))
 		} else {
 			this.op(o)
+			// A generic arithmetic result typed as T must still be a member when T is restricted.
+			if (t.kind == "param") { this.op(op.Check, this.ty(t)) }
 		}
 	}
 
@@ -3950,7 +3976,7 @@ class Gen {
 			const jt = compared(operandType(l), operandType(r)) ?? r.type!
 			const both = this.joined(jt, l.type!, r.type!)
 			if (prev < 0) {
-				this.value(l, jt, both)
+				this.value(l, jt, both, true)
 			} else {
 				this.op(op.Local, prev)
 				this.convert(l.type!, jt, both)

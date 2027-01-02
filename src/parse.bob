@@ -44,6 +44,8 @@ export class Node {
 	type: Type | null = null
 	/// Type-set coverage required here, checked after specialization.
 	coverage: Coverage[] | null = null
+	/// Source-width points proved by a range guard at this read, before control flow rejoins.
+	rangePoints: Type | null = null
 	/// A declaration's or member's tags ([Classes and interfaces]), once typed.
 	tags: Type[] | null = null
 	/// What it names once checked: of a name, declared, imported or used, or `this`, its binding; of an import's spec
@@ -757,9 +759,10 @@ export class Parser {
 		return n
 	}
 
-	/// An expression binding at least min, or a range of two.
+	/// A loop or case owns its separator, even across a newline. At this depth
+	/// both bounds stop before `...`; nested expressions start afresh.
 	private range(min: i32): Node {
-		const x = this.expr(min)
+		const x = this.expr(min, true)
 		return if (this.peek().kind == "...") this.pair(x, min) else x
 	}
 
@@ -851,16 +854,16 @@ export class Parser {
 	/// Paren   = FnType | ArrowParams [":" Type] "=>" ArrowBody | "(" Expr ")"
 	/// New     = "new" Primary {"." Ident | "[" [Expr {"," Expr} [","]] "]"} Args
 	/// ```
-	private expr(min = 1, future = false): Node {
+	private expr(min = 1, bound = false, future = false): Node {
 		if (min == 1 && this.peek().kind == "if") {
 			const n = this.next("ifExpr")
 			this.paren(n)
-			n.parts!.push(this.branch())
+			n.parts!.push(this.branch(bound))
 			if (this.peek().kind != "else") {
 				throw new SyntaxError(this.peek().loc, "an `if` used as a value needs an `else`")
 			}
 			this.step()
-			n.parts!.push(this.branch())
+			n.parts!.push(this.branch(bound))
 			this.shape = ""
 			return n
 		}
@@ -869,9 +872,13 @@ export class Parser {
 			return x
 		}
 		let shape = this.shape
-		while (continues(this.peek()) && power(this.peek("as").kind) >= min) {
+		while (continues(this.peek(), bound)) {
+			const level = power(this.peek("as").kind)
+			if (level < min) {
+				break
+			}
 			const op = this.next("binary", [x])
-			x = if (prec(op.t.kind) == 0) this.suffix(op) else this.binary(op, shape)
+			x = if (level >= As) this.suffix(op) else this.binary(op, shape, level, bound)
 			shape = this.shape
 		}
 		this.shape = shape
@@ -879,10 +886,12 @@ export class Parser {
 	}
 
 	/// The binary n at its operator, its left of shape parsed already, with its right.
-	private binary(n: Node, shape: Shape): Node {
+	private binary(n: Node, shape: Shape, level: i32, bound: bool): Node {
 		const op = n.t.kind
-		const level = prec(op)
-		n.parts!.push(this.expr(if (op == "**") level else level + 1))
+		if (op == "..." && shape == "...") {
+			throw new SyntaxError(n.t.loc, "`...` cannot be chained")
+		}
+		n.parts!.push(this.expr(if (op == "**") level else level + 1, bound))
 		this.shape = op
 		if (level == 4 && prec(shape) == 4) {
 			n.kind = "chain"
@@ -890,11 +899,11 @@ export class Parser {
 		return n
 	}
 
-	private branch(): Node {
+	private branch(bound: bool): Node {
 		if (this.peek().kind == "{") {
 			throw new SyntaxError(this.peek().loc, "an `if` used as a value takes no braces: `if (a) b else c`")
 		}
-		return this.expr()
+		return this.expr(1, bound)
 	}
 
 	private prefix(): Node {
@@ -904,7 +913,7 @@ export class Parser {
 		}
 		const n = this.next("unary")
 		n.parts!.push(if (k == "await" && this.peek().kind == "...") this.unary(Suffix)
-			else this.expr(Suffix, k == "async"))
+			else this.expr(Suffix, false, k == "async"))
 		this.shape = if (k == "await") "await" else "unary"
 		return n
 	}
@@ -1077,7 +1086,7 @@ export class Parser {
 	/// The binary of x and, at the token ahead, taken, the operand after it binding at least min.
 	private pair(x: Node, min: i32): Node {
 		const n = this.next("binary", [x])
-		n.parts!.push(this.expr(min))
+		n.parts!.push(this.expr(min, n.t.kind == "..."))
 		return n
 	}
 
@@ -1120,7 +1129,8 @@ export class Parser {
 	///
 	/// 1. `(` `[` calling or indexing what is before it, or `++` `--` incrementing it;
 	/// 2. `as` or `instanceof`;
-	/// 3. the value of a `return`, or a `throws` clause.
+	/// 3. the value of a `return`, or a `throws` clause;
+	/// 4. the `...` of a range type. A loop or case separator may start a line.
 	///
 	/// ```
 	/// let b: i32 = 5
@@ -1271,11 +1281,11 @@ function ends(k: Kind): bool { return k == "}" || k == "case" || k == "default" 
 
 /// Binding powers above the binary operators'. . and [ bind tightest so that new's callee stops
 /// before its arguments.
-const As = 12
-const Suffix = 13
-const Member = 14
+const As = 13
+const Suffix = 14
+const Member = 15
 
-/// The binding level of a binary operator, or 0.
+/// The binding level of a binary value operator, or 0.
 export function prec(k: Shape): i32 {
 	return switch (k) {
 		case "??": 1
@@ -1293,17 +1303,25 @@ export function prec(k: Shape): i32 {
 	}
 }
 
+/// Insert the type separator between | and ^, preserving the value operator
+/// levels used by the checker and bytecode source printer.
 function power(k: Kind): i32 {
-	return switch (k) {
-		case ".", "[": Member
-		case "(", "?.", "!": Suffix
-		case "as": As
-		default: prec(k)
+	switch (k) {
+		case ".", "[": return Member
+		case "(", "?.", "!": return Suffix
+		case "as": return As
+		case "...": return 6
+		default:
+			const level = prec(k)
+			return if (level > 5) level + 1 else level
 	}
 }
 
-/// Whether t continues the expression before it: on a new line, ( [ instanceof and an ident, so also as, do not.
-function continues(t: Tok): bool {
+/// A leading ... can start a spread or an embedded member.
+function continues(t: Tok, bound: bool): bool {
+	if (t.kind == "...") {
+		return !bound && !t.nl
+	}
 	return !t.nl || t.kind != "(" && t.kind != "[" && t.kind != "instanceof" && t.kind != "ident"
 }
 
