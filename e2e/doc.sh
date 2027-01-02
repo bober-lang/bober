@@ -1,4 +1,4 @@
-# The same import paths work in a checkout and in a package without sources.
+# The same import paths work in a checkout and in an installed package.
 "$bober" ls std/fs/
 "$bober" grep -Hn '^export function readFile' std/fs
 "$bober" decompile std/fs.bob | grep 'return readAll(new File(h))'

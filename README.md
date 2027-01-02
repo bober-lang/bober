@@ -53,7 +53,7 @@ The compiler and [standard library](std/) are written in Bober and [bootstrapped
 
 ## Exploring the standard library
 
-The installed compiler can list modules, search their documentation and reconstruct Bober source directly from the bytecode bundle.
+Bober ships `std/` and `builtin/` as source beside `bin/`. Use Go to Definition in the editor or step into a library call with `bober dbg` to open the installed file.
 
 ```sh
 bober ls                         # List import paths in std and builtin
@@ -68,7 +68,7 @@ bober decompile std/fs           # Include imports, private declarations and bod
 
 Search uses regular expressions by default. Use `-F` for literals, `-w` for whole words, `-v` to invert the match, and `-e` to supply multiple patterns. Use `-n` for line numbers, `-C2` for two lines of context, `-c` for counts, or `-l` for module names alone. Searches across modules show names automatically. Use `-H` to force names or `-h` to hide them. Run `bober grep --help` for all options.
 
-Decompiled source keeps documentation comments. Formatting and inferred types can differ from the original, and the bundle omits tests. If a body cannot be reconstructed, its bytecode appears in a comment.
+Decompiled source keeps documentation comments. Formatting and inferred types can differ from the original. If a body cannot be reconstructed, its bytecode appears in a comment.
 
 ## Formatting
 

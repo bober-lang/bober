@@ -1,8 +1,7 @@
 #!/bin/sh
-# dist.sh: makes build/dist/bober.tar.gz, bober to unpack anywhere: bin/bober, built -release; lib/, the bundle of
-# builtin/ and std/ it writes, with the C they link compiled (src/root.bob), the launcher of images, on macOS its object
-# alone, version, the line naming the commit (src/update.bob), and target, that of all these but the bundle, which is of
-# every target; skills/;
+# dist.sh: makes build/dist/bober.tar.gz, bober to unpack anywhere: bin/bober, built -release; builtin/ and std/
+# source with the headers they import and the WebAssembly host; lib/ with the native runtime, C libraries, launcher
+# (only its object on macOS), version and target; skills/;
 # spec.xml, the spec (src/spec.bob); and the C sysroot, build/musl, but C++'s headers and libraries, with libc.so, which
 # loads images, both first compiled anew by bobcc, for the build's own programs too; macOS's is the system's. On Linux also sysroot/, the sources that src/sysroot.bob builds another
 # target's of: musl, mimalloc, and of LLVM (src/backend/llvm/Makefile) the builtins and libunwind, with the host's
@@ -16,7 +15,15 @@ rm -rf build/dist
 mkdir -p build/dist/bober/bin
 [ "$(uname)" = Darwin ] || build/bin/bober compile-musl
 cp build/bin/bober build/dist/bober/bin/
-build/bin/bober bundle build/dist/bober/lib
+build/bin/bober compile-runtime build/dist/bober/lib
+{
+	find builtin std -type f \( -name '*.bob' ! -name '*.test.bob' -o -name '*.h' \)
+	echo builtin/wasm/host.mjs
+	echo std/bober.pkg
+	echo src/rt.h
+	find vendor/monocypher vendor/mpdecimal vendor/sqlite vendor/mlkem-native vendor/mldsa-native \
+		vendor/mbedtls/include vendor/mbedtls/tf-psa-crypto -name '*.h' -o -name '*.inc'
+} | tar -cf - -T - | tar -xf - -C build/dist/bober
 git log -1 --format='bober %h %cs' > build/dist/bober/lib/version
 cp -R skills LICENSE build/dist/bober/
 build/bin/bober run src/spec.bob src/*.bob src/c/bind.bob builtin/*.bob > build/dist/bober/spec.xml

@@ -70,3 +70,17 @@ cp /bin/sh built
 "$bober" dbg -o 'target list' -o 'settings show target.run-args' ./built -- -x > own 2>&1 || { cat own; exit 1; }
 grep -o 'target #0: .*/built' own | sed 's|: .*/|: |'
 grep -F '[0]: "-x"' own
+
+# Step from the caller into std. LLDB must be able to display the installed source, even after a cached build.
+cat > library.bob <<'X'
+import { base } from "std/fs/path"
+
+function main() {
+	print(base("dir/file"))
+}
+X
+"$bober" run -O1 library.bob > /dev/null
+"$bober" dbg -o 'b library.bob:4' -o run -o step -o step -o continue library.bob > steps 2>&1 || { cat steps; exit 1; }
+grep -q 'stop reason = step in' steps
+grep -q 'frame #0: .*base(.* at path.bob:' steps
+grep -q 'export function base(p: string): string' steps

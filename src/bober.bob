@@ -53,7 +53,7 @@ import { Grep, grep } from "./grep"
 import { bober_lldb, bober_lldb_dap, bober_lldb_server } from "./backend/llvm/lld.h"
 import { LLVM, options, shutdown } from "./backend/llvm"
 import { Tpde } from "./backend/tpde"
-import { Bound, Lift, bound, bundle, bundleName, compilerId, compilerIdOf, hashed, hashing, launched,
+import { Bound, Lift, bound, compilerId, compilerIdOf, hashed, hashing, launched,
 	regularSource, stampOf } from "./lift"
 import { appleArchive, archive as ar, members } from "./link/ar"
 import { arm64 } from "./link/arm64"
@@ -65,7 +65,7 @@ import { code as codeOf, stamp, stamped, storer } from "./link/keep"
 import { Linker, Stale, key } from "./link/link"
 import { Const, Global, Kept, Object, Section, Sink, Symbol, Weak } from "./link/object"
 import { SyntaxError } from "./lex"
-import { lower, readSource } from "./lower"
+import { lower, lowerWasm, readSource } from "./lower"
 import { serve } from "./lsp"
 import { Mono, digest, mono, shapes } from "./mono"
 import { Parser } from "./parse"
@@ -100,7 +100,7 @@ class Flags @optarg.Cc {
 }
 
 type Command = Run | Install | Test | Check | Format | Init | Pkg | Help | Version | Update | Report | Skill | Build
-	| Bundle | Lower | CompileUnit | CompileSysroot | CompileMusl | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver
+	| CompileRuntime | Lower | CompileUnit | CompileSysroot | CompileMusl | Reconcile | Doc | Ls | Grep | Decompile | Lsp | Gdbserver
 	| Dbg
 /// The commands that build a program.
 type Builds = Run | Test | Build | Dbg
@@ -254,8 +254,10 @@ class BuildHelp @optarg.Cc {
 	...Backend
 }
 
-/// package the standard library
-class Bundle @optarg.Cc @optarg.Verbose { args: string[] @optarg.Rest @optarg.Value["<dir>"] = [] }
+/// compile the native runtime and C libraries for distribution
+class CompileRuntime @optarg.Cc @optarg.Verbose @optarg.Name["compile-runtime"] {
+	args: string[] @optarg.Rest @optarg.Value["<dir>"] = []
+}
 
 /// print the bytecode of files
 class Lower @optarg.Cc @optarg.Verbose {
@@ -464,7 +466,7 @@ function flags(argv: string[]): Flags throws ParseError {
 }
 
 /// The commands whose arguments, all or for Run and Test the first, are files or names, so none starts with a dash.
-type Named = Run | Install | Test | Check | Format | Init | Add | Publish | Help | Report | Build | Bundle | Lower
+type Named = Run | Install | Test | Check | Format | Init | Add | Publish | Help | Report | Build | CompileRuntime | Lower
 	| CompileUnit | Doc | Ls | Decompile
 
 /// The argument of c, one of argv, that is an option c has not, else null.
@@ -931,8 +933,8 @@ function command(c: Command): i32 {
 bober: or paste it at https://github.com/bober-lang/bober/issues/new/choose\n`)
 			return 0
 		}
-		case Bundle: if (c.args.length > 0) {
-			pack(given(c.args[0]))
+		case CompileRuntime: if (c.args.length == 1) {
+			compileRuntime(given(c.args[0]))
 			return 0
 		}
 		case Lower: if (c.args.length > 0) {
@@ -2188,13 +2190,12 @@ function marksOf(p: Program): [u64[][], u64] {
 	return [defs.map(ds => unique(ds)), hash(sigs.join(" "))]
 }
 
-/// Compiles main to WebAssembly using builtin/wasm or the package's lib/wasm.bobc. Test files end in .test.wasm.
+/// Compiles main to WebAssembly using builtin/wasm. Test files end in .test.wasm.
 /// Publish a compiler-owned file atomically as another build may be running it. Write directly to a user-supplied
 /// path, which may be a pipe or symlink. Returns the command that runs it.
 export function toWasm(main: string, tests: bool, f: Compile, file: string,
 	own = false): string[] throws CompileError | IoError | ParseError {
-	bundleName = "wasm"
-	const p = withRangeLimit(f, () => lower([main], f.headers.I, [], wasmSource))
+	const p = withRangeLimit(f, () => lowerWasm(main, f.headers.I))
 	const m = p.module(normal(main))
 	p.compares = comparing.has(hash(main) | 1)
 	p.hostSums = true
@@ -2211,21 +2212,13 @@ export function toWasm(main: string, tests: bool, f: Compile, file: string,
 		hashes = p.modules[m].decls.filter(d => p.decls[d].kind == decl.Test).map(d => [p.strings[p.decls[d].name], ""])
 	}
 	mkdirAll(parent(file))
-	const host = rooted(join(root, if (packaged()) "lib/host.mjs" else "builtin/wasm/host.mjs"))
+	const host = rooted(join(root, "builtin/wasm/host.mjs"))
 	const tmp = if (own) `${file}.${getpid()}` else file
 	wasm(p, m, tests, tmp)
 	if (own) {
 		rename(tmp, file)
 	}
 	return ["node", "--experimental-wasm-jspi", host, rooted(file)]
-}
-
-/// Prefer the WebAssembly implementation of a builtin when there is one.
-function wasmSource(path: string): string | null {
-	if (builtin(path)) {
-		return readSource(join(root, "builtin/wasm", base(path))) ?? readSource(path)
-	}
-	return readSource(path)
 }
 
 /// What is wrong with an option given to c that its build would ignore, as "`-O2` cannot be used with `-wasm`";
@@ -2345,7 +2338,7 @@ function compares(p: Program, main: string): bool {
 
 /// Of world w, that of hash world, what lower lowers for mains, the rest linked as asked (Program.need): mains,
 /// builtin/'s, and those of the world with a record (recordedPaths) of another source than theirs now, which a
-/// -release build's bytecode may be of already (Lift.heads), but the bundle's, the Program's world set; null, all, if
+/// -release build's bytecode may be of already (Lift.heads), the Program's world set; null, all, if
 /// one of w has no record, or one of another source is neither.
 function partly(w: string[], mains: string[], world: u64): (lift: Lift) => string[] | null {
 	return lift => {
@@ -2358,8 +2351,7 @@ function partly(w: string[], mains: string[], world: u64): (lift: Lift) => strin
 		}
 		const fresh = paths.filter(x => {
 			const h = lift.heads.get(x)
-			return !lift.bundle.has(x)
-				&& (h == null || !startsWith(recorded(decoded!.linker, x, hash)[0], sourceVersion(h.source)))
+			return h == null || !startsWith(recorded(decoded!.linker, x, hash)[0], sourceVersion(h.source))
 		})
 		if (fresh.some(x => endsWith(x, ".bob") && !ws.has(x) && !builtin(x))) {
 			return null
@@ -2376,7 +2368,7 @@ function within(lift: Lift): bool {
 	const p = lift.prog
 	sigMarks(p)
 	const shape = shapes(p)
-	return p.modules.filter(x => x.source != 0 && !builtin(x.path)).every(x => {
+	return p.modules.filter(x => !builtin(x.path)).every(x => {
 		const e = recorded(decoded!.linker, x.path, p.world)
 		return e[0] == "" || unmarked(e[2]).includes(shape[p.module(x.path)])
 	})
@@ -2635,9 +2627,8 @@ let cmaked: string[] = []
 /// directory, for the target and sysroot, which all packages' builds share.
 export let shared = join(root, "build", placed)
 
-/// Whether bober runs from its package, whose lib/ has the run time, the C of the bundle's modules and the launcher,
-/// compiled by pack.
-function packaged(): bool { return exists(join(root, "lib/std.bobc")) }
+/// The installed runtime is present in both the host package and a foreign target's root.
+function packaged(): bool { return exists(join(root, "lib/version")) }
 
 /// What p links besides its modules ms, compiled where not yet: the C of these (cObjects), and the run time, with
 /// tests their network; and the versions of its packages' lists of C libraries (cObjects).
@@ -3552,7 +3543,7 @@ function apart(p: Program, m: i32, o: Options, f: Compile, l: Linker | null, sin
 		const need = lacks(name)
 		named.set(k, [name, marks, need])
 		return need
-	}, facts)
+	}, facts, f.Og)
 	if (drop) {
 		for (const u of us) {
 			for (const d of u[1]) {
@@ -3927,7 +3918,7 @@ export let monoKept = 0
 /// fewer than all.
 export let monoRead = 0
 
-/// The objects of the glue of p's modules ms of C headers but the bundle's, of source hash 0, compiled with includes
+/// The objects of the glue of p's modules ms of C headers compiled with includes
 /// and those of the packages of these modules, and the linker's arguments for all C libraries of each package one of
 /// whose headers it imports, those of flags alone of any, of whose archives, in any order, it links what it uses; and of
 /// each package `<its bober.pkg>:flags@<version>`, of the arguments of flags alone, and if it imports its headers
@@ -3937,7 +3928,7 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	const headers: string[] = []
 	const cIncludes = includes.slice(0, includes.length)
 	const looked = new HashMap[string, bool]() // the directories nearest looked above
-	for (const m of ms.map(m => p.modules[m]).filter(m => m.source != 0)) {
+	for (const m of ms.map(m => p.modules[m])) {
 		const path = split(m.path, ": ")[0]
 		if (system.some(d => startsWith(path, `${d}/`))) {
 			continue
@@ -3960,7 +3951,7 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	for (const m of ms) {
 		const path = p.modules[m].path
 		const at = indexOf(path, ": ")
-		if (p.modules[m].source == 0 || at < 0 || indexOf(path, ": struct ") >= 0) {
+		if (at < 0 || indexOf(path, ": struct ") >= 0) {
 			continue
 		}
 		const header = path.slice(0, at)
@@ -3978,6 +3969,9 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	}
 	const lists: string[] = []
 	for (const [d, dirs] of packages) {
+		if (d == join(root, "std") && packaged()) {
+			continue // linked from lib/ already, but its include directories are needed to compile glue
+		}
 		const used = headers.some(h => dirs.some(i => startsWith(h, `${i}/`)))
 		const of: string[] = []
 		const alone: string[] = []
@@ -4008,11 +4002,8 @@ function cObjects(p: Program, ms: i32[], includes: string[]): [string[], string[
 	return [libs, lists]
 }
 
-/// dist.sh packages the native and WebAssembly bundles of builtin and std with the WebAssembly host. It also
-/// needs the native runtime, std.a and its C libraries, and the launcher (only its object on macOS).
-function pack(lib: string) {
-	const paths = [...glob("std/**/*.bob"), ...glob("builtin/*.bob")].filter(f => !endsWith(f, ".test.bob"))
-	const p = lower(paths)
+/// dist.sh ships these objects and archives alongside the Bober sources and their C headers.
+function compileRuntime(lib: string) {
 	mkdirAll(lib)
 	runtime(lib)
 	network(lib)
@@ -4020,14 +4011,12 @@ function pack(lib: string) {
 	if (sdk() == "") {
 		launcher(lib)
 	}
-	const cs = cObjects(p, program(p, paths.map(f => p.module(normal(f)))), [])[0]
-	run(["ar", "rcs", join(lib, "std.a"), ...cs.filter(c => endsWith(c, ".o"))])
-	for (const a of cs.filter(c => endsWith(c, ".a"))) {
+	const p = load("std")
+	const includes = includesOf("std/bober.pkg", [])
+	for (const [name, c] of p.c.filter(e => e[1].sources.length > 0)) {
+		const a = archive(c, out(p.name, name), "std/bober.pkg", includes)
 		save(join(lib, base(a)), readFile(a))
 	}
-	save(join(lib, "std.bobc"), bundle(p, compilerId()))
-	save(join(lib, "wasm.bobc"), bundle(lower(paths, [], [], wasmSource), compilerId()))
-	save(join(lib, "host.mjs"), readFile("builtin/wasm/host.mjs"))
 	save(join(lib, "target"), `${targetName}\n`)
 }
 
@@ -4099,7 +4088,7 @@ function writable(d: string): bool {
 }
 
 /// The object of the launcher of images, src/launch.c of bober's root, compiled by bobcc into out/launch, not out/ as
-/// programs link lib/*.o; of a packaged bober, which has no src/, that of its lib/.
+/// programs link lib/*.o; of a packaged bober, that of its lib/.
 function launcherObject(out: string): string {
 	const o = `${if (packaged()) join(root, "lib") else out}/launch/launch.c.o`
 	if (!packaged()) {

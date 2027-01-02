@@ -32,3 +32,18 @@ for f in deep hidden top up; do
 		send '{"method":"exit"}'
 	} | "$bober" lsp | tr '\r' '\n' | grep -oE '"title":"List [A-Z][a-z]*"|"newText":"([^"\\]|\\.)*"' || [ $f = hidden ]
 done
+
+# A definition in the installed library must name the actual file and the range of its identifier.
+pkg=$(cd "$(dirname "$bober")/.." && pwd -P)
+[ -f "$pkg/std/fs/path.bob" ] || pkg=$(dirname "$pkg")
+file=$pkg/std/fs/path.bob
+line=$(awk '/^export function base\(/ { print NR - 1 }' "$file")
+uri="file://$PWD/main.bob"
+{
+	send '{"id":0,"method":"initialize","params":{"capabilities":{}}}'
+	send '{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","text":"import { base } from \"std/fs/path\"\nconst name = base(\"dir/file\")"}}}'
+	send '{"id":1,"method":"textDocument/definition","params":{"textDocument":{"uri":"'"$uri"'"},"position":{"line":1,"character":14}}}'
+	send '{"id":2,"method":"shutdown"}'
+	send '{"method":"exit"}'
+} | "$bober" lsp > response
+grep -Fq '"result":{"uri":"file://'"$file"'","range":{"start":{"line":'"$line"',"character":16},"end":{"line":'"$line"',"character":20}}}' response
