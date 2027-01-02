@@ -65,9 +65,11 @@ const trap = (what, file, at) => {
 /// What e, which code threw, prints: a trap's message, or of a throw not caught.
 const failure = e => {
 	if (e instanceof Trap) return e.message
-	const box = e instanceof WebAssembly.Exception && e.is(ex.bober) ? e.getArg(ex.bober, 0) : e
-	if (sites.has(box)) {
-		const [show, ...site] = sites.get(box)
+	if (e instanceof WebAssembly.Exception && e.is(ex.bober)) {
+		const box = e.getArg(ex.bober, 0)
+		const info = sites.get(box)
+		if (!info) throw e
+		const [show, ...site] = info
 		let shown = "<error displaying thrown value>"
 		try {
 			shown = str(show(box))
@@ -140,6 +142,7 @@ const run = async (name, f) => {
 let fibers, running, ready
 let made = 0n
 let epoch = 0
+
 /// A promise that resolves once the running fiber, which parks, runs again.
 const resumed = () => new Promise(r => { running.resume = r })
 
